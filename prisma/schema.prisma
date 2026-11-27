@@ -862,4 +862,33 @@ model SocialMediaJob {
   @@index([messageId])
 }
 
+model StaffTelegramAuth {
+  userId            String   @id
+  telegramChatId    String
+  telegramUsername  String?
+  telegramFirstName String?
+  twoFactorEnabled  Boolean  @default(true)
+  linkedAt          DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+
+  @@index([telegramChatId])
+}
+
+model AuthOtpChallenge {
+  id          String    @id
+  userId      String
+  purpose     String    // "2fa" | "forgot_password" | "link_telegram"
+  codeHash    String
+  linkToken   String?   @unique
+  rememberMe  Boolean   @default(false)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, purpose, createdAt(sort: Desc)])
+  @@index([expiresAt])
+}
+
 
