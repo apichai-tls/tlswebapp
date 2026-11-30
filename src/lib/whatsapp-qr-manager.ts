@@ -45,6 +45,7 @@ interface GlobalWhatsAppSingleton {
   backupTimer: ReturnType<typeof setTimeout> | null;
   leaseHeartbeatTimer: ReturnType<typeof setInterval> | null;
   watchdogTimer: ReturnType<typeof setInterval> | null;
+  sigtermRegistered: boolean;
   relayPgClient: PgClient | null;
   relayKeepaliveTimer: ReturnType<typeof setInterval> | null;
   relayConnectingPromise: Promise<void> | null;
@@ -93,6 +94,7 @@ function getSingleton(): GlobalWhatsAppSingleton {
       backupTimer: null,
       leaseHeartbeatTimer: null,
       watchdogTimer: null,
+      sigtermRegistered: false,
       relayPgClient: null,
       relayKeepaliveTimer: null,
       relayConnectingPromise: null,
@@ -107,6 +109,7 @@ function getSingleton(): GlobalWhatsAppSingleton {
   if (!inst.lidToPhoneMap) inst.lidToPhoneMap = new Map<string, string>();
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
+  if (inst.sigtermRegistered === undefined) inst.sigtermRegistered = false;
   return inst;
 }
 
@@ -197,8 +200,47 @@ function startLeaseHeartbeat(): void {
   s.leaseHeartbeatTimer = t;
 }
 
+function ensureSigtermHandoffRegistered(): void {
+  if (isLiveMessagingDisabled()) return;
+  if (typeof process === 'undefined' || typeof process.once !== 'function') return;
+  const s = getSingleton();
+  if (s.sigtermRegistered) return;
+  s.sigtermRegistered = true;
+
+  process.once('SIGTERM', () => {
+    void (async () => {
+      try {
+        stopLeaseHeartbeat();
+        if (s.watchdogTimer) {
+          clearInterval(s.watchdogTimer);
+          s.watchdogTimer = null;
+        }
+        if (s.backupTimer) {
+          clearTimeout(s.backupTimer);
+          s.backupTimer = null;
+        }
+        if (s.sock && s.state.status === 'connected') {
+          const authDir = s.resolvedAuthDir || (await resolveWritableAuthDir().catch(() => null));
+          if (authDir) {
+            await Promise.race([
+              backupAuthDirToDbNow(authDir),
+              new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+            ]);
+          }
+          try {
+            s.sock?.end?.(undefined);
+          } catch {}
+          s.sock = null;
+        }
+        await releaseSocketLeaseInDb();
+      } catch {}
+    })();
+  });
+}
+
 function ensureQrWatchdogStarted(): void {
   if (isLiveMessagingDisabled()) return;
+  ensureSigtermHandoffRegistered();
   const s = getSingleton();
   if (s.watchdogTimer) return;
   const t = setInterval(async () => {
@@ -285,6 +327,39 @@ async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false
   }
 }
 
+async function backupAuthDirToDbNow(authDir: string): Promise<void> {
+  try {
+    if (!fs.existsSync(path.join(authDir, 'creds.json'))) return;
+    const entries = await fs.promises.readdir(authDir);
+    const filesMap: Record<string, string> = {};
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      // Persist creds.json, app-state, Signal sessions, pre-keys, and LID-to-Phone mappings
+      // so Cloud Run restarts NEVER fail decryption or lose @lid -> phone resolution for new contacts!
+      if (
+        name === 'creds.json' ||
+        name.startsWith('app-state-sync-') ||
+        name.startsWith('session-') ||
+        name.startsWith('lid-mapping-') ||
+        name.startsWith('pre-key-') ||
+        name.startsWith('sender-key-')
+      ) {
+        const content = await fs.promises.readFile(path.join(authDir, name), 'utf8');
+        filesMap[name] = content;
+      }
+    }
+    if (filesMap['creds.json']) {
+      await prisma.setting.upsert({
+        where: { key: DB_AUTH_BACKUP_KEY },
+        update: { value: JSON.stringify(filesMap) },
+        create: { key: DB_AUTH_BACKUP_KEY, value: JSON.stringify(filesMap) },
+      });
+    }
+  } catch (err) {
+    console.warn('[WhatsApp QR Bridge] Failed to backup auth to DB:', err);
+  }
+}
+
 function scheduleBackupAuthDirToDb(authDir: string, delayMs = 45000): void {
   const s = getSingleton();
   if (s.backupTimer) {
@@ -296,36 +371,7 @@ function scheduleBackupAuthDirToDb(authDir: string, delayMs = 45000): void {
   }
   s.backupTimer = setTimeout(async () => {
     s.backupTimer = null;
-    try {
-      if (!fs.existsSync(path.join(authDir, 'creds.json'))) return;
-      const entries = await fs.promises.readdir(authDir);
-      const filesMap: Record<string, string> = {};
-      for (const name of entries) {
-        if (!name.endsWith('.json')) continue;
-        // Persist creds.json, app-state, Signal sessions, pre-keys, and LID-to-Phone mappings
-        // so Cloud Run restarts NEVER fail decryption or lose @lid -> phone resolution for new contacts!
-        if (
-          name === 'creds.json' ||
-          name.startsWith('app-state-sync-') ||
-          name.startsWith('session-') ||
-          name.startsWith('lid-mapping-') ||
-          name.startsWith('pre-key-') ||
-          name.startsWith('sender-key-')
-        ) {
-          const content = await fs.promises.readFile(path.join(authDir, name), 'utf8');
-          filesMap[name] = content;
-        }
-      }
-      if (filesMap['creds.json']) {
-        await prisma.setting.upsert({
-          where: { key: DB_AUTH_BACKUP_KEY },
-          update: { value: JSON.stringify(filesMap) },
-          create: { key: DB_AUTH_BACKUP_KEY, value: JSON.stringify(filesMap) },
-        });
-      }
-    } catch (err) {
-      console.warn('[WhatsApp QR Bridge] Failed to backup auth to DB:', err);
-    }
+    await backupAuthDirToDbNow(authDir);
   }, delayMs);
 }
 
@@ -765,6 +811,7 @@ export async function startWhatsAppQrConnection(
           };
           await writeSocketLeaseToDb(displayPhone);
           startLeaseHeartbeat();
+          ensureSigtermHandoffRegistered();
           ensureRelayPgListenerStarted().catch(() => {});
           scheduleBackupAuthDirToDb(authDir, 2000);
           console.log(`[WhatsApp QR Bridge] Connected as ${displayName} (${displayPhone})`);
@@ -780,17 +827,29 @@ export async function startWhatsAppQrConnection(
           stopLeaseHeartbeat();
           s.sock = null;
           if (loggedOut) {
-            s.replacedByAnotherInstance = false;
-            await releaseSocketLeaseInDb();
-            await clearAuthFromDiskAndDb();
-            s.state = {
-              status: 'disconnected',
-              qrDataUrl: null,
-              connectedPhone: null,
-              connectedName: null,
-              lastError: 'Session logged out from phone. Please scan QR again.',
-              updatedAt: new Date().toISOString(),
-            };
+            const freshLease = await readSocketLeaseFromDb(0);
+            if (isAnotherInstanceActivelyHoldingLease(freshLease)) {
+              s.replacedByAnotherInstance = true;
+              s.state = {
+                ...s.state,
+                status: 'connected',
+                qrDataUrl: null,
+                lastError: null,
+                updatedAt: new Date().toISOString(),
+              };
+            } else {
+              s.replacedByAnotherInstance = false;
+              await releaseSocketLeaseInDb();
+              await clearAuthFromDiskAndDb();
+              s.state = {
+                status: 'disconnected',
+                qrDataUrl: null,
+                connectedPhone: null,
+                connectedName: null,
+                lastError: 'Session logged out from phone. Please scan QR again.',
+                updatedAt: new Date().toISOString(),
+              };
+            }
           } else if (connectionReplaced) {
             // Another Cloud Run instance took over the WhatsApp socket — do NOT ping-pong in a 2.5s loop!
             // Watchdog monitors DB_SOCKET_LEASE_KEY every 30s and automatically reclaims if that instance scales down.
@@ -888,10 +947,11 @@ export async function startWhatsAppQrConnection(
             // Only the text-correlation match is confident enough to remember for later messages from this LID.
             let isHighConfidenceMatch = false;
 
-            // 1. Inbound text + timestamp (±90s) correlation with the Meta Cloud API copy.
-            //    Require a non-trivial text AND exactly one matching conversation, so common replies
-            //    like "ok" / "thank you" from different customers can never be cross-attributed.
-            if (!m.key.fromMe && textBody && textBody.length >= 6 && Number.isFinite(createdAtMs)) {
+            // 1. Inbound text + timestamp correlation with the Meta Cloud API copy.
+            //    Use a tight ±30s window for short replies (2-5 chars like "test") and ±90s for >= 6 chars,
+            //    always requiring strictly 1 matching conversation so replies across customers never collide.
+            if (!m.key.fromMe && textBody && textBody.length >= 2 && Number.isFinite(createdAtMs)) {
+              const windowMs = textBody.length < 6 ? 30_000 : 90_000;
               try {
                 const cloudMatches = await prisma.socialMessage.findMany({
                   where: {
@@ -899,8 +959,8 @@ export async function startWhatsAppQrConnection(
                     direction: 'inbound',
                     text: { equals: textBody },
                     createdAt: {
-                      gte: new Date(createdAtMs - 90_000),
-                      lte: new Date(createdAtMs + 90_000),
+                      gte: new Date(createdAtMs - windowMs),
+                      lte: new Date(createdAtMs + windowMs),
                     },
                   },
                   select: { conversationId: true },
@@ -1834,7 +1894,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
   // 2. Multi-instance non-stealing path: relay via PG LISTEN/NOTIFY to whichever instance holds the live socket!
   const lease = await readSocketLeaseFromDb(2000);
   if (isAnotherInstanceActivelyHoldingLease(lease)) {
-    return relayWhatsAppQrSendToActiveInstance(params, lease!.instanceId, 4500);
+    return relayWhatsAppQrSendToActiveInstance(params, lease!.instanceId, 3500);
   }
 
   // 3. No active holder anywhere: reclaim socket locally and send

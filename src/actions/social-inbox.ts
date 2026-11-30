@@ -62,6 +62,7 @@ import {
   ensureSocialInboxSchemaAndMigrate,
   loadSocialChannelConfig,
   querySocialConversations,
+  queryDeltaSocialConversations,
   queryConversationMessages,
   queryRecentSocialMessages,
   queryDeltaSocialMessages,
@@ -2606,81 +2607,27 @@ export async function saveSocialChannelConfigAction(newConfig: SocialChannelConf
 
 const globalForExternalPoll = globalThis as unknown as {
   __tlsLastExternalSocialPollAt?: number;
+  __tlsExternalSocialSyncInFlight?: boolean;
 };
 
-/**
- * Ultra-fast live polling action:
- * - Checks a 20-byte version stamp first; if nothing changed, returns `{ unchanged: true }` in <20ms (zero 4MB blob download!).
- * - Throttles slow external Telegram/LINE-contact sync to once every 12s so live UI sync never stalls.
- * - Supports delta message delivery (`deltaMessages`) so the browser doesn't re-download 5,000 old messages.
- */
-export async function pollLiveChannelUpdatesAction(opts?: {
-  clientVersion?: string;
-  lastMsgTimestamp?: string;
-  forceFull?: boolean;
-}) {
+async function runExternalSocialChannelSyncInBackground(): Promise<void> {
+  if (globalForExternalPoll.__tlsExternalSocialSyncInFlight) return;
+  globalForExternalPoll.__tlsExternalSocialSyncInFlight = true;
   try {
-    await assertServerActionAuthorized({ forbidRoles: ['rider'] });
-    return await pollLiveChannelUpdatesInternal(opts);
-  } catch (err: any) {
-    console.error('[pollLiveChannelUpdatesAction] Error:', err);
-    return {
-      success: false,
-      error: err?.message || 'Failed to poll live channels',
-    };
-  }
-}
-
-async function pollLiveChannelUpdatesInternal(opts?: {
-  clientVersion?: string;
-  lastMsgTimestamp?: string;
-  forceFull?: boolean;
-}) {
-  try {
-    const nowMs = Date.now();
-    const lastExtPoll = globalForExternalPoll.__tlsLastExternalSocialPollAt || 0;
-    const shouldRunExternalPoll = Boolean(opts?.forceFull) || nowMs - lastExtPoll >= 12_000;
-
-    // Always force fresh DB version check on poll so multi-instance Cloud Run stays 100% in sync
-    const dbVersion = await getSocialStoreVersion(true);
-    if (
-      !opts?.forceFull &&
-      opts?.clientVersion &&
-      dbVersion !== '0' &&
-      opts.clientVersion === dbVersion
-    ) {
-      // If external poll (Telegram) is due, fire internal non-auth helper asynchronously in background
-      // so this poll returns in ~1ms instead of blocking 500ms waiting on api.telegram.org!
-      if (shouldRunExternalPoll) {
-        globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
-        void pollLiveChannelUpdatesInternal({ forceFull: true }).catch(() => {});
-      }
-      return {
-        success: true,
-        unchanged: true,
-        version: dbVersion,
-        serverTime: new Date().toISOString(),
-      };
-    }
-
     await ensureSocialInboxSchemaAndMigrate();
     const config = await loadSocialChannelConfig();
-    let currentVersion = dbVersion;
-    let didMutate = false;
     let configMutated = false;
 
-    if (shouldRunExternalPoll) {
-      globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
-      void processPendingSocialMediaJobs().catch(() => {});
-      const gmailCreds = resolveGmailCredentials(config.email);
-      if (config.email?.enabled && gmailCreds.isConfigured) {
-        void syncGmailInboxMessages(config.email, { force: false, limit: 20 }).catch(() => {});
-      }
+    await processPendingSocialMediaJobs().catch(() => {});
+
+    const gmailCreds = resolveGmailCredentials(config.email);
+    if (config.email?.enabled && gmailCreds.isConfigured) {
+      await syncGmailInboxMessages(config.email, { force: false, limit: 20 }).catch(() => {});
     }
 
-    // 1. Live Telegram Bot API Polling (throttled every 12s so it never blocks 2s UI sync)
+    // 1. Live Telegram Bot API Polling (runs asynchronously so UI polls & message sends NEVER stall)
     const botToken = config.telegram.botToken?.trim();
-    if (shouldRunExternalPoll && config.telegram.enabled && botToken) {
+    if (config.telegram.enabled && botToken) {
       try {
         const offset = (config.telegram.lastUpdateId || 0) + 1;
         const tgRes = await fetch(
@@ -2709,7 +2656,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                 externalContactId: mChatId,
               });
               if (!existingGroup) {
-                const upserted = await upsertSocialConversationRow(
+                await upsertSocialConversationRow(
                   {
                     id: `conv_tg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
                     channel: 'telegram',
@@ -2726,8 +2673,6 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                   },
                   true
                 );
-                if (upserted.version) currentVersion = upserted.version;
-                didMutate = true;
               }
               continue;
             }
@@ -2850,7 +2795,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                 : `📎 [Sent a file: ${attachments[0]?.name || 'Document'}]`);
             const previewText = isGroupChat ? `${senderName}: ${displayBody}` : displayBody;
 
-            const rec = await recordInboundSocialMessageInternal({
+            await recordInboundSocialMessageInternal({
               channel: 'telegram',
               externalContactId: chatId,
               contactName: threadContactName,
@@ -2860,9 +2805,6 @@ async function pollLiveChannelUpdatesInternal(opts?: {
               deliveryMethod: 'telegram_bot_api',
               createdAt: nowIso,
             });
-            if (rec.success && !(rec as any).deduped) {
-              didMutate = true;
-            }
           }
 
           if (maxUpdateId > (config.telegram.lastUpdateId || 0)) {
@@ -2870,7 +2812,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
             configMutated = true;
           }
         }
-      } catch (e) {
+      } catch {
         // Ignore transient Telegram polling errors
       }
     }
@@ -2884,92 +2826,171 @@ async function pollLiveChannelUpdatesInternal(opts?: {
       invalidateSocialStoreCache();
     }
 
-    // Sync any newly arrived LINE OA webhook messages from LineContact (throttled every 12s)
-    if (shouldRunExternalPoll) try {
+    // 2. Batched LINE OA webhook contact backfill (single batched conversation lookup instead of 60 N+1 queries)
+    try {
       const roLiveDb = getReadOnlyLiveLineDb();
       const [localRecentContacts, liveRecentContacts] = await Promise.all([
         getLineContactsFromDb(30),
         getLineContactsFromLiveDbOrSetting(roLiveDb, 30),
       ]);
 
+      const mergedByUid = new Map<string, (typeof localRecentContacts)[number]>();
       for (const contacts of [localRecentContacts, liveRecentContacts]) {
         if (!Array.isArray(contacts)) continue;
         for (const lc of contacts.slice(0, 30)) {
           if (!lc?.userId || !lc.lastMessageText || lc.lastMessageText === '[Followed LINE OA]') {
             continue;
           }
-          const ts = lc.lastInteractionAt || new Date().toISOString();
-          const msgId = `msg_line_wh_${lc.userId.slice(-8)}_${new Date(ts).getTime()}`;
-          const existingConv = await findSocialConversationForContact({
+          const prev = mergedByUid.get(lc.userId);
+          if (
+            !prev ||
+            new Date(lc.lastInteractionAt || 0).getTime() >=
+              new Date(prev.lastInteractionAt || 0).getTime()
+          ) {
+            mergedByUid.set(lc.userId, lc);
+          }
+        }
+      }
+
+      const userIds = Array.from(mergedByUid.keys());
+      if (userIds.length > 0) {
+        const existingConvRows = await prisma.socialConversation.findMany({
+          where: {
             channel: 'line',
-            externalContactId: lc.userId,
+            externalContactId: { in: userIds },
+          },
+          select: {
+            id: true,
+            externalContactId: true,
+            contactName: true,
+            lastMessageText: true,
+            lastMessageDirection: true,
+            lastMessageAt: true,
+          },
+        });
+        const convByUid = new Map(existingConvRows.map((c) => [c.externalContactId, c]));
+
+        for (const lc of mergedByUid.values()) {
+          const lineText = lc.lastMessageText;
+          if (!lineText) continue;
+          const existingConv = convByUid.get(lc.userId);
+          if (!existingConv) continue;
+          if (existingConv.lastMessageText === lineText) continue;
+          const lcMs = new Date(lc.lastInteractionAt || 0).getTime();
+          const convMs = new Date(existingConv.lastMessageAt || 0).getTime();
+          if (existingConv.lastMessageDirection === 'outbound' && lcMs <= convMs) {
+            continue;
+          }
+
+          const hasSameText = await prisma.socialMessage.findFirst({
+            where: {
+              conversationId: existingConv.id,
+              text: lineText,
+            },
+            select: { id: true },
           });
-          if (existingConv && existingConv.lastMessageText !== lc.lastMessageText) {
-            const hasSameText = await prisma.socialMessage.findFirst({
-              where: {
-                conversationId: existingConv.id,
-                text: lc.lastMessageText,
-              },
-              select: { id: true },
+          if (!hasSameText) {
+            const ts = lc.lastInteractionAt || new Date().toISOString();
+            const msgId = `msg_line_wh_${lc.userId.slice(-8)}_${new Date(ts).getTime()}`;
+            await recordInboundSocialMessageInternal({
+              channel: 'line',
+              externalContactId: lc.userId,
+              contactName: lc.displayName || existingConv.contactName,
+              text: lineText,
+              messageId: msgId,
+              deliveryMethod: 'line_api',
+              createdAt: ts,
             });
-            if (!hasSameText) {
-              const rec = await recordInboundSocialMessageInternal({
-                channel: 'line',
-                externalContactId: lc.userId,
-                contactName: lc.displayName || existingConv.contactName,
-                text: lc.lastMessageText,
-                messageId: msgId,
-                deliveryMethod: 'line_api',
-                createdAt: ts,
-              });
-              if (rec.success && !(rec as any).deduped) {
-                didMutate = true;
-              }
-            }
           }
         }
       }
     } catch {}
+  } finally {
+    globalForExternalPoll.__tlsExternalSocialSyncInFlight = false;
+  }
+}
 
-    currentVersion = await getSocialStoreVersion(true);
+/**
+ * Ultra-fast live polling action:
+ * - Checks a 20-byte version stamp first; if nothing changed, returns `{ unchanged: true }` in <20ms!
+ * - Offloads external Telegram/Gmail/LINE-contact sync asynchronously every 15s so live UI sync never stalls.
+ * - Supports delta conversation + delta message delivery (`deltaConversations`, `deltaMessages`) so 1,000+ rows are never re-downloaded on every poll.
+ */
+export async function pollLiveChannelUpdatesAction(opts?: {
+  clientVersion?: string;
+  lastMsgTimestamp?: string;
+  forceFull?: boolean;
+}) {
+  try {
+    await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    return await pollLiveChannelUpdatesInternal(opts);
+  } catch (err: any) {
+    console.error('[pollLiveChannelUpdatesAction] Error:', err);
+    return {
+      success: false,
+      error: err?.message || 'Failed to poll live channels',
+    };
+  }
+}
 
+async function pollLiveChannelUpdatesInternal(opts?: {
+  clientVersion?: string;
+  lastMsgTimestamp?: string;
+  forceFull?: boolean;
+}) {
+  try {
+    const nowMs = Date.now();
+    const lastExtPoll = globalForExternalPoll.__tlsLastExternalSocialPollAt || 0;
+    const shouldRunExternalPoll = Boolean(opts?.forceFull) || nowMs - lastExtPoll >= 15_000;
+    if (shouldRunExternalPoll && !globalForExternalPoll.__tlsExternalSocialSyncInFlight) {
+      globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
+      void runExternalSocialChannelSyncInBackground().catch(() => {});
+    }
+
+    // Always force fresh DB version check on poll so multi-instance Cloud Run stays 100% in sync
+    const dbVersion = await getSocialStoreVersion(true);
     if (
-      !didMutate &&
       !opts?.forceFull &&
       opts?.clientVersion &&
-      opts.clientVersion === currentVersion
+      dbVersion !== '0' &&
+      opts.clientVersion === dbVersion
     ) {
       return {
         success: true,
         unchanged: true,
-        version: currentVersion,
+        version: dbVersion,
         serverTime: new Date().toISOString(),
       };
     }
 
-    const conversations = await querySocialConversations(1000);
-
-    // Delta message delivery when client already has history loaded
+    // Delta conversation + delta message delivery when client already has history loaded
     if (opts?.lastMsgTimestamp && !opts?.forceFull) {
       const cutoffMs = new Date(opts.lastMsgTimestamp).getTime() - 10_000;
       if (Number.isFinite(cutoffMs)) {
-        const deltaMessages = await queryDeltaSocialMessages(new Date(cutoffMs), 500);
+        const sinceDate = new Date(cutoffMs);
+        const [deltaConversations, deltaMessages] = await Promise.all([
+          queryDeltaSocialConversations(sinceDate, 150),
+          queryDeltaSocialMessages(sinceDate, 500),
+        ]);
         return {
           success: true,
           unchanged: false,
-          version: currentVersion,
-          conversations,
+          version: dbVersion,
+          deltaConversations,
           deltaMessages,
           serverTime: new Date().toISOString(),
         };
       }
     }
 
-    const messages = await queryRecentSocialMessages(500);
+    const [conversations, messages] = await Promise.all([
+      querySocialConversations(1000),
+      queryRecentSocialMessages(500),
+    ]);
     return {
       success: true,
       unchanged: false,
-      version: currentVersion,
+      version: dbVersion,
       conversations,
       messages,
       serverTime: new Date().toISOString(),
