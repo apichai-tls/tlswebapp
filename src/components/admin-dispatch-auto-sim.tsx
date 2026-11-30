@@ -147,6 +147,43 @@ const DEFAULT_SETTINGS: SimSettings = {
   useHistoricalPatterns: true,
 };
 
+const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+function getBangkokDateKey(d: Date = new Date()): string {
+  const bkk = new Date(d.getTime() + BANGKOK_OFFSET_MS);
+  const y = bkk.getUTCFullYear();
+  const m = String(bkk.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(bkk.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function isWalkInLocation(loc?: string | null): boolean {
+  const l = String(loc || "").trim().toLowerCase();
+  if (!l) return false;
+  return (
+    l.startsWith("walk-in") ||
+    l.startsWith("walk in") ||
+    l.includes("customer pickup at shop") ||
+    l.includes("customer drop-off at shop") ||
+    l.includes("customer dropoff at shop") ||
+    l.includes("self pickup") ||
+    l.includes("self-pickup")
+  );
+}
+
+function resolveLegScheduledDate(job: Job, legType: "pickup" | "delivery"): Date | null {
+  if (!job) return null;
+  const raw =
+    legType === "pickup"
+      ? job.pickupScheduledAt || job.scheduledAt || null
+      : job.type === "full_service"
+        ? job.deliveryScheduledAt || null
+        : job.deliveryScheduledAt || job.scheduledAt || null;
+  if (!raw) return null;
+  const dt = raw instanceof Date ? new Date(raw.getTime()) : new Date(raw as any);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
 function isValidLatLng(coords?: LatLng | null): coords is LatLng {
   return Boolean(
     coords &&
@@ -279,7 +316,7 @@ export function AdminDispatchAutoSim({
   const showManagementControls = Boolean(canManageAutoAssign && !previewStaffView);
   const isRiderRole = (user?.role || "").toLowerCase() === "rider";
   const canOpenRealJobModal = Boolean(onOpenJobDetail);
-  const todayKey = format(new Date(), "yyyy-MM-dd");
+  const todayKey = getBangkokDateKey(new Date());
   const [viewLiveDateKey, setViewLiveDateKey] = useState<string>(todayKey);
   const isLiveArchiveMode = viewLiveDateKey !== todayKey;
   const dbStateKey = `${viewLiveDateKey}_LIVE_SHADOW`;
@@ -444,21 +481,6 @@ export function AdminDispatchAutoSim({
 
     const result: SerializedSimTask[] = [];
 
-    const isWalkInLocation = (loc?: string | null) => {
-      const l = String(loc || "").trim().toLowerCase();
-      if (!l) return false;
-    
-  return (
-        l.startsWith("walk-in") ||
-        l.startsWith("walk in") ||
-        l.includes("customer pickup at shop") ||
-        l.includes("customer drop-off at shop") ||
-        l.includes("customer dropoff at shop") ||
-        l.includes("self pickup") ||
-        l.includes("self-pickup")
-      );
-    };
-
     for (const j of jobs) {
       if ((j.type as string) === "in_store" && !j.deliveryRiderId && !j.pickupRiderId) {
         continue;
@@ -510,14 +532,10 @@ export function AdminDispatchAutoSim({
         ].includes(j.status);
         const legEligible = includeCompleted ? true : isPickupReady && !isPickupDone;
         if (legEligible && validP) {
-          const sched = j.pickupScheduledAt
-            ? new Date(j.pickupScheduledAt)
-            : j.scheduledAt
-              ? new Date(j.scheduledAt)
-              : new Date(j.createdAt);
-          const schedDayKey = !isNaN(sched.getTime()) ? format(sched, "yyyy-MM-dd") : "";
+          const sched = resolveLegScheduledDate(j, "pickup");
+          const schedDayKey = sched ? getBangkokDateKey(sched) : "";
           const matchesDate = schedDayKey === targetDateKey;
-          if (matchesDate) {
+          if (sched && matchesDate) {
             result.push({
               taskId: `${j.id}-pickup`,
               jobId: j.id,
@@ -570,14 +588,10 @@ export function AdminDispatchAutoSim({
         const legEligible = includeCompleted ? true : isDeliveryReady && !isDeliveryDone;
 
         if (legEligible && validD) {
-          const sched = j.deliveryScheduledAt
-            ? new Date(j.deliveryScheduledAt)
-            : j.scheduledAt
-              ? new Date(j.scheduledAt)
-              : new Date(j.createdAt);
-          const schedDayKey = !isNaN(sched.getTime()) ? format(sched, "yyyy-MM-dd") : "";
+          const sched = resolveLegScheduledDate(j, "delivery");
+          const schedDayKey = sched ? getBangkokDateKey(sched) : "";
           const matchesDate = schedDayKey === targetDateKey;
-          if (matchesDate) {
+          if (sched && matchesDate) {
             result.push({
               taskId: `${j.id}-delivery`,
               jobId: j.id,
@@ -725,7 +739,6 @@ export function AdminDispatchAutoSim({
     }> = [];
 
     setSimState((prev) => {
-      const existingIds = new Set(prev.simTasks.map((t) => t.taskId));
       const newTasksToAppend: SerializedSimTask[] = [];
       const nextCompleted = { ...(prev.completedTaskTimes || {}) };
       const nextAssignments: Record<string, SimAssignmentRecord> = { ...(prev.assignments || {}) };
@@ -816,22 +829,56 @@ export function AdminDispatchAutoSim({
       };
 
       // Sync readiness, CSO paid status, scheduled time, speed, handover mode, and DONE status on existing tasks from live jobs
-      const updatedExistingTasks = prev.simTasks.map((t) => {
+      // Prune any incomplete task whose leg schedule moved off todayKey or became cancelled/TBA/pending/stuck/walk-in (without touching real DB rider)
+      const updatedExistingTasks: SerializedSimTask[] = [];
+      for (const t of prev.simTasks) {
         const realJob = jobById.get(t.jobId);
-        if (!realJob) return t;
+        if (!realJob) {
+          const schedDt = new Date(t.scheduledAtIso);
+          if (!nextCompleted[t.taskId] && (Number.isNaN(schedDt.getTime()) || getBangkokDateKey(schedDt) !== todayKey)) {
+            if (nextAssignments[t.taskId]) delete nextAssignments[t.taskId];
+            if (nextManualUnassigned[t.taskId]) delete nextManualUnassigned[t.taskId];
+            if (nextRejected[t.taskId]) delete nextRejected[t.taskId];
+            changed = true;
+            continue;
+          }
+          updatedExistingTasks.push(t);
+          continue;
+        }
+
+        const isCancelled = realJob.status === "cancel";
+        const legDoneNow = !isCancelled && isRealLegCompleted(realJob, t.legType);
+        const isAlreadyDone = Boolean(nextCompleted[t.taskId]) || legDoneNow;
+
+        if (!isAlreadyDone) {
+          const latestSchedDate = resolveLegScheduledDate(realJob, t.legType);
+          const isOutOfToday = !latestSchedDate || getBangkokDateKey(latestSchedDate) !== todayKey;
+          const isIneligible =
+            isCancelled ||
+            ["tba", "pending"].includes(realJob.status) ||
+            (t.legType === "pickup"
+              ? isWalkInLocation(realJob.pickupLocation)
+              : Boolean(realJob.isStuck) ||
+                ((realJob.type as string) === "in_store" && !realJob.deliveryRiderId) ||
+                isWalkInLocation(realJob.deliveryAddress || realJob.dropoffLocation));
+
+          if (isOutOfToday || isIneligible) {
+            // Remove from today's board state only; never overwrite real Job rider assignment in DB
+            if (nextAssignments[t.taskId]) delete nextAssignments[t.taskId];
+            if (nextManualUnassigned[t.taskId]) delete nextManualUnassigned[t.taskId];
+            if (nextRejected[t.taskId]) delete nextRejected[t.taskId];
+            changed = true;
+            continue;
+          }
+        }
+
         const freshTask = freshTaskById.get(t.taskId);
         let nextTask = t;
 
-        const latestSchedRaw =
-          t.legType === "delivery"
-            ? realJob.deliveryScheduledAt || realJob.scheduledAt
-            : realJob.pickupScheduledAt || realJob.scheduledAt;
-        const latestSchedDate = latestSchedRaw ? new Date(latestSchedRaw) : null;
+        const latestSchedDate = resolveLegScheduledDate(realJob, t.legType);
         const latestSchedIso =
           freshTask?.scheduledAtIso ||
-          (latestSchedDate && !isNaN(latestSchedDate.getTime())
-            ? latestSchedDate.toISOString()
-            : t.scheduledAtIso);
+          (latestSchedDate ? latestSchedDate.toISOString() : t.scheduledAtIso);
         const latestSpeed = freshTask?.serviceSpeed || t.serviceSpeed;
         const latestHandover = freshTask?.handoverMode || t.handoverMode;
         const latestLaundryBranch = freshTask?.laundryBranchId || t.laundryBranchId;
@@ -860,7 +907,7 @@ export function AdminDispatchAutoSim({
             realJob.subStatus === "ready" ||
             realJob.status === "delivery" ||
             String(realJob.status) === "washed" ||
-            isRealLegCompleted(realJob, "delivery");
+            legDoneNow;
           const livePaid = realJob.isPaid !== false;
           if (Boolean(nextTask.isReady) !== liveReady || Boolean(nextTask.isCsoPaid) !== livePaid) {
             nextTask = { ...nextTask, isReady: liveReady, isCsoPaid: livePaid };
@@ -868,14 +915,12 @@ export function AdminDispatchAutoSim({
           }
         } else {
           const livePickupReady =
-            ["accepted", "pickup"].includes(realJob.status) ||
-            isRealLegCompleted(realJob, "pickup");
+            ["accepted", "pickup"].includes(realJob.status) || legDoneNow;
           if (Boolean(nextTask.isReady) !== livePickupReady) {
             nextTask = { ...nextTask, isReady: livePickupReady };
             changed = true;
           }
         }
-        const legDoneNow = isRealLegCompleted(realJob, t.legType);
         if (legDoneNow && !nextCompleted[t.taskId]) {
           const doneDt = realJob.completedAt
             ? new Date(realJob.completedAt)
@@ -886,12 +931,13 @@ export function AdminDispatchAutoSim({
           changed = true;
         }
         syncTaskAssignmentWithRealJob(nextTask, realJob, Boolean(nextCompleted[t.taskId] || legDoneNow));
-        return nextTask;
-      });
+        updatedExistingTasks.push(nextTask);
+      }
 
+      const keptIds = new Set(updatedExistingTasks.map((t) => t.taskId));
       // Append today's active/new jobs (or all today's jobs on initial empty state)
       for (const t of todayAllTasks) {
-        if (existingIds.has(t.taskId)) continue;
+        if (keptIds.has(t.taskId)) continue;
         const realJob = jobById.get(t.jobId);
         const legDone = realJob ? isRealLegCompleted(realJob, t.legType) : false;
         if (prev.simTasks.length === 0 || !legDone) {
@@ -951,6 +997,7 @@ export function AdminDispatchAutoSim({
         if (simState.assignments[t.taskId]) return false;
         if (simState.completedTaskTimes?.[t.taskId]) return false;
         if (simState.manualUnassignedTaskIds?.[t.taskId]) return false;
+        if (getBangkokDateKey(new Date(t.scheduledAtIso)) !== todayKey) return false;
         return true;
       });
       if (hasUnassignedTask) {
@@ -1271,7 +1318,11 @@ export function AdminDispatchAutoSim({
     const { tasks, branchInfos, simClockRef, candidates, riderStackMap } = buildSimCandidates(currentState);
 
     const unassigned = tasks.filter(
-      (t) => !currentState.assignments[t.taskId] && !currentState.manualUnassignedTaskIds?.[t.taskId]
+      (t) =>
+        !t.isCompleted &&
+        !currentState.assignments[t.taskId] &&
+        !currentState.manualUnassignedTaskIds?.[t.taskId] &&
+        getBangkokDateKey(t.scheduledAt) === todayKey
     );
     if (unassigned.length === 0 || candidates.length === 0) {
       return { nextState: currentState, assignedTaskId: null };
@@ -2194,8 +2245,12 @@ export function AdminDispatchAutoSim({
       return a.rider.name.localeCompare(b.rider.name);
     });
 
+    const activeBoardDateKey = isLiveArchiveMode ? viewLiveDateKey : todayKey;
     const unassigned = hydratedTasks.filter(
-      (t) => !assignments[t.taskId] && !t.isCompleted
+      (t) =>
+        !assignments[t.taskId] &&
+        !t.isCompleted &&
+        getBangkokDateKey(t.scheduledAt) === activeBoardDateKey
     );
     const assignedCount = hydratedTasks.length - unassigned.length;
     const pickupTotal = hydratedTasks.filter((t) => t.legType === "pickup").length;
@@ -2212,7 +2267,7 @@ export function AdminDispatchAutoSim({
         deliveryTotal,
       },
     };
-  }, [riders, hydratedTasks, assignments, riderOnlineOverrides, riderBranchOverrides, riderLastLocations, simClockHour, shopLocations, getRiderOriginCoords, settings.respectStrictTimeWindows, settings.ignoreNonMeetupTimeWindows, settings.ignoreBranchRouting]);
+  }, [riders, hydratedTasks, assignments, riderOnlineOverrides, riderBranchOverrides, riderLastLocations, simClockHour, shopLocations, getRiderOriginCoords, settings.respectStrictTimeWindows, settings.ignoreNonMeetupTimeWindows, settings.ignoreBranchRouting, isLiveArchiveMode, viewLiveDateKey, todayKey]);
 
 
   const buildExportRows = () => {
