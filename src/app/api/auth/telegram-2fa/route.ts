@@ -322,12 +322,13 @@ export async function POST(req: NextRequest) {
       });
 
       const msg =
-        `🔑 รหัส OTP รีเซ็ตรหัสผ่าน (That Laundry Shop)\n\n` +
-        `รหัส OTP: ${code}\n` +
-        `👤 บัญชี: ${user.email}\n` +
+        `🔑 Password Reset OTP (That Laundry Shop)\n\n` +
+        `OTP Code: ${code}\n` +
+        `👤 Account: ${user.email}\n` +
         `🌐 IP: ${clientIp}\n` +
-        `⏳ ใช้ได้ภายใน ${OTP_TTL_MINUTES} นาที\n` +
-        `⚠️ หากคุณไม่ได้เป็นผู้ขอรีเซ็ตรหัสผ่าน กรุณาแจ้ง Admin ทันที`;
+        `⏳ Valid for ${OTP_TTL_MINUTES} minutes\n` +
+        `⚠️ If you didn't request this, contact an Admin immediately.\n\n` +
+        `🇹🇭 รหัส OTP รีเซ็ตรหัสผ่าน ใช้ได้ภายใน ${OTP_TTL_MINUTES} นาที (หากไม่ได้ขอรีเซ็ต กรุณาแจ้ง Admin)`;
 
       const sendRes = await sendTelegramAuthMessage(cfg.botToken, link.telegramChatId, msg);
       if (!sendRes.ok) {
@@ -401,7 +402,7 @@ export async function POST(req: NextRequest) {
         await sendTelegramAuthMessage(
           cfg.botToken,
           link.telegramChatId,
-          `✅ เปลี่ยนรหัสผ่านสำเร็จแล้ว!\n👤 บัญชี: ${user.email}\nระบบได้ออกจากระบบในอุปกรณ์เก่าทั้งหมดให้เรียบร้อยแล้วครับ`
+          `✅ Password Updated!\n👤 Account: ${user.email}\nAll previous sessions have been signed out.\n\n🇹🇭 เปลี่ยนรหัสผ่านสำเร็จ และออกจากระบบเครื่องเก่าทั้งหมดแล้ว`
         ).catch(() => {});
       }
 

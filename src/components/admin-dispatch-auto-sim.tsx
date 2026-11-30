@@ -11,19 +11,13 @@ import {
   Download,
   ExternalLink,
   MapPin,
-  Pause,
-  Play,
-  Plus,
   Printer,
-  RefreshCw,
   SlidersHorizontal,
-  Sparkles,
-  StepForward,
-  Trash2,
   X,
   Zap,
 } from "lucide-react";
-import { Customer, Job, jobStore, LatLng, Rider, ShopLocation } from "@/lib/store";
+import { useAuth } from "@/providers/auth-provider";
+import { Job, jobStore, LatLng, Rider, ShopLocation } from "@/lib/store";
 import { calculateRiderCommission } from "@/lib/utils";
 import { useCustomers } from "@/lib/use-customers";
 import {
@@ -33,7 +27,6 @@ import {
   classifyBkkTaskZone,
   extractTaskHandoverMode,
   extractTaskJobProcessingBranchId,
-  getBkkZoneLabel,
   isDedicatedCorporateManTask,
   isSameBuildingTask,
   optimizeSmartRiderRoute,
@@ -99,6 +92,8 @@ export interface SimAssignmentRecord {
   distToNearestStopKm: number;
   score: number;
   insertedStopNumber?: number;
+  syncedToRealJob?: boolean;
+  isPreStaged?: boolean;
 }
 
 interface SimSettings {
@@ -133,6 +128,7 @@ interface PersistedSimState {
   completedTaskTimes?: Record<string, string>;
   riderLastLocations?: Record<string, RiderLastLocationRecord>;
   rejectedRiderIdsByTask?: Record<string, string[]>;
+  manualUnassignedTaskIds?: Record<string, boolean>;
   nextSeq: number;
   settings: SimSettings;
   updatedAt?: string;
@@ -256,175 +252,7 @@ function hydrateSimTask(s: SerializedSimTask, completedAtStr?: string): SimTaskI
   };
 }
 
-function slotIndexToSimDate(slotIndex: number): Date {
-  const base = new Date();
-  const clamped = Math.max(0, Math.min(16, slotIndex));
-  const totalMins = 10 * 60 + 30 + clamped * 30; // 10:30 .. 18:30 (17 slots of 30 mins)
-  base.setHours(Math.floor(totalMins / 60), totalMins % 60, 0, 0);
-  return base;
-}
-
-function shuffleArray<T>(items: T[]): T[] {
-  const arr = [...items];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-// Distribute N simulation jobs evenly across 10:30-18:30 (17 x 30-min slots; rider shift starts at 10:00)
-function buildBalancedSimSlotDates(count: number): Date[] {
-  const slots: number[] = [];
-  while (slots.length < count) {
-    const firstHalf: number[] = [0]; // 10:30 slot
-    const secondHalf: number[] = [];
-    for (let h = 1; h < 9; h++) {
-      const s0 = h * 2 - 1; // :00
-      const s1 = h * 2;     // :30
-      if (Math.random() < 0.5) {
-        firstHalf.push(s0);
-        secondHalf.push(s1);
-      } else {
-        firstHalf.push(s1);
-        secondHalf.push(s0);
-      }
-    }
-    slots.push(...shuffleArray(firstHalf), ...shuffleArray(secondHalf));
-  }
-  return shuffleArray(slots.slice(0, count)).map(slotIndexToSimDate);
-}
-
-function pickLeastUsedSimSlotDate(existingTasks: SerializedSimTask[]): Date {
-  const slotCounts = new Array<number>(18).fill(0);
-  const hourCounts = new Array<number>(9).fill(0);
-  for (const t of existingTasks) {
-    const d = new Date(t.scheduledAtIso);
-    if (Number.isNaN(d.getTime())) continue;
-    const minsFrom10 = (d.getHours() - 10) * 60 + d.getMinutes();
-    const slotIdx = Math.max(0, Math.min(17, Math.floor(minsFrom10 / 30)));
-    slotCounts[slotIdx]++;
-    hourCounts[Math.floor(slotIdx / 2)]++;
-  }
-  const minHourCount = Math.min(...hourCounts);
-  const candidateSlots: number[] = [];
-  for (let s = 0; s < 18; s++) {
-    if (hourCounts[Math.floor(s / 2)] === minHourCount) {
-      candidateSlots.push(s);
-    }
-  }
-  const minSlotCount = Math.min(...candidateSlots.map((s) => slotCounts[s]));
-  const bestSlots = candidateSlots.filter((s) => slotCounts[s] === minSlotCount);
-  const chosen = bestSlots[Math.floor(Math.random() * bestSlots.length)] ?? 0;
-  return slotIndexToSimDate(chosen);
-}
-
-function createRandomSimTask(
-  seq: number,
-  crmPool: Customer[],
-  shopLocations: ShopLocation[],
-  effectiveArea: string,
-  forcedLegType?: "pickup" | "delivery",
-  forcedScheduledAt?: Date
-): SerializedSimTask | null {
-  if (crmPool.length === 0) return null;
-
-  const cust = crmPool[Math.floor(Math.random() * crmPool.length)];
-  const lat = Number(cust.defaultCoords?.lat ?? (cust as any).defaultLat ?? 0);
-  const lng = Number(cust.defaultCoords?.lng ?? (cust as any).defaultLng ?? 0);
-  const address = (cust.defaultAddress || cust.secondaryAddress || cust.name || "Bangkok").trim();
-
-  // Resolve branch for the job (match customer branchId or closest shop in area)
-  let branchId = cust.branchId || "";
-  const validShop = shopLocations.find((s) => s.id === branchId);
-  if (!validShop) {
-    const areaShops =
-      effectiveArea === "ALL"
-        ? shopLocations
-        : shopLocations.filter((s) => (s.area || "").toUpperCase() === effectiveArea.toUpperCase());
-    const poolShops = areaShops.length > 0 ? areaShops : shopLocations;
-    if (poolShops.length > 0) {
-      let bestShop = poolShops[0];
-      let bestDist = Infinity;
-      for (const s of poolShops) {
-        const d = calculateEstimatedDistanceKm({ lat, lng }, s.coords);
-        if (d < bestDist) {
-          bestDist = d;
-          bestShop = s;
-        }
-      }
-      branchId = bestShop.id;
-    } else {
-      branchId = "shop-head";
-    }
-  }
-
-  const legType: "pickup" | "delivery" =
-    forcedLegType || (Math.random() < 0.5 ? "pickup" : "delivery");
-  const handoverMode: "lobby" | "meetup" = Math.random() < 0.35 ? "meetup" : "lobby";
-  const isReady = legType === "pickup" ? true : Math.random() < 0.7;
-  const isCsoPaid = legType === "pickup" ? true : Math.random() < 0.7;
-
-  const speedRoll = Math.random();
-  const serviceSpeed: SerializedSimTask["serviceSpeed"] =
-    speedRoll < 0.1 ? "express_100" : speedRoll < 0.25 ? "express_50" : "standard";
-
-  // Random time between 10:30 and 18:30 today if not forced (rider shift starts at 10:00)
-  let sched = forcedScheduledAt;
-  if (!sched) {
-    const base = new Date();
-    const slotIndex = Math.floor(Math.random() * 17); // 0..16 -> 10:30..18:30 (30-min steps)
-    const totalMins = 10 * 60 + 30 + slotIndex * 30;
-    base.setHours(Math.floor(totalMins / 60), totalMins % 60, 0, 0);
-    sched = base;
-  }
-
-  // Assign laundry branch (where laundry is stored for Delivery, or where it must be returned for Pickup)
-  let laundryBranchId = branchId;
-  if (branchId !== "SHOP-MOLCJ2X8") {
-    // BKK: ~55% Soi 15 (shop-head), ~45% Phattanakarn (SHOP-MOGWZ0X0)
-    laundryBranchId = Math.random() < 0.55 ? "shop-head" : "SHOP-MOGWZ0X0";
-  }
-
-  const originShop = shopLocations.find((s) => s.id === laundryBranchId) || shopLocations.find((s) => s.id === branchId);
-  const simDistKm =
-    originShop && isValidLatLng(originShop.coords) && isValidLatLng({ lat, lng })
-      ? calculateEstimatedDistanceKm(originShop.coords, { lat, lng })
-      : 2;
-  const commRes = calculateRiderCommission({
-    customer: cust,
-    isPickup: legType === "pickup",
-    pickupDist: simDistKm,
-    isDelivery: legType === "delivery",
-    deliveryDist: simDistKm,
-    isVIP: Boolean(cust.isVIP),
-    noRiderCommission: Boolean(originShop?.noCommission),
-  });
-  const commissionBaht = legType === "pickup" ? commRes.pickupCommission : commRes.deliveryCommission;
-
-  const jobId = `SIM-${String(seq).padStart(3, "0")}`;
-  return {
-    taskId: `${jobId}-${legType}`,
-    jobId,
-    customerId: cust.id,
-    customerName: cust.name,
-    customerPhone: cust.phone || "-",
-    branchId,
-    laundryBranchId,
-    legType,
-    handoverMode,
-    isReady,
-    isCsoPaid,
-    scheduledAtIso: sched.toISOString(),
-    targetLocation: address,
-    targetCoords: { lat, lng },
-    serviceSpeed,
-    commissionBaht,
-  };
-}
-
 export function AdminDispatchAutoSim({
-  mode = "sim",
   canManageAutoAssign = false,
   allJobs = [],
   riders,
@@ -435,7 +263,6 @@ export function AdminDispatchAutoSim({
   getRiderOriginCoords,
   onOpenJobDetail,
 }: {
-  mode?: "sim" | "live_shadow";
   canManageAutoAssign?: boolean;
   allJobs?: Job[];
   riders: Rider[];
@@ -446,14 +273,16 @@ export function AdminDispatchAutoSim({
   getRiderOriginCoords: (rider: Rider) => LatLng;
   onOpenJobDetail?: (job: Job) => void;
 }) {
+  const { user } = useAuth();
   const customers = useCustomers();
-  const isLiveShadow = mode === "live_shadow";
   const [previewStaffView, setPreviewStaffView] = useState<boolean>(false);
-  const showManagementControls = Boolean(!isLiveShadow || (canManageAutoAssign && !previewStaffView));
+  const showManagementControls = Boolean(canManageAutoAssign && !previewStaffView);
+  const isRiderRole = (user?.role || "").toLowerCase() === "rider";
+  const canOpenRealJobModal = Boolean(onOpenJobDetail);
   const todayKey = format(new Date(), "yyyy-MM-dd");
   const [viewLiveDateKey, setViewLiveDateKey] = useState<string>(todayKey);
-  const isLiveArchiveMode = isLiveShadow && viewLiveDateKey !== todayKey;
-  const dbStateKey = isLiveShadow ? `${viewLiveDateKey}_LIVE_SHADOW` : `${todayKey}_SANDBOX`;
+  const isLiveArchiveMode = viewLiveDateKey !== todayKey;
+  const dbStateKey = `${viewLiveDateKey}_LIVE_SHADOW`;
 
   const [simState, setSimState] = useState<PersistedSimState>({
     dateKey: todayKey,
@@ -462,52 +291,94 @@ export function AdminDispatchAutoSim({
     nextSeq: 1,
     settings: DEFAULT_SETTINGS,
   });
+  const simStateRef = useRef<PersistedSimState>(simState);
+  simStateRef.current = simState;
+
   const [isDbLoaded, setIsDbLoaded] = useState(false);
   const [syncStatus, setSyncStatus] = useState<"loading" | "synced" | "saving" | "error">("loading");
   const [isAutoAssignRunning, setIsAutoAssignRunning] = useState(false);
-  const [isTimePlaying, setIsTimePlaying] = useState(false);
-  const [simBatchSize, setSimBatchSize] = useState<number>(35);
-  const [selectedLiveDate, setSelectedLiveDate] = useState<string>(todayKey);
-  const [liveIncludeCompleted, setLiveIncludeCompleted] = useState<boolean>(false);
-  const [isLoadingLiveDate, setIsLoadingLiveDate] = useState<boolean>(false);
   const [historicalJobsForDate, setHistoricalJobsForDate] = useState<Job[]>([]);
   const [realMetaByJobId, setRealMetaByJobId] = useState<Record<string, JobRealAssignmentMeta>>({});
   const fetchedMetaIdsRef = useRef<Set<string>>(new Set());
   const lastSavedJsonRef = useRef<string>("");
 
-  // Eligible CRM customers with valid GPS coordinates AND real delivery/pickup address (not '-' or shop address)
-  const eligibleCrmPool = useMemo(() => {
-    return customers.filter((c) => {
-      const lat = Number(c.defaultCoords?.lat ?? (c as any).defaultLat ?? 0);
-      const lng = Number(c.defaultCoords?.lng ?? (c as any).defaultLng ?? 0);
-      if (!isValidLatLng({ lat, lng })) return false;
+  const [draggedTask, setDraggedTask] = useState<SimTaskItem | null>(null);
+  const draggedTaskRef = useRef<SimTaskItem | null>(null);
+  const dragFromRiderIdRef = useRef<string | undefined>(undefined);
+  const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
+  const [syncingTaskIds, setSyncingTaskIds] = useState<Set<string>>(new Set());
+  const inFlightRealSyncRef = useRef<Map<string, { riderId: string; ts: number }>>(new Map());
 
-      const rawAddr = String(c.defaultAddress || "").trim();
-      if (!rawAddr || rawAddr === "-" || rawAddr.length < 4) return false;
-      const addrLower = rawAddr.toLowerCase();
-      if (
-        addrLower === "n/a" ||
-        addrLower === "none" ||
-        addrLower.includes("that laundry shop") ||
-        addrLower.includes("15 sukhumvit res") ||
-        addrLower.includes("customer pickup at shop") ||
-        addrLower.includes("kamphaeng phet 7") ||
-        addrLower.includes("soi kho pai 4") ||
-        addrLower.startsWith("walk-in") ||
-        addrLower.startsWith("walk in")
-      ) {
-        return false;
-      }
+  const getRealRiderIdForLeg = (job: Job, legType: "pickup" | "delivery"): string => {
+    if (legType === "pickup") {
+      return String(job.pickupRiderId || (job.type !== "delivery" ? job.riderId : "") || "").trim();
+    }
+    return String(job.deliveryRiderId || "").trim();
+  };
 
-      if (effectiveArea === "PTY") {
-        return lat < 13.3 || (c.branchId || "").includes("MOLCJ2X8");
-      }
-      if (effectiveArea === "BKK") {
-        return lat >= 13.3;
+  const syncRealJobRiderAssignment = async (
+    task: { taskId: string; jobId: string; legType: "pickup" | "delivery"; scheduledAt: Date },
+    targetRiderId: string,
+    actorOverride?: { actorId?: string; actorName?: string; actorRole?: string }
+  ): Promise<boolean> => {
+    if (String(task.jobId).startsWith("SIM-")) return true;
+    const syncTs = Date.now();
+    inFlightRealSyncRef.current.set(task.taskId, { riderId: targetRiderId, ts: syncTs });
+    setSyncingTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(task.taskId);
+      return next;
+    });
+    const actorDetails =
+      actorOverride ||
+      (user
+        ? {
+            actorId: user.id,
+            actorName: user.name || user.email,
+            actorRole: user.role,
+          }
+        : undefined);
+    try {
+      const inStore = jobStore.getSnapshot().some((j) => j.id === task.jobId && Boolean(j.legs));
+      if (inStore) {
+        if (task.legType === "pickup") {
+          await jobStore.assignPickupRider(task.jobId, targetRiderId, task.scheduledAt, actorDetails);
+        } else {
+          await jobStore.assignDeliveryRider(task.jobId, targetRiderId, task.scheduledAt, actorDetails);
+        }
+      } else {
+        if (task.legType === "pickup") {
+          await jobStore.updateJobDetails(
+            task.jobId,
+            { pickupRiderId: targetRiderId, pickupScheduledAt: task.scheduledAt },
+            actorDetails
+          );
+        } else {
+          await jobStore.updateJobDetails(
+            task.jobId,
+            { deliveryRiderId: targetRiderId, deliveryScheduledAt: task.scheduledAt },
+            actorDetails
+          );
+        }
       }
       return true;
-    });
-  }, [customers, effectiveArea]);
+    } catch (err) {
+      console.error("[AutoAssignLive] Failed to sync real rider assignment:", err);
+      return false;
+    } finally {
+      setSyncingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.taskId);
+        return next;
+      });
+      setTimeout(() => {
+        const cur = inFlightRealSyncRef.current.get(task.taskId);
+        if (cur && cur.ts === syncTs) {
+          inFlightRealSyncRef.current.delete(task.taskId);
+        }
+      }, 4000);
+    }
+  };
 
   const isRealLegCompleted = (j: Job, legType: "pickup" | "delivery"): boolean => {
     if (legType === "pickup") {
@@ -571,10 +442,6 @@ export function AdminDispatchAutoSim({
       });
     }
 
-    const now = new Date();
-    const todayEnd = new Date(now);
-    todayEnd.setHours(23, 59, 59, 999);
-    const isSpecificPastOrTargetDate = includeCompleted || targetDateKey !== todayKey;
     const result: SerializedSimTask[] = [];
 
     const isWalkInLocation = (loc?: string | null) => {
@@ -649,9 +516,7 @@ export function AdminDispatchAutoSim({
               ? new Date(j.scheduledAt)
               : new Date(j.createdAt);
           const schedDayKey = !isNaN(sched.getTime()) ? format(sched, "yyyy-MM-dd") : "";
-          const matchesDate = isLiveShadow || isSpecificPastOrTargetDate
-            ? schedDayKey === targetDateKey
-            : sched <= todayEnd;
+          const matchesDate = schedDayKey === targetDateKey;
           if (matchesDate) {
             result.push({
               taskId: `${j.id}-pickup`,
@@ -711,9 +576,7 @@ export function AdminDispatchAutoSim({
               ? new Date(j.scheduledAt)
               : new Date(j.createdAt);
           const schedDayKey = !isNaN(sched.getTime()) ? format(sched, "yyyy-MM-dd") : "";
-          const matchesDate = isLiveShadow || isSpecificPastOrTargetDate
-            ? schedDayKey === targetDateKey
-            : sched <= todayEnd;
+          const matchesDate = schedDayKey === targetDateKey;
           if (matchesDate) {
             result.push({
               taskId: `${j.id}-delivery`,
@@ -747,18 +610,16 @@ export function AdminDispatchAutoSim({
     return result;
   };
 
-  // Fetch historical jobs whenever selectedLiveDate changes (for Sim date pull & Live today)
+  // Fetch historical jobs whenever todayKey changes for Live queue sync
   useEffect(() => {
-    const targetDate = isLiveShadow ? todayKey : selectedLiveDate;
-    if (!targetDate) return;
+    if (!todayKey) return;
     let cancelled = false;
-    const base = new Date(`${targetDate}T00:00:00`);
+    const base = new Date(`${todayKey}T00:00:00`);
     if (isNaN(base.getTime())) return;
     const start = new Date(base);
     start.setDate(start.getDate() - 3);
     const end = new Date(base);
     end.setDate(end.getDate() + 1);
-    setIsLoadingLiveDate(true);
     jobStore
       .fetchHistoricalJobs(start, end)
       .then((fetched) => {
@@ -766,15 +627,12 @@ export function AdminDispatchAutoSim({
           setHistoricalJobsForDate(fetched);
         }
       })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setIsLoadingLiveDate(false);
-      });
-  
-  return () => {
+      .catch(() => {});
+
+    return () => {
       cancelled = true;
     };
-  }, [isLiveShadow, selectedLiveDate, todayKey]);
+  }, [todayKey]);
 
   const mergedLiveJobs = useMemo<Job[]>(() => {
     const map = new Map<string, Job>();
@@ -786,11 +644,9 @@ export function AdminDispatchAutoSim({
   }, [allJobs, historicalJobsForDate]);
 
   const liveProductionTasks = useMemo<SerializedSimTask[]>(() => {
-    const targetDate = isLiveShadow ? todayKey : selectedLiveDate;
-    const incComp = isLiveShadow ? false : liveIncludeCompleted;
-    return buildLiveTasksForDate(mergedLiveJobs, targetDate, incComp);
+    return buildLiveTasksForDate(mergedLiveJobs, todayKey, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLiveShadow, mergedLiveJobs, selectedLiveDate, todayKey, liveIncludeCompleted, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]);
+  }, [mergedLiveJobs, todayKey, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]);
 
   // Build historical dispatch behavior profile (30D) for Learned Dispatcher Mode checkbox
   const historicalDispatchProfile = useMemo(() => {
@@ -815,6 +671,7 @@ export function AdminDispatchAutoSim({
             completedTaskTimes: res.state.completedTaskTimes || {},
             riderLastLocations: res.state.riderLastLocations || {},
             rejectedRiderIdsByTask: res.state.rejectedRiderIdsByTask || {},
+            manualUnassignedTaskIds: res.state.manualUnassignedTaskIds || {},
             nextSeq: res.state.nextSeq || res.state.simTasks.length + 1,
             settings: { ...DEFAULT_SETTINGS, ...(res.state.settings || {}) },
             updatedAt: res.state.updatedAt,
@@ -847,22 +704,116 @@ export function AdminDispatchAutoSim({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbStateKey]);
 
-  // Auto-Assign Live:
+  // Auto-Assign Live (2-Way Full Live Sync):
   // 1) Auto-pull today's jobs on initial open AND new jobs created mid-day into Unassigned Queue
   // 2) Keep finished legs in place and mark them as DONE when real job status completes
+  // 3) Synchronize real Job pickupRiderId / deliveryRiderId changes bidirectionally with board state
   useEffect(() => {
-    if (!isLiveShadow || isLiveArchiveMode || !isDbLoaded) return;
+    if (isLiveArchiveMode || !isDbLoaded) return;
     const todayAllTasks = buildLiveTasksForDate(mergedLiveJobs, todayKey, true);
     const freshTaskById = new Map<string, SerializedSimTask>();
     for (const ft of todayAllTasks) freshTaskById.set(ft.taskId, ft);
     const jobById = new Map<string, Job>();
     for (const j of mergedLiveJobs) jobById.set(j.id, j);
 
+    const promotionsToCommit: Array<{
+      taskId: string;
+      jobId: string;
+      legType: "pickup" | "delivery";
+      scheduledAt: Date;
+      riderId: string;
+    }> = [];
+
     setSimState((prev) => {
       const existingIds = new Set(prev.simTasks.map((t) => t.taskId));
       const newTasksToAppend: SerializedSimTask[] = [];
       const nextCompleted = { ...(prev.completedTaskTimes || {}) };
+      const nextAssignments: Record<string, SimAssignmentRecord> = { ...(prev.assignments || {}) };
+      const nextManualUnassigned: Record<string, boolean> = { ...(prev.manualUnassignedTaskIds || {}) };
+      const nextRejected: Record<string, string[]> = { ...(prev.rejectedRiderIdsByTask || {}) };
       let changed = false;
+
+      const syncTaskAssignmentWithRealJob = (task: SerializedSimTask, realJob: Job, isDone: boolean) => {
+        if (isDone) return;
+        const pendingSync = inFlightRealSyncRef.current.get(task.taskId);
+        if (pendingSync && Date.now() - pendingSync.ts < 4000) return;
+
+        const realRiderId = getRealRiderIdForLeg(realJob, task.legType);
+        const curRec = nextAssignments[task.taskId];
+        const isRunnable =
+          task.legType === "delivery" ? task.isReady !== false && task.isCsoPaid !== false : task.isReady !== false;
+
+        if (realRiderId) {
+          if (!curRec || curRec.simRiderId !== realRiderId || !curRec.syncedToRealJob || curRec.isPreStaged) {
+            const matchedSameRider = curRec && curRec.simRiderId === realRiderId;
+            nextAssignments[task.taskId] = matchedSameRider
+              ? { ...curRec, syncedToRealJob: true, isPreStaged: false }
+              : {
+                  taskId: task.taskId,
+                  jobId: task.jobId,
+                  legType: task.legType,
+                  simRiderId: realRiderId,
+                  assignedAt: new Date().toISOString(),
+                  reason: "🔄 Synced from Real Job (ซิงก์จากงานจริง All Jobs / Rider)",
+                  detourKm: 0,
+                  distFromRiderKm: 0,
+                  distToNearestStopKm: 0,
+                  score: 0,
+                  syncedToRealJob: true,
+                  isPreStaged: false,
+                };
+            if (nextManualUnassigned[task.taskId]) {
+              delete nextManualUnassigned[task.taskId];
+            }
+            if (nextRejected[task.taskId]?.includes(realRiderId)) {
+              nextRejected[task.taskId] = nextRejected[task.taskId].filter((rid) => rid !== realRiderId);
+            }
+            changed = true;
+          }
+        } else {
+          if (curRec?.syncedToRealJob) {
+            let isRiderSelfCancelled = false;
+            if (realJob.adminNotesJson) {
+              try {
+                const parsedNotes = JSON.parse(realJob.adminNotesJson);
+                if (
+                  parsedNotes?.riderCancelAlert &&
+                  !parsedNotes.riderCancelAlert.acknowledged &&
+                  parsedNotes.riderCancelAlert.legType === task.legType
+                ) {
+                  isRiderSelfCancelled = true;
+                }
+              } catch {}
+            }
+            const prevRiderId = curRec.simRiderId;
+            delete nextAssignments[task.taskId];
+            if (isRiderSelfCancelled && prevRiderId) {
+              const curRej = nextRejected[task.taskId] || [];
+              if (!curRej.includes(prevRiderId)) {
+                nextRejected[task.taskId] = [...curRej, prevRiderId];
+              }
+            } else {
+              nextManualUnassigned[task.taskId] = true;
+            }
+            changed = true;
+          } else if (curRec?.isPreStaged && isRunnable) {
+            const schedDt = new Date(task.scheduledAtIso);
+            nextAssignments[task.taskId] = {
+              ...curRec,
+              isPreStaged: false,
+              syncedToRealJob: true,
+            };
+            promotionsToCommit.push({
+              taskId: task.taskId,
+              jobId: task.jobId,
+              legType: task.legType,
+              scheduledAt: isNaN(schedDt.getTime()) ? new Date() : schedDt,
+              riderId: curRec.simRiderId,
+            });
+            changed = true;
+          }
+        }
+      };
 
       // Sync readiness, CSO paid status, scheduled time, speed, handover mode, and DONE status on existing tasks from live jobs
       const updatedExistingTasks = prev.simTasks.map((t) => {
@@ -924,7 +875,8 @@ export function AdminDispatchAutoSim({
             changed = true;
           }
         }
-        if (isRealLegCompleted(realJob, t.legType) && !nextCompleted[t.taskId]) {
+        const legDoneNow = isRealLegCompleted(realJob, t.legType);
+        if (legDoneNow && !nextCompleted[t.taskId]) {
           const doneDt = realJob.completedAt
             ? new Date(realJob.completedAt)
             : realJob.updatedAt
@@ -933,6 +885,7 @@ export function AdminDispatchAutoSim({
           nextCompleted[t.taskId] = !isNaN(doneDt.getTime()) ? format(doneDt, "HH:mm") : "Done";
           changed = true;
         }
+        syncTaskAssignmentWithRealJob(nextTask, realJob, Boolean(nextCompleted[t.taskId] || legDoneNow));
         return nextTask;
       });
 
@@ -951,6 +904,9 @@ export function AdminDispatchAutoSim({
                 : new Date();
             nextCompleted[t.taskId] = !isNaN(doneDt.getTime()) ? format(doneDt, "HH:mm") : "Done";
           }
+          if (realJob) {
+            syncTaskAssignmentWithRealJob(t, realJob, Boolean(nextCompleted[t.taskId] || legDone));
+          }
           changed = true;
         }
       }
@@ -959,36 +915,62 @@ export function AdminDispatchAutoSim({
       return {
         ...prev,
         simTasks: [...updatedExistingTasks, ...newTasksToAppend],
+        assignments: nextAssignments,
         completedTaskTimes: nextCompleted,
+        manualUnassignedTaskIds: nextManualUnassigned,
+        rejectedRiderIdsByTask: nextRejected,
         nextSeq: Math.max(prev.nextSeq || 1, updatedExistingTasks.length + newTasksToAppend.length + 1),
       };
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLiveShadow, isDbLoaded, mergedLiveJobs, todayKey, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]);
 
-  // Auto-Assign Live: automatically start Auto-Assign whenever >= 10:30 Asia/Bangkok, at least 1 rider is online/busy, and unassigned tasks exist (including Wave 5 Not Ready pre-staging)
+    if (promotionsToCommit.length > 0) {
+      for (const promo of promotionsToCommit) {
+        void syncRealJobRiderAssignment(
+          { taskId: promo.taskId, jobId: promo.jobId, legType: promo.legType, scheduledAt: promo.scheduledAt },
+          promo.riderId,
+          { actorName: "Auto-Assign Live", actorRole: "system" }
+        );
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDbLoaded, mergedLiveJobs, todayKey, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]);
+
+  // Auto-Assign Live: automatically start Auto-Assign whenever >= 09:50 Asia/Bangkok, at least 1 rider is online/busy, and unassigned tasks exist (including Wave 5 Not Ready pre-staging)
   useEffect(() => {
-    if (!isLiveShadow || isLiveArchiveMode || !isDbLoaded || isAutoAssignRunning) return;
+    if (isLiveArchiveMode || !isDbLoaded || isAutoAssignRunning) return;
+    const AUTO_ASSIGN_START_MINUTES = 9 * 60 + 50; // 09:50 Asia/Bangkok
+    const tryStartAutoAssign = () => {
+      const hasOnlineRider = riders.some((r) => {
+        const override = simState.riderOnlineOverrides?.[r.id];
+        return override !== undefined
+          ? override
+          : ["online", "busy"].includes((r.status || "").toLowerCase());
+      });
+      if (!hasOnlineRider) return;
+      const hasUnassignedTask = simState.simTasks.some((t) => {
+        if (simState.assignments[t.taskId]) return false;
+        if (simState.completedTaskTimes?.[t.taskId]) return false;
+        if (simState.manualUnassignedTaskIds?.[t.taskId]) return false;
+        return true;
+      });
+      if (hasUnassignedTask) {
+        setIsAutoAssignRunning(true);
+      }
+    };
+
     const bkkNow = new Date(Date.now() + 7 * 60 * 60 * 1000);
     const bkkMins = bkkNow.getUTCHours() * 60 + bkkNow.getUTCMinutes();
-    if (bkkMins < 10 * 60 + 30) return;
-    const hasOnlineRider = riders.some((r) => {
-      const override = simState.riderOnlineOverrides?.[r.id];
-      return override !== undefined
-        ? override
-        : ["online", "busy"].includes((r.status || "").toLowerCase());
-    });
-    if (!hasOnlineRider) return;
-    const hasUnassignedTask = simState.simTasks.some((t) => {
-      if (simState.assignments[t.taskId]) return false;
-      if (simState.completedTaskTimes?.[t.taskId]) return false;
-      return true;
-    });
-    if (hasUnassignedTask) {
-      setIsAutoAssignRunning(true);
+    if (bkkMins < AUTO_ASSIGN_START_MINUTES) {
+      const delayMs = Math.max(
+        1000,
+        (AUTO_ASSIGN_START_MINUTES - bkkMins) * 60_000 - bkkNow.getUTCSeconds() * 1000 + 1000
+      );
+      const timer = setTimeout(tryStartAutoAssign, delayMs);
+      return () => clearTimeout(timer);
     }
+
+    tryStartAutoAssign();
   }, [
-    isLiveShadow,
     isDbLoaded,
     isAutoAssignRunning,
     riders,
@@ -996,6 +978,7 @@ export function AdminDispatchAutoSim({
     simState.simTasks,
     simState.assignments,
     simState.completedTaskTimes,
+    simState.manualUnassignedTaskIds,
   ]);
 
   // Fetch real job creation & storefront assignment timestamps from ActivityLog
@@ -1037,6 +1020,7 @@ export function AdminDispatchAutoSim({
       completedTaskTimes: payload.completedTaskTimes || {},
       riderLastLocations: payload.riderLastLocations || {},
       rejectedRiderIdsByTask: payload.rejectedRiderIdsByTask || {},
+      manualUnassignedTaskIds: payload.manualUnassignedTaskIds || {},
       nextSeq: payload.nextSeq,
       settings: payload.settings,
     });
@@ -1054,6 +1038,7 @@ export function AdminDispatchAutoSim({
           completedTaskTimes: p.completedTaskTimes || {},
           riderLastLocations: p.riderLastLocations || {},
           rejectedRiderIdsByTask: p.rejectedRiderIdsByTask || {},
+          manualUnassignedTaskIds: p.manualUnassignedTaskIds || {},
           nextSeq: p.nextSeq,
           settings: p.settings,
         });
@@ -1183,7 +1168,7 @@ export function AdminDispatchAutoSim({
         })
         .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime()),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [simState.simTasks, completedTaskTimes, shopLocations, customers, mergedLiveJobs, isLiveShadow]
+    [simState.simTasks, completedTaskTimes, shopLocations, customers, mergedLiveJobs]
   );
 
   const isSimTaskRunnable = (t: SimTaskItem): boolean =>
@@ -1200,17 +1185,11 @@ export function AdminDispatchAutoSim({
     const compMap = currentState.completedTaskTimes || {};
     const lastLocMap = currentState.riderLastLocations || {};
     const curHour = currentState.simClockHour ?? 10;
-    const activeDateKey = isLiveShadow ? selectedLiveDate : todayKey;
+    const activeDateKey = todayKey;
     const simClockRef = getSimClockDate(curHour, activeDateKey);
 
     const tasks = currentState.simTasks
-      .map((s) => {
-        const hydrated = hydrateSimTask(s, compMap[s.taskId]);
-        if (!isLiveShadow) {
-          hydrated.commissionBaht = computeSimTaskCommission(s, hydrated);
-        }
-        return hydrated;
-      })
+      .map((s) => hydrateSimTask(s, compMap[s.taskId]))
       .sort((a, b) => {
         const tierA = a.expressInfo?.isExpress ? (a.expressInfo.is100 ? 2 : 1) : 0;
         const tierB = b.expressInfo?.isExpress ? (b.expressInfo.is100 ? 2 : 1) : 0;
@@ -1282,10 +1261,18 @@ export function AdminDispatchAutoSim({
   // Wave 5: Blocked Staging Jobs (Not Ready / Unpaid CSO -> Pre-assigned to matching branch & zone at bottom of stack)
   const assignOneNextTask = (
     currentState: PersistedSimState
-  ): { nextState: PersistedSimState; assignedTaskId: string | null } => {
+  ): {
+    nextState: PersistedSimState;
+    assignedTaskId: string | null;
+    assignedTask?: SimTaskItem;
+    assignedRiderId?: string;
+    isPreStaged?: boolean;
+  } => {
     const { tasks, branchInfos, simClockRef, candidates, riderStackMap } = buildSimCandidates(currentState);
 
-    const unassigned = tasks.filter((t) => !currentState.assignments[t.taskId]);
+    const unassigned = tasks.filter(
+      (t) => !currentState.assignments[t.taskId] && !currentState.manualUnassignedTaskIds?.[t.taskId]
+    );
     if (unassigned.length === 0 || candidates.length === 0) {
       return { nextState: currentState, assignedTaskId: null };
     }
@@ -1296,8 +1283,15 @@ export function AdminDispatchAutoSim({
     const commitAssignment = (
       task: SimTaskItem,
       suggestion: RiderAutoAssignSuggestion,
-      prefixTag?: string
-    ): { nextState: PersistedSimState; assignedTaskId: string } => {
+      prefixTag?: string,
+      isPreStaged = false
+    ): {
+      nextState: PersistedSimState;
+      assignedTaskId: string;
+      assignedTask: SimTaskItem;
+      assignedRiderId: string;
+      isPreStaged: boolean;
+    } => {
       const isManDedicated = isDedicatedCorporateManTask(task);
       const tags: string[] = [];
       if (isManDedicated) tags.push("Dedicated Rider (Man Only)");
@@ -1321,10 +1315,15 @@ export function AdminDispatchAutoSim({
               distToNearestStopKm: suggestion.distToNearestStopKm,
               score: Math.round(suggestion.score * 100) / 100,
               insertedStopNumber: suggestion.insertedStopNumber,
+              syncedToRealJob: !isPreStaged,
+              isPreStaged,
             },
           },
         },
         assignedTaskId: task.taskId,
+        assignedTask: task,
+        assignedRiderId: suggestion.riderId,
+        isPreStaged,
       };
     };
 
@@ -1423,7 +1422,7 @@ export function AdminDispatchAutoSim({
             }
           }
           if (bestStartTask && bestStartSug) {
-            return commitAssignment(bestStartTask, bestStartSug, "🏁 Start รับผ้าที่สาขาก่อน");
+            return commitAssignment(bestStartTask, bestStartSug, "🏁 Start at Home Branch (รับผ้าที่สาขาก่อน)");
           }
         }
       }
@@ -1642,9 +1641,9 @@ export function AdminDispatchAutoSim({
             distToNearestStopKm: bestDistKm,
             insertedStopNumber: (bestCand.totalDayCount ?? 0) + 1,
             score: bestStagingScore,
-            reason: `⏳ Pre-staged @ ${bTask.laundryBranchLabel} (รอ Ready / CSO Paid • โซนห่าง ${bestDistKm} km)`,
+            reason: `⏳ Pre-staged @ ${bTask.laundryBranchLabel} (รอ Ready / CSO Paid • ${bestDistKm} km)`,
           };
-          return commitAssignment(bTask, stagingSug);
+          return commitAssignment(bTask, stagingSug, undefined, true);
         }
       }
     }
@@ -1652,237 +1651,97 @@ export function AdminDispatchAutoSim({
     return { nextState: currentState, assignedTaskId: null };
   };
 
-  // Staggered drip timer when "Auto Assign" is running (ทยอยกระจายงานทีละใบ)
+  // Staggered drip timer when "Auto Assign" is running (ทยอยกระจายงานทีละใบ + Sync Rider จริงสำหรับงานพร้อมวิ่ง)
   useEffect(() => {
     if (!isAutoAssignRunning) return;
 
     const timer = setInterval(() => {
-      setSimState((prev) => {
-        const { nextState, assignedTaskId } = assignOneNextTask(prev);
-        if (!assignedTaskId) {
-          setIsAutoAssignRunning(false);
-          return prev;
-        }
-        return nextState;
-      });
+      const curState = simStateRef.current;
+      const { nextState, assignedTaskId, assignedTask, assignedRiderId, isPreStaged } =
+        assignOneNextTask(curState);
+      if (!assignedTaskId) {
+        setIsAutoAssignRunning(false);
+        return;
+      }
+      setSimState(nextState);
+      if (assignedTask && assignedRiderId && !isPreStaged) {
+        void syncRealJobRiderAssignment(
+          {
+            taskId: assignedTask.taskId,
+            jobId: assignedTask.job.id,
+            legType: assignedTask.legType,
+            scheduledAt: assignedTask.scheduledAt,
+          },
+          assignedRiderId,
+          { actorName: "Auto-Assign Live", actorRole: "system" }
+        );
+      }
     }, 150);
 
-  
-  return () => clearInterval(timer);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAutoAssignRunning, riders, shopLocations]);
 
-  // Sync Live Production Queue by selected date (for mode === "live_shadow", read-only pull into Unassigned)
-  const handleSyncLiveQueue = async () => {
-    setIsAutoAssignRunning(false);
-    setIsTimePlaying(false);
-    setIsLoadingLiveDate(true);
-    try {
-      const base = new Date(`${selectedLiveDate}T00:00:00`);
-      let fetched: Job[] = [];
-      if (!isNaN(base.getTime())) {
-        const start = new Date(base);
-        start.setDate(start.getDate() - 3);
-        const end = new Date(base);
-        end.setDate(end.getDate() + 1);
-        fetched = (await jobStore.fetchHistoricalJobs(start, end)) || [];
-        setHistoricalJobsForDate(fetched);
-      }
-      const map = new Map<string, Job>();
-      for (const j of allJobs) map.set(j.id, j);
-      for (const j of fetched) {
-        if (!map.has(j.id)) map.set(j.id, j);
-      }
-      const tasks = buildLiveTasksForDate(
-        Array.from(map.values()),
-        selectedLiveDate,
-        liveIncludeCompleted
-      );
-      setSimState((prev) => ({
-        ...prev,
-        simTasks: tasks,
-        assignments: {},
-        simClockHour: 10,
-        completedTaskTimes: {},
-        riderLastLocations: {},
-        rejectedRiderIdsByTask: {},
-        nextSeq: tasks.length + 1,
-      }));
-      const displayDate = selectedLiveDate.split("-").reverse().join("/");
-      if (tasks.length === 0) {
-        toast.info(`ไม่พบคิวงานในวันที่ ${displayDate} สำหรับโซนที่เลือก`);
-      } else {
-        toast.success(
-          `ดึงคิวงานวันที่ ${displayDate} จำนวน ${tasks.length} งาน มากองที่ Unassigned Queue เรียบร้อย (ไม่ส่งงานจริง)`
-        );
-      }
-    } catch (err: any) {
-      toast.error(`ดึงคิวงานไม่สำเร็จ: ${err?.message || "Unknown error"}`);
-    } finally {
-      setIsLoadingLiveDate(false);
-    }
-  };
-
-  // Clear only the shadow assignments in Live Queue (purges any stale SIM- tasks & resets assignments for fresh auto-assign)
-  const handleClearLiveAssignments = () => {
-    setIsAutoAssignRunning(false);
-    setIsTimePlaying(false);
-    setSimState((prev) => ({
-      ...prev,
-      simTasks: prev.simTasks.filter((t) => !String(t.jobId || "").startsWith("SIM-")),
-      assignments: {},
-      simClockHour: 10,
-      completedTaskTimes: {},
-      riderLastLocations: {},
-      rejectedRiderIdsByTask: {},
-    }));
-    toast.success("เคลียร์งานที่จัดใน Auto-Assign Live Queue เรียบร้อยแล้ว (กำลังจัดสายใหม่...)");
-  };
-
-  // 1. Start Simulation: Generate selected number of random CRM jobs (mixed Pickup & Delivery) into Unassigned
-  const handleStartSimulation = () => {
-    if (eligibleCrmPool.length === 0) {
-      toast.error("ไม่พบข้อมูลลูกค้าใน CRM ที่มีพิกัด GPS สำหรับโซนที่เลือก");
-      return;
-    }
-    setIsAutoAssignRunning(false);
-    setIsTimePlaying(false);
-    const batchSize = Math.max(1, Math.min(300, simBatchSize || 35));
-    const balancedDates = buildBalancedSimSlotDates(batchSize);
-    const newTasks: SerializedSimTask[] = [];
-    for (let i = 1; i <= batchSize; i++) {
-      const t = createRandomSimTask(
-        i,
-        eligibleCrmPool,
-        shopLocations,
-        effectiveArea,
-        undefined,
-        balancedDates[i - 1]
-      );
-      if (t) newTasks.push(t);
-    }
-
-    // Ensure each online rider's starting branch has enough initial runnable Delivery bags so every rider starts by loading laundry at their branch!
-    const onlineRidersNow = riders.filter((r) => isSimRiderOnline(r, simState.riderOnlineOverrides || {}));
-    if (newTasks.length >= onlineRidersNow.length) {
-      const neededByBranch = new Map<string, number>();
-      for (const r of onlineRidersNow) {
-        const hb = getSimRiderBranchId(r, simState.riderBranchOverrides || {});
-        neededByBranch.set(hb, (neededByBranch.get(hb) || 0) + 1);
-      }
-      for (const [hb, neededCount] of neededByBranch.entries()) {
-        const hbShop = shopLocations.find((s) => s.id === hb);
-        const hbArea = (hbShop?.area || "BKK").toUpperCase();
-        let currentReadyDeliv = newTasks.filter(
-          (t) => t.legType === "delivery" && t.laundryBranchId === hb && t.isReady !== false && t.isCsoPaid !== false
-        ).length;
-
-        for (const t of newTasks) {
-          if (currentReadyDeliv >= neededCount) break;
-          const tShop = shopLocations.find((s) => s.id === t.branchId);
-          const tArea = (tShop?.area || "BKK").toUpperCase();
-          if (tArea !== hbArea) continue;
-          if (t.legType === "delivery" && t.laundryBranchId === hb && t.isReady !== false && t.isCsoPaid !== false) {
-            continue;
-          }
-          // Avoid stealing another branch's required ready delivery
-          if (t.legType === "delivery" && t.isReady !== false && t.isCsoPaid !== false && t.laundryBranchId !== hb) {
-            const otherCount = newTasks.filter(
-              (x) => x.legType === "delivery" && x.laundryBranchId === t.laundryBranchId && x.isReady !== false && x.isCsoPaid !== false
-            ).length;
-            if (otherCount <= (neededByBranch.get(t.laundryBranchId || "") || 0)) continue;
-          }
-          t.legType = "delivery";
-          t.taskId = `${t.jobId}-delivery`;
-          t.laundryBranchId = hb;
-          t.isReady = true;
-          t.isCsoPaid = true;
-          currentReadyDeliv++;
-        }
-      }
-    }
-
-    setSimState((prev) => ({
-      ...prev,
-      simTasks: newTasks,
-      assignments: {},
-      simClockHour: 10,
-      completedTaskTimes: {},
-      riderLastLocations: {},
-      rejectedRiderIdsByTask: {},
-      nextSeq: batchSize + 1,
-    }));
-    toast.success(`สุ่มงานจาก CRM จำนวน ${newTasks.length} งานเข้าคิว Unassigned เรียบร้อย`);
-  };
-
-  // 2. Add 1 Random Pickup Job from CRM
-  const handleAddSinglePickupJob = () => {
-    if (eligibleCrmPool.length === 0) {
-      toast.error("ไม่พบข้อมูลลูกค้าใน CRM ที่มีพิกัด GPS สำหรับโซนที่เลือก");
-      return;
-    }
+  // Resume auto-assign for a card that was manually parked in Unassigned Queue
+  const handleResumeAutoAssignTask = (taskId: string) => {
     setSimState((prev) => {
-      const currentPlayHour = prev.simClockHour ?? 10;
-      const targetHour = Math.min(20, currentPlayHour + 1);
-      const scheduledDate = getSimClockDate(targetHour, isLiveShadow ? selectedLiveDate : todayKey);
-      const task = createRandomSimTask(
-        prev.nextSeq,
-        eligibleCrmPool,
-        shopLocations,
-        effectiveArea,
-        "pickup",
-        scheduledDate
-      );
-      if (!task) return prev;
-      toast.success(
-        `เพิ่มงานรับ #${task.jobId} (${task.customerName}) รอบ ${format(scheduledDate, "HH:mm")} เข้า Unassigned แล้ว`
-      );
+      if (!prev.manualUnassignedTaskIds?.[taskId]) return prev;
+      const nextManual = { ...(prev.manualUnassignedTaskIds || {}) };
+      delete nextManual[taskId];
       return {
         ...prev,
-        simTasks: [...prev.simTasks, task],
-        nextSeq: prev.nextSeq + 1,
+        manualUnassignedTaskIds: nextManual,
       };
     });
+    toast.info("Auto-Assign resumed (ปลดล็อกงานกลับเข้าคิวอัตโนมัติแล้ว)");
   };
 
-  // 3. Clear All Jobs
-  const handleClearAllJobs = () => {
-    setIsAutoAssignRunning(false);
-    setIsTimePlaying(false);
-    setSimState((prev) => ({
-      ...prev,
-      simTasks: [],
-      assignments: {},
-      simClockHour: 10,
-      completedTaskTimes: {},
-      riderLastLocations: {},
-      rejectedRiderIdsByTask: {},
-      nextSeq: 1,
-    }));
-    toast.success(
-      isLiveShadow
-        ? "เคลียร์คิวงานในหน้า Auto-Assign Live เรียบร้อยแล้ว"
-        : "เคลียร์งาน Simulation ทั้งหมดเรียบร้อยแล้ว"
-    );
-  };
+  // Cancel an assigned job -> return it to Unassigned, exclude cancelled rider, and clear real Job rider assignment
+  const handleCancelAssignedTask = async (
+    taskId: string,
+    riderId: string,
+    jobId: string,
+    riderLabel: string
+  ) => {
+    const taskObj = hydratedTasks.find((t) => t.taskId === taskId);
+    const prevSnapshot = simStateRef.current;
 
-  // Cancel an assigned job -> return it to Unassigned and exclude the cancelled rider from re-assignment
-  const handleCancelAssignedTask = (taskId: string, riderId: string, jobId: string, riderLabel: string) => {
     setSimState((prev) => {
       const nextAssignments = { ...prev.assignments };
       delete nextAssignments[taskId];
+      const nextManual = { ...(prev.manualUnassignedTaskIds || {}) };
+      delete nextManual[taskId];
       const prevRejected = prev.rejectedRiderIdsByTask?.[taskId] || [];
       const nextRejected = prevRejected.includes(riderId) ? prevRejected : [...prevRejected, riderId];
       return {
         ...prev,
         assignments: nextAssignments,
+        manualUnassignedTaskIds: nextManual,
         rejectedRiderIdsByTask: {
           ...(prev.rejectedRiderIdsByTask || {}),
           [taskId]: nextRejected,
         },
       };
     });
-    toast.info(`ยกเลิกงาน #${jobId} จาก ${riderLabel} → ส่งกลับ Unassigned แล้ว (จะไม่จ่ายกลับให้คนเดิม)`);
+
+    if (taskObj) {
+      const ok = await syncRealJobRiderAssignment(
+        {
+          taskId: taskObj.taskId,
+          jobId: taskObj.job.id,
+          legType: taskObj.legType,
+          scheduledAt: taskObj.scheduledAt,
+        },
+        ""
+      );
+      if (!ok) {
+        setSimState(prevSnapshot);
+        toast.error(`Failed to unassign Rider for #${jobId} (ถอด Rider จริงไม่สำเร็จ คืนค่าเดิมแล้ว)`);
+        return;
+      }
+    }
+
+    toast.info(`Cancelled #${jobId} from ${riderLabel} → Unassigned (ถอด Rider จริงแล้ว ไม่จ่ายซ้ำคนเดิม)`);
   };
 
   // Open full Edit Job modal for a task by looking up the real job from mergedLiveJobs / allJobs
@@ -1895,33 +1754,63 @@ export function AdminDispatchAutoSim({
     onOpenJobDetail(realJob);
   };
 
-  // Manual reassign a task to another Rider (or back to Unassigned if targetRiderId is "")
-  const handleManualReassignTask = (
+  // Manual reassign a task to another Rider (or back to Unassigned if targetRiderId is "") with full 2-Way Real Job sync
+  const handleManualReassignTask = async (
     task: SimTaskItem,
     targetRiderId: string,
     fromRiderId?: string
   ) => {
+    const curAssign = simStateRef.current.assignments[task.taskId];
+    const effectiveFromRiderId = fromRiderId ?? curAssign?.simRiderId;
+
     if (!targetRiderId) {
-      if (fromRiderId) {
-        const fromRider = riders.find((r) => r.id === fromRiderId);
-        handleCancelAssignedTask(
-          task.taskId,
-          fromRiderId,
-          task.job.id,
-          fromRider?.nickname || fromRider?.name || fromRiderId
-        );
+      if (!effectiveFromRiderId) return;
+      const fromRider = riders.find((r) => r.id === effectiveFromRiderId);
+      const fromLabel = fromRider?.nickname || fromRider?.name || effectiveFromRiderId;
+      const prevSnapshot = simStateRef.current;
+
+      setSimState((prev) => {
+        const nextAssignments = { ...prev.assignments };
+        delete nextAssignments[task.taskId];
+        return {
+          ...prev,
+          assignments: nextAssignments,
+          manualUnassignedTaskIds: {
+            ...(prev.manualUnassignedTaskIds || {}),
+            [task.taskId]: true,
+          },
+        };
+      });
+
+      const ok = await syncRealJobRiderAssignment(
+        {
+          taskId: task.taskId,
+          jobId: task.job.id,
+          legType: task.legType,
+          scheduledAt: task.scheduledAt,
+        },
+        ""
+      );
+      if (!ok) {
+        setSimState(prevSnapshot);
+        toast.error(`Failed to unassign Rider for #${task.job.id} (ถอด Rider จริงไม่สำเร็จ)`);
+        return;
       }
+
+      toast.info(`Moved #${task.job.id} from ${fromLabel} → Unassigned (ถอด Rider จริงแล้ว)`);
       return;
     }
-    if (targetRiderId === fromRiderId) return;
+
+    if (targetRiderId === effectiveFromRiderId) return;
 
     const targetRider = riders.find((r) => r.id === targetRiderId);
     if (!targetRider) return;
-    const fromRider = fromRiderId ? riders.find((r) => r.id === fromRiderId) : null;
+    const fromRider = effectiveFromRiderId ? riders.find((r) => r.id === effectiveFromRiderId) : null;
     const targetLabel = targetRider.nickname || targetRider.name.split(" ")[0];
     const fromLabel = fromRider ? fromRider.nickname || fromRider.name.split(" ")[0] : null;
     const riderOrigin = getRiderOriginCoords(targetRider);
     const distKm = Math.round(calculateEstimatedDistanceKm(riderOrigin, task.targetCoords) * 10) / 10;
+    const prevSnapshot = simStateRef.current;
 
     setSimState((prev) => {
       const nextAssignments = { ...prev.assignments };
@@ -1932,22 +1821,27 @@ export function AdminDispatchAutoSim({
         simRiderId: targetRiderId,
         assignedAt: new Date().toISOString(),
         reason: fromLabel
-          ? `⇄ โยกงาน Manual จาก ${fromLabel} ➔ ${targetLabel}`
-          : `⇄ จ่ายงาน Manual ➔ ${targetLabel}`,
+          ? `⇄ Manual Move: ${fromLabel} ➔ ${targetLabel} (โยกงานเอง)`
+          : `⇄ Manual Assign ➔ ${targetLabel} (จ่ายงานเอง)`,
         detourKm: distKm,
         distFromRiderKm: distKm,
         distToNearestStopKm: distKm,
         score: 0,
+        syncedToRealJob: true,
+        isPreStaged: false,
       };
+      const nextManual = { ...(prev.manualUnassignedTaskIds || {}) };
+      delete nextManual[task.taskId];
       const prevRejected = (prev.rejectedRiderIdsByTask?.[task.taskId] || []).filter(
         (id) => id !== targetRiderId
       );
-      if (fromRiderId && !prevRejected.includes(fromRiderId)) {
-        prevRejected.push(fromRiderId);
+      if (effectiveFromRiderId && !prevRejected.includes(effectiveFromRiderId)) {
+        prevRejected.push(effectiveFromRiderId);
       }
       return {
         ...prev,
         assignments: nextAssignments,
+        manualUnassignedTaskIds: nextManual,
         rejectedRiderIdsByTask: {
           ...(prev.rejectedRiderIdsByTask || {}),
           [task.taskId]: prevRejected,
@@ -1955,121 +1849,53 @@ export function AdminDispatchAutoSim({
       };
     });
 
+    const ok = await syncRealJobRiderAssignment(
+      {
+        taskId: task.taskId,
+        jobId: task.job.id,
+        legType: task.legType,
+        scheduledAt: task.scheduledAt,
+      },
+      targetRiderId
+    );
+    if (!ok) {
+      setSimState(prevSnapshot);
+      toast.error(`Failed to sync real Rider for #${task.job.id} (บันทึกเข้า Rider จริงไม่สำเร็จ คืนค่าเดิมแล้ว)`);
+      return;
+    }
+
     toast.success(
       fromLabel
-        ? `โยกงาน #${task.job.id} (${task.legType.toUpperCase()}) จาก ${fromLabel} ➔ ${targetLabel} เรียบร้อยแล้ว`
-        : `จ่ายงาน #${task.job.id} (${task.legType.toUpperCase()}) ให้ ${targetLabel} เรียบร้อยแล้ว`
+        ? `Reassigned #${task.job.id} (${task.legType.toUpperCase()}) ${fromLabel} ➔ ${targetLabel} (ซิงก์ Rider จริงแล้ว)`
+        : `Assigned #${task.job.id} (${task.legType.toUpperCase()}) ➔ ${targetLabel} (ซิงก์ Rider จริงแล้ว)`
     );
   };
 
-  // 4. Step (+1)
-  const handleStepOne = () => {
-    setSimState((prev) => {
-      const { nextState, assignedTaskId } = assignOneNextTask(prev);
-      if (!assignedTaskId) {
-        toast.info("ไม่มีงานที่เข้าเงื่อนไขจ่ายเพิ่มได้แล้ว (อาจเกินรัศมี / ครบโควตา / เกินเวลา)");
-        return prev;
-      }
-      return nextState;
+  const handleStartDragTask = (
+    e: React.DragEvent<HTMLDivElement>,
+    task: SimTaskItem,
+    fromRiderId?: string
+  ) => {
+    if (isLiveArchiveMode || task.isCompleted || syncingTaskIds.has(task.taskId)) {
+      e.preventDefault();
+      return;
+    }
+    draggedTaskRef.current = task;
+    dragFromRiderIdRef.current = fromRiderId;
+    try {
+      e.dataTransfer.setData("text/plain", task.taskId);
+      e.dataTransfer.effectAllowed = "move";
+    } catch {}
+    requestAnimationFrame(() => {
+      setDraggedTask(task);
     });
   };
 
-  // Advance Simulation Clock by +1 Hour: complete runnable stops arriving before new clock & record rider's last location
-  const advanceSimulationOneHour = (currentState: PersistedSimState): PersistedSimState => {
-    const curHour = currentState.simClockHour ?? 10;
-    if (curHour >= 20) return currentState;
-    const nextHour = Math.min(20, curHour + 1);
-    const activeDateKey = isLiveShadow ? selectedLiveDate : todayKey;
-    const prevClockDate = getSimClockDate(curHour, activeDateKey);
-    const nextClockDate = getSimClockDate(nextHour, activeDateKey);
-
-    const compMap = { ...(currentState.completedTaskTimes || {}) };
-    const lastLocMap = { ...(currentState.riderLastLocations || {}) };
-    const branchInfos = shopLocations.map((s) => ({
-      id: s.id,
-      name: s.name,
-      coords: s.coords,
-      area: s.area,
-    }));
-
-    const tasks = currentState.simTasks.map((s) => hydrateSimTask(s, compMap[s.taskId]));
-
-    for (const rider of riders) {
-      const effBranchId = getSimRiderBranchId(rider, currentState.riderBranchOverrides || {});
-      const riderBranch = shopLocations.find((s) => s.id === effBranchId) || null;
-      const startOrigin = lastLocMap[rider.id]?.coords || riderBranch?.coords || getRiderOriginCoords(rider);
-
-      const riderTasks = tasks.filter(
-        (t) =>
-          currentState.assignments[t.taskId]?.simRiderId === rider.id &&
-          !compMap[t.taskId] &&
-          (t.legType === "delivery" ? t.isReady && t.isCsoPaid : t.isReady)
-      );
-      if (riderTasks.length === 0) continue;
-
-      const evalRes = optimizeSmartRiderRoute(startOrigin, riderTasks, {
-        branches: branchInfos,
-        referenceTime: prevClockDate,
-        fallbackOriginCoords: startOrigin,
-        respectStrictTimeWindows: currentState.settings.respectStrictTimeWindows,
-        ignoreNonMeetupTimeWindows: Boolean(currentState.settings.ignoreNonMeetupTimeWindows),
-        ignoreBranchRouting: Boolean(currentState.settings.ignoreBranchRouting),
-      });
-
-      for (const stop of evalRes.stops) {
-        if (stop.estimatedArrivalAt.getTime() <= nextClockDate.getTime()) {
-          const completedTimeStr = format(stop.estimatedArrivalAt, "HH:mm");
-          compMap[stop.task.taskId] = completedTimeStr;
-          if (isValidLatLng(stop.task.targetCoords)) {
-            lastLocMap[rider.id] = {
-              coords: stop.task.targetCoords,
-              locationName: stop.task.targetLocation,
-              jobId: stop.task.job.id,
-              atTimeStr: completedTimeStr,
-              atHour: nextHour,
-            };
-          }
-        }
-      }
-    }
-
-    return {
-      ...currentState,
-      simClockHour: nextHour,
-      completedTaskTimes: compMap,
-      riderLastLocations: lastLocMap,
-    };
-  };
-
-  useEffect(() => {
-    if (!isTimePlaying) return;
-    const timer = setInterval(() => {
-      setSimState((prev) => {
-        if ((prev.simClockHour ?? 10) >= 20) {
-          setIsTimePlaying(false);
-          return prev;
-        }
-        return advanceSimulationOneHour(prev);
-      });
-    }, 1800);
-  
-  return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTimePlaying, riders, shopLocations]);
-
-  const handleNextHour = () => {
-    setSimState((prev) => advanceSimulationOneHour(prev));
-  };
-
-  const handleResetClock = () => {
-    setIsTimePlaying(false);
-    setSimState((prev) => ({
-      ...prev,
-      simClockHour: 10,
-      completedTaskTimes: {},
-      riderLastLocations: {},
-    }));
-    toast.info("รีเซ็ตเวลา Simulation กลับไปที่ 10:00 น. แล้ว");
+  const handleEndDragTask = () => {
+    draggedTaskRef.current = null;
+    dragFromRiderIdRef.current = undefined;
+    setDraggedTask(null);
+    setDragOverColumnId(null);
   };
 
   // Re-evaluate a task when it becomes Ready + CSO Paid (it may re-route to a better qualified rider at current sim time)
@@ -2143,7 +1969,7 @@ export function AdminDispatchAutoSim({
     const changedRider = existingRec && existingRec.simRiderId !== suggestion.riderId;
     if (changedRider) {
       toast.success(
-        `งาน #${task.job.id} พร้อมส่งแล้ว → เด้งไปหา ${suggestion.riderNickname || suggestion.riderName} (ใกล้จุดล่าสุด ${formatSimClockHour(nextState.simClockHour ?? 10)})`
+        `Job #${task.job.id} ready → routed to ${suggestion.riderNickname || suggestion.riderName} @ ${formatSimClockHour(nextState.simClockHour ?? 10)} (พร้อมส่งแล้ว ย้ายสายใกล้สุด)`
       );
     }
 
@@ -2165,48 +1991,55 @@ export function AdminDispatchAutoSim({
           distToNearestStopKm: suggestion.distToNearestStopKm,
           score: Math.round(suggestion.score * 100) / 100,
           insertedStopNumber: suggestion.insertedStopNumber,
+          syncedToRealJob: true,
+          isPreStaged: false,
         },
       },
     };
   };
 
+  const applyUnlockRerouteAndSync = (updated: PersistedSimState, taskId: string) => {
+    const next = maybeRerouteNewlyUnlockedTask(updated, taskId);
+    setSimState(next);
+    const rec = next.assignments[taskId];
+    const ser = next.simTasks.find((t) => t.taskId === taskId);
+    if (rec && ser && rec.syncedToRealJob) {
+      const schedDt = new Date(ser.scheduledAtIso);
+      void syncRealJobRiderAssignment(
+        {
+          taskId,
+          jobId: ser.jobId,
+          legType: ser.legType,
+          scheduledAt: isNaN(schedDt.getTime()) ? new Date() : schedDt,
+        },
+        rec.simRiderId,
+        { actorName: "Auto-Assign Live", actorRole: "system" }
+      );
+    }
+  };
+
   const toggleTaskReady = (taskId: string) => {
-    setSimState((prev) => {
-      const updated = {
-        ...prev,
-        simTasks: prev.simTasks.map((t) =>
-          t.taskId === taskId ? { ...t, isReady: !(t.isReady !== false) } : t
-        ),
-      };
-      return maybeRerouteNewlyUnlockedTask(updated, taskId);
-    });
+    if (isRiderRole) return;
+    const cur = simStateRef.current;
+    const updated: PersistedSimState = {
+      ...cur,
+      simTasks: cur.simTasks.map((t) =>
+        t.taskId === taskId ? { ...t, isReady: !(t.isReady !== false) } : t
+      ),
+    };
+    applyUnlockRerouteAndSync(updated, taskId);
   };
 
   const toggleTaskCsoPaid = (taskId: string) => {
-    setSimState((prev) => {
-      const updated = {
-        ...prev,
-        simTasks: prev.simTasks.map((t) =>
-          t.taskId === taskId ? { ...t, isCsoPaid: !(t.isCsoPaid !== false) } : t
-        ),
-      };
-      return maybeRerouteNewlyUnlockedTask(updated, taskId);
-    });
-  };
-
-  const handleAllPaidAndReady = () => {
-    setSimState((prev) => {
-      if (prev.simTasks.length === 0) return prev;
-      return {
-        ...prev,
-        simTasks: prev.simTasks.map((t) => ({
-          ...t,
-          isReady: true,
-          isCsoPaid: true,
-        })),
-      };
-    });
-    toast.success("ตั้งค่าทุกงานเป็น Ready + CSO Paid เรียบร้อย (พร้อมทดสอบ Routing)");
+    if (isRiderRole) return;
+    const cur = simStateRef.current;
+    const updated: PersistedSimState = {
+      ...cur,
+      simTasks: cur.simTasks.map((t) =>
+        t.taskId === taskId ? { ...t, isCsoPaid: !(t.isCsoPaid !== false) } : t
+      ),
+    };
+    applyUnlockRerouteAndSync(updated, taskId);
   };
 
   const updateSetting = <K extends keyof SimSettings>(key: K, value: SimSettings[K]) => {
@@ -2226,7 +2059,7 @@ export function AdminDispatchAutoSim({
       coords: s.coords,
       area: s.area,
     }));
-    const activeDateKey = isLiveShadow ? selectedLiveDate : todayKey;
+    const activeDateKey = todayKey;
     const simClockRef = getSimClockDate(simClockHour, activeDateKey);
 
     const cols = riders.map((rider) => {
@@ -2362,7 +2195,7 @@ export function AdminDispatchAutoSim({
     });
 
     const unassigned = hydratedTasks.filter(
-      (t) => !assignments[t.taskId] && !(isLiveShadow && t.isCompleted)
+      (t) => !assignments[t.taskId] && !t.isCompleted
     );
     const assignedCount = hydratedTasks.length - unassigned.length;
     const pickupTotal = hydratedTasks.filter((t) => t.legType === "pickup").length;
@@ -2383,7 +2216,7 @@ export function AdminDispatchAutoSim({
 
 
   const buildExportRows = () => {
-    const activeDate = isLiveShadow ? viewLiveDateKey : selectedLiveDate || todayKey;
+    const activeDate = viewLiveDateKey;
     return hydratedTasks.map((t) => {
       const assignRec = assignments[t.taskId];
       const meta = realMetaByJobId[t.job.id];
@@ -2426,7 +2259,7 @@ export function AdminDispatchAutoSim({
   const handleExportLiveCsv = () => {
     const rows = buildExportRows();
     if (rows.length === 0) {
-      toast.info("ยังไม่มีข้อมูลคิวงานสำหรับ Export");
+      toast.info("No jobs to export (ยังไม่มีข้อมูลคิวงานสำหรับ Export)");
       return;
     }
     const headers = [
@@ -2476,21 +2309,21 @@ export function AdminDispatchAutoSim({
     const blob = new Blob(["\uFEFF" + csvLines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    const activeDate = isLiveShadow ? viewLiveDateKey : selectedLiveDate || todayKey;
+    const activeDate = viewLiveDateKey;
     a.href = url;
     a.download = `auto-assign-report-${activeDate}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    toast.success(`Export CSV วันที่ ${activeDate} (${rows.length} รายการ) เรียบร้อย`);
+    toast.success(`Exported CSV for ${activeDate} (${rows.length} jobs / รายการ)`);
   };
 
   const handleExportLivePdf = () => {
     const rows = buildExportRows();
     if (rows.length === 0) {
-      toast.info("ยังไม่มีข้อมูลคิวงานสำหรับ Export Report");
+      toast.info("No jobs to export (ยังไม่มีข้อมูลคิวงานสำหรับ Export)");
       return;
     }
-    const activeDate = isLiveShadow ? viewLiveDateKey : selectedLiveDate || todayKey;
+    const activeDate = viewLiveDateKey;
     const esc = (s: any) =>
       String(s ?? "")
         .replace(/&/g, "&amp;")
@@ -2565,7 +2398,7 @@ export function AdminDispatchAutoSim({
   <div class="header">
     <div>
       <h1 class="title">Auto-Assign Live Dispatch Report</h1>
-      <div style="color:#475569;margin-top:2px;">Date: <strong>${esc(activeDate)}</strong> • Mode: ${isLiveShadow ? "Live Shadow" : "Simulation"}</div>
+      <div style="color:#475569;margin-top:2px;">Date: <strong>${esc(activeDate)}</strong> • Mode: Live Shadow</div>
     </div>
     <div style="text-align:right;color:#475569;">Printed: ${esc(format(new Date(), "dd/MM/yyyy HH:mm"))}</div>
   </div>
@@ -2592,7 +2425,7 @@ export function AdminDispatchAutoSim({
 
     const win = window.open("", "_blank");
     if (!win) {
-      toast.error("Pop-up ถูกบล็อก กรุณาอนุญาต Pop-up เพื่อพิมพ์ Report");
+      toast.error("Pop-up blocked — please allow pop-ups to print (กรุณาอนุญาต Pop-up เพื่อพิมพ์ Report)");
       return;
     }
     win.document.open();
@@ -2612,25 +2445,18 @@ export function AdminDispatchAutoSim({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-sm font-black text-slate-900">
-                  {isLiveShadow
-                    ? showManagementControls
-                      ? "Auto-Assign Management (Live)"
-                      : "Auto-Assign Live"
-                    : "Auto-Assign Simulation Lab"}
+                  {showManagementControls ? "Auto-Assign Management (Live)" : "Auto-Assign Live"}
                 </h3>
-                <Badge
-                  className={
-                    isLiveShadow
-                      ? "bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold"
-                      : "bg-violet-100 text-violet-700 border border-violet-200 text-[10px] font-extrabold"
-                  }
-                >
-                  {isLiveShadow
-                    ? showManagementControls
-                      ? "Management • Full Controls"
-                      : "Live View • Click Job to Edit / Reassign"
-                    : "CRM Sandbox • No Real Jobs"}
+                <Badge className="bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
+                  {showManagementControls
+                    ? "Management • Full Controls"
+                    : canOpenRealJobModal
+                      ? "Live View • Click Job to Edit / Reassign"
+                      : "Live View • Drag & Drop / Reassign"}
                 </Badge>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  ⏰ Auto 09:50
+                </span>
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
                     syncStatus === "synced"
@@ -2651,307 +2477,76 @@ export function AdminDispatchAutoSim({
                 </span>
               </div>
               <p className="text-[11px] text-slate-500">
-                {isLiveShadow
-                  ? `ดึงคิวงานจริงจาก Production (${liveProductionTasks.length.toLocaleString()} งาน) มาจำลอง Auto-Assign ด้วย Logic เดียวกันโดยไม่ส่งข้อมูลไปให้ Rider จริง`
-                  : `ดึงลูกค้าจริงจาก CRM (${eligibleCrmPool.length.toLocaleString()} รายที่มีพิกัด) มาสุ่มจำลองงานโดยไม่ยุ่งกับงานจริงในระบบ`}
+                {`Real-Time 2-Way Live Sync (${liveProductionTasks.length.toLocaleString()} jobs) — ซิงก์งานจริง 2 ทาง ลากสลับสายหรือ Auto-Assign จะอัปเดตเข้าแอป Rider ทันที`}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isLiveShadow ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 h-8 shadow-2xs">
-                  <CalendarDays size={13} className="text-indigo-600 shrink-0" />
-                  <span className="text-[11px] font-bold text-slate-500">ดูข้อมูลวันที่:</span>
-                  <input
-                    type="date"
-                    value={viewLiveDateKey}
-                    max={todayKey}
-                    onChange={(e) => {
-                      const next = e.target.value || todayKey;
-                      setViewLiveDateKey(next);
-                    }}
-                    className="bg-transparent text-xs font-black text-slate-800 focus:outline-none cursor-pointer"
-                    title="เลือกดูประวัติ Auto-Assign Live ย้อนหลังตามวันที่"
-                  />
-                  {isLiveArchiveMode && (
-                    <button
-                      type="button"
-                      onClick={() => setViewLiveDateKey(todayKey)}
-                      className="ml-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700 cursor-pointer"
-                    >
-                      กลับวันนี้
-                    </button>
-                  )}
-                </div>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleExportLiveCsv}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                >
-                  <Download size={13} />
-                  Export CSV
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={handleExportLivePdf}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer shadow-xs"
-                >
-                  <Printer size={13} />
-                  Export Report
-                </Button>
-
-                {isLiveShadow && canManageAutoAssign && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 h-8 shadow-2xs">
+                <CalendarDays size={13} className="text-indigo-600 shrink-0" />
+                <span className="text-[11px] font-bold text-slate-500">Date (วันที่):</span>
+                <input
+                  type="date"
+                  value={viewLiveDateKey}
+                  max={todayKey}
+                  onChange={(e) => {
+                    const next = e.target.value || todayKey;
+                    setViewLiveDateKey(next);
+                  }}
+                  className="bg-transparent text-xs font-black text-slate-800 focus:outline-none cursor-pointer"
+                  title="View past Auto-Assign Live history (ดูประวัติย้อนหลังตามวันที่)"
+                />
+                {isLiveArchiveMode && (
                   <button
                     type="button"
-                    onClick={() => setPreviewStaffView((v) => !v)}
-                    className={`h-8 px-2.5 text-[11px] font-bold rounded-xl border transition-colors cursor-pointer ${
-                      previewStaffView
-                        ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
-                        : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
-                    }`}
-                    title="สลับดูมุมมอง Auto-Assign Live แบบพนักงานทั่วไป (ซ่อน Constraints & ปุ่มเคลียร์งาน)"
+                    onClick={() => setViewLiveDateKey(todayKey)}
+                    className="ml-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700 cursor-pointer"
                   >
-                    {previewStaffView ? "⚙️ กลับมุมมอง Management" : "👁️ ดูมุมมอง Auto-Assign Live ทั่วไป"}
+                    Today (กลับวันนี้)
                   </button>
-                )}
-
-                {!isLiveArchiveMode && showManagementControls && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={handleClearLiveAssignments}
-                    disabled={hydratedTasks.length === 0}
-                    className="h-8 text-xs font-bold gap-1.5 rounded-xl border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 cursor-pointer"
-                    title="เคลียร์งานที่จัด (และล้างงาน SIM ค้าง) เพื่อจัดสายให้ Rider ทุกคนใหม่ (ไม่กระทบงานจริง)"
-                  >
-                    <Trash2 size={13} />
-                    เคลียร์งานที่จัด
-                  </Button>
                 )}
               </div>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/60 p-1 shadow-xs">
-                  <div className="flex items-center gap-1.5 rounded-lg bg-white border border-emerald-200/80 px-2 h-7">
-                    <CalendarDays size={13} className="text-emerald-600 shrink-0" />
-                    <input
-                      type="date"
-                      value={selectedLiveDate}
-                      onChange={(e) => {
-                        const nextDate = e.target.value || todayKey;
-                        setSelectedLiveDate(nextDate);
-                        setLiveIncludeCompleted(nextDate !== todayKey);
-                      }}
-                      className="bg-transparent text-xs font-bold text-slate-800 focus:outline-none cursor-pointer"
-                      title="เลือกวันที่ที่ต้องการดึงคิวงานมากองที่ Unassigned Queue"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setLiveIncludeCompleted((v) => !v)}
-                    className={`h-7 px-2 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
-                      liveIncludeCompleted
-                        ? "bg-amber-100 text-amber-800 border-amber-300"
-                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                    }`}
-                    title="สลับระหว่างดึงเฉพาะงานค้าง หรือรวมงานที่เสร็จแล้วของวันที่เลือกด้วย"
-                  >
-                    {liveIncludeCompleted ? "รวมงานเสร็จแล้ว" : "เฉพาะงานค้าง"}
-                  </button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={isLoadingLiveDate}
-                    onClick={handleSyncLiveQueue}
-                    className="h-7 text-xs font-bold gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs"
-                    title="ดึงคิวงานจากวันที่เลือกมากองรวมกันที่ Unassigned Queue (ไม่แก้ไขงานจริง)"
-                  >
-                    <RefreshCw size={12.5} className={isLoadingLiveDate ? "animate-spin" : ""} />
-                    ดึงเข้า Unassigned ({liveProductionTasks.length})
-                  </Button>
-                </div>
 
-                <div className="inline-flex items-center rounded-xl border border-indigo-200 bg-indigo-50/70 p-0.5 shadow-xs">
-                  <select
-                    value={simBatchSize}
-                    onChange={(e) => setSimBatchSize(Number(e.target.value))}
-                    className="h-7 bg-transparent px-2 text-xs font-black text-indigo-800 focus:outline-none cursor-pointer"
-                    title="เลือกจำนวนงานที่จะสุ่มเมื่อกด Start Simulation"
-                  >
-                    <option value={10}>10 งาน</option>
-                    <option value={20}>20 งาน</option>
-                    <option value={35}>35 งาน</option>
-                    <option value={50}>50 งาน</option>
-                    <option value={80}>80 งาน</option>
-                    <option value={100}>100 งาน</option>
-                    <option value={150}>150 งาน</option>
-                  </select>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={handleStartSimulation}
-                    className="h-7 text-xs font-bold gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
-                  >
-                    <Play size={13} />
-                    Start Simulation
-                  </Button>
-                </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleExportLiveCsv}
+                disabled={hydratedTasks.length === 0}
+                className="h-8 text-xs font-bold gap-1.5 rounded-xl border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+              >
+                <Download size={13} />
+                Export CSV
+              </Button>
 
-                <Button
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleExportLivePdf}
+                disabled={hydratedTasks.length === 0}
+                className="h-8 text-xs font-bold gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer shadow-xs"
+              >
+                <Printer size={13} />
+                Export Report
+              </Button>
+
+              {canManageAutoAssign && (
+                <button
                   type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleAddSinglePickupJob}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer"
-                >
-                  <Plus size={13} />
-                  เพิ่มงานรับ (+1 สุ่มลูกค้า)
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => setIsAutoAssignRunning((prev) => !prev)}
-                  disabled={!isAutoAssignRunning && unassignedTasks.length === 0}
-                  className={`h-8 text-xs font-bold gap-1.5 rounded-xl cursor-pointer shadow-xs ${
-                    isAutoAssignRunning
-                      ? "bg-amber-500 hover:bg-amber-600 text-white"
-                      : "bg-violet-600 hover:bg-violet-700 text-white"
+                  onClick={() => setPreviewStaffView((v) => !v)}
+                  className={`h-8 px-2.5 text-[11px] font-bold rounded-xl border transition-colors cursor-pointer ${
+                    previewStaffView
+                      ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
+                      : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
                   }`}
+                  title="Toggle general staff view — hide Constraints (สลับมุมมองพนักงานทั่วไป ซ่อนเงื่อนไข)"
                 >
-                  {isAutoAssignRunning ? <Pause size={13} /> : <Sparkles size={13} />}
-                  {isAutoAssignRunning
-                    ? "หยุด Auto Assign"
-                    : `Auto Assign (${unassignedTasks.length})`}
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleStepOne}
-                  disabled={unassignedTasks.length === 0 || isAutoAssignRunning}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-indigo-200 text-indigo-700 hover:bg-indigo-50 cursor-pointer"
-                >
-                  <StepForward size={13} />
-                  Step (+1)
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleAllPaidAndReady}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
-                  title="ตั้งค่าทุกงานให้เป็น Ready และ CSO Paid เพื่อทดสอบ Routing อย่างเดียว"
-                >
-                  <CheckCircle2 size={13} />
-                  All Paid, All Ready
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleClearAllJobs}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
-                  title="เคลียร์งานทั้งหมดออกจากคิว Unassigned และ Rider ในหน้านี้"
-                >
-                  <Trash2 size={13} />
-                  เคลียร์งาน
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleExportLiveCsv}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                >
-                  <Download size={13} />
-                  Export CSV
-                </Button>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={handleExportLivePdf}
-                  disabled={hydratedTasks.length === 0}
-                  className="h-8 text-xs font-bold gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer shadow-xs"
-                >
-                  <Printer size={13} />
-                  Export Report
-                </Button>
-
-                {/* Simulation Clock Controls (+1 Hr / Play Time) */}
-                <div className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50/70 p-0.5 shadow-xs">
-                  <span className="px-2 text-xs font-black text-emerald-800 inline-flex items-center gap-1">
-                    <Clock size={12} />
-                    {formatSimClockHour(simClockHour)}
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => setIsTimePlaying((p) => !p)}
-                    disabled={hydratedTasks.length === 0 || simClockHour >= 20}
-                    className={`h-7 text-[11px] font-bold gap-1 rounded-lg cursor-pointer ${
-                      isTimePlaying
-                        ? "bg-amber-500 hover:bg-amber-600 text-white"
-                        : "bg-emerald-600 hover:bg-emerald-700 text-white"
-                    }`}
-                  >
-                    {isTimePlaying ? <Pause size={11} /> : <Play size={11} />}
-                    {isTimePlaying ? "Pause" : "Play Time"}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={handleNextHour}
-                    disabled={hydratedTasks.length === 0 || simClockHour >= 20 || isTimePlaying}
-                    className="h-7 text-[11px] font-bold gap-1 rounded-lg border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                  >
-                    +1 Hr
-                  </Button>
-                  {simClockHour > 10 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={handleResetClock}
-                      className="h-7 px-1.5 text-[11px] font-bold text-slate-600 hover:text-slate-900 cursor-pointer"
-                      title="รีเซ็ตเวลาเป็น 10:00"
-                    >
-                      10:00
-                    </Button>
-                  )}
-                </div>
-
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={loadFromDb}
-                  className="h-8 w-8 p-0 rounded-xl border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  title="รีเฟรชข้อมูลจาก DB"
-                >
-                  <RefreshCw size={13} className={syncStatus === "loading" ? "animate-spin" : ""} />
-                </Button>
-              </>
-            )}
+                  {previewStaffView ? "⚙️ Management View (มุมมองจัดการ)" : "👁️ Staff View (มุมมองทั่วไป)"}
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -2965,111 +2560,60 @@ export function AdminDispatchAutoSim({
               Constraints:
             </span>
 
-            <label className="inline-flex items-center gap-1.5 bg-slate-100 px-2.5 py-1 rounded-lg cursor-pointer select-none font-semibold text-slate-700">
-              <input
-                type="checkbox"
-                checked={settings.respectStrictTimeWindows}
-                onChange={(e) => updateSetting("respectStrictTimeWindows", e.target.checked)}
-                className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
-              />
-              <span>ห้ามแทรกจนงาน Meet up สาย</span>
-            </label>
-
-            <label
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-bold border transition-colors ${
-                settings.useHistoricalPatterns
-                  ? "bg-indigo-100 text-indigo-900 border-indigo-300 shadow-2xs"
-                  : "bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70"
-              }`}
-              title={`ใช้พฤติกรรมการจ่ายงานจริงย้อนหลัง 30 วัน (${historicalDispatchProfile.analyzedLegsCount.toLocaleString()} เที่ยวงาน)`}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(settings.useHistoricalPatterns)}
-                onChange={(e) => updateSetting("useHistoricalPatterns", e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span>เรียนรู้จากสถิติจริง ({historicalDispatchProfile.analyzedLegsCount})</span>
-            </label>
-
-            <button
-              type="button"
-              onClick={() =>
-                updateSetting(
-                  "ignoreNonMeetupTimeWindows",
-                  !Boolean(settings.ignoreNonMeetupTimeWindows)
-                )
-              }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-bold border transition-colors ${
-                settings.ignoreNonMeetupTimeWindows
-                  ? "bg-amber-100 text-amber-900 border-amber-300 shadow-2xs"
-                  : "bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70"
-              }`}
-              title="ตัดเงื่อนไขเวลาของงาน Lobby ออกทั้งหมด (จัดเส้นทางตามระยะทาง/Zone ล้วนๆ) แต่ยังคุมเวลางาน Meet up อย่างเข้มงวด"
-            >
-              <Clock size={12} />
-              <span>
-                {settings.ignoreNonMeetupTimeWindows
-                  ? "✓ ตัดเวลาออกแล้ว (สนแค่ Meet up)"
-                  : "ตัดเวลาออก (สนแค่ Meet up)"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                updateSetting(
-                  "disableWorkloadBalance",
-                  !Boolean(settings.disableWorkloadBalance)
-                )
-              }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-bold border transition-colors ${
-                settings.disableWorkloadBalance
-                  ? "bg-sky-100 text-sky-900 border-sky-300 shadow-2xs"
-                  : "bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70"
-              }`}
-              title="ปิดการเฉลี่ยจำนวนงานให้เท่ากัน เพื่อให้ระบบจ่ายงานตาม Zone และระยะทางที่ใกล้ที่สุดเป็นหลัก"
-            >
-              <SlidersHorizontal size={12} />
-              <span>
-                {settings.disableWorkloadBalance
-                  ? "✓ เอาการเฉลี่ยงานออกแล้ว (เน้นใกล้/Zone)"
-                  : "เอาการเฉลี่ยงานออก"}
-              </span>
-            </button>
-
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-bold border transition-colors bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100">
-              <input
-                type="checkbox"
-                checked={Boolean(settings.balanceCommission)}
-                onChange={(e) => updateSetting("balanceCommission", e.target.checked)}
-                className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
-              />
-              <span>💰 เฉลี่ยค่าคอม (±50฿)</span>
-            </label>
-
-            <button
-              type="button"
-              onClick={() =>
-                updateSetting(
-                  "ignoreBranchRouting",
-                  !Boolean(settings.ignoreBranchRouting)
-                )
-              }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-bold border transition-colors ${
-                settings.ignoreBranchRouting
-                  ? "bg-purple-100 text-purple-900 border-purple-300 shadow-2xs"
-                  : "bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70"
-              }`}
-              title="ตัดเงื่อนไขว่าผ้าอยู่สาขาไหนหรือต้องส่งคืนซักที่สาขาไหนออก เพื่อทดสอบการจัด Zone และเส้นทางล้วนๆ"
-            >
-              <span>🏭</span>
-              <span>
-                {settings.ignoreBranchRouting
-                  ? "✓ ตัดเรื่องสาขาออกแล้ว (ไม่สนรับ/คืนสาขา)"
-                  : "เอาเงื่อนไขสาขาออก"}
-              </span>
-            </button>
+            {[
+              {
+                key: "respectStrictTimeWindows" as const,
+                checked: Boolean(settings.respectStrictTimeWindows),
+                label: "Strict Meet up Time (ห้ามแทรกจนงาน Meet up สาย)",
+              },
+              {
+                key: "useHistoricalPatterns" as const,
+                checked: Boolean(settings.useHistoricalPatterns),
+                label: `Learned Patterns (${historicalDispatchProfile.analyzedLegsCount}) — เรียนรู้จากสถิติจริง`,
+                title: `Use 30-day real dispatch history (${historicalDispatchProfile.analyzedLegsCount.toLocaleString()} legs / สถิติ 30 วัน)`,
+              },
+              {
+                key: "ignoreNonMeetupTimeWindows" as const,
+                checked: Boolean(settings.ignoreNonMeetupTimeWindows),
+                label: "Ignore Lobby Time (ตัดเวลา Lobby สนแค่ Meet up)",
+                title: "Ignore Lobby time windows; enforce Meet up strictly (ตัดเวลา Lobby คุมเข้มเฉพาะ Meet up)",
+              },
+              {
+                key: "disableWorkloadBalance" as const,
+                checked: Boolean(settings.disableWorkloadBalance),
+                label: "Nearest/Zone First (ไม่เฉลี่ยจำนวนงาน)",
+                title: "Prioritize nearest zone/distance over equal job count (เน้นใกล้/โซน แทนเฉลี่ยจำนวนงาน)",
+              },
+              {
+                key: "balanceCommission" as const,
+                checked: Boolean(settings.balanceCommission),
+                label: "Balance Comm ±50฿ (เฉลี่ยค่าคอม)",
+              },
+              {
+                key: "ignoreBranchRouting" as const,
+                checked: Boolean(settings.ignoreBranchRouting),
+                label: "Ignore Branch Routing (ไม่สนสาขารับ/คืนผ้า)",
+                title: "Ignore pickup/return laundry branch rules (ไม่สนสาขารับ/คืนผ้า จัดตามโซนล้วนๆ)",
+              },
+            ].map((item) => (
+              <label
+                key={item.key}
+                title={item.title}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer select-none font-semibold border transition-colors ${
+                  item.checked
+                    ? "bg-indigo-50 text-indigo-900 border-indigo-300 shadow-2xs"
+                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-800"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={item.checked}
+                  onChange={(e) => updateSetting(item.key, e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 accent-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span>{item.label}</span>
+              </label>
+            ))}
 
             <div className="inline-flex items-center gap-1.5 bg-slate-100 px-2.5 py-1 rounded-lg font-semibold text-slate-700">
               <span>Max Radius:</span>
@@ -3094,11 +2638,11 @@ export function AdminDispatchAutoSim({
                 onChange={(e) => updateSetting("maxDailyJobs", Number(e.target.value))}
                 className="bg-white border border-slate-200 rounded px-1.5 py-0.5 text-xs font-bold text-indigo-700 cursor-pointer"
               >
-                <option value={20}>20 งาน/วัน</option>
-                <option value={25}>25 งาน/วัน</option>
-                <option value={30}>30 งาน/วัน</option>
-                <option value={35}>35 งาน/วัน</option>
-                <option value={40}>40 งาน/วัน</option>
+                <option value={20}>20 jobs/day (งาน/วัน)</option>
+                <option value={25}>25 jobs/day (งาน/วัน)</option>
+                <option value={30}>30 jobs/day (งาน/วัน)</option>
+                <option value={35}>35 jobs/day (งาน/วัน)</option>
+                <option value={40}>40 jobs/day (งาน/วัน)</option>
               </select>
             </div>
 
@@ -3118,20 +2662,28 @@ export function AdminDispatchAutoSim({
                 <option value={18}>18:00</option>
                 <option value={18.5}>18:30</option>
                 <option value={19}>19:00</option>
-                <option value="none">ไม่จำกัด</option>
+                <option value="none">Unlimited (ไม่จำกัด)</option>
               </select>
             </div>
           </div>
           ) : (
             <div className="text-[11px] font-semibold text-slate-500">
-              💡 คลิกที่เลข <strong className="text-slate-700">#Job</strong> หรือชื่อลูกค้าเพื่อเปิดหน้า <strong className="text-indigo-700">Edit Job</strong> • เลือก Dropdown บนการ์ดเพื่อโยกงานให้ Rider คนอื่น
+              {canOpenRealJobModal ? (
+                <>
+                  💡 Click <strong className="text-slate-700">#Job</strong> or customer to <strong className="text-indigo-700">Edit Job</strong> (คลิกแก้ไขงาน) • Drag cards or use dropdown to reassign Rider (ลากหรือเลือกสลับ Rider)
+                </>
+              ) : (
+                <>
+                  💡 Drag cards to another Rider column or use the dropdown to reassign (ลากการ์ดไปคอลัมน์ Rider อื่น หรือใช้เมนูเพื่อสลับจ่ายงาน)
+                </>
+              )}
             </div>
           )}
 
           {/* Live Simulation KPIs */}
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
             <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700">
-              งานจำลองทั้งหมด: <strong className="text-slate-900">{kpis.totalSimulatedJobs}</strong>{" "}
+              Total Jobs (ทั้งหมด): <strong className="text-slate-900">{kpis.totalSimulatedJobs}</strong>{" "}
               <span className="text-slate-500 font-medium">
                 (P:{kpis.pickupTotal} / D:{kpis.deliveryTotal})
               </span>
@@ -3150,7 +2702,43 @@ export function AdminDispatchAutoSim({
       <div className="flex-1 min-h-0 overflow-x-auto overflow-y-hidden p-3.5">
         <div className="flex items-stretch gap-3.5 h-full min-h-0 min-w-max">
           {/* Column 1: Unassigned Queue */}
-          <div className="w-[295px] h-full min-h-0 shrink-0 flex flex-col rounded-2xl border border-amber-200/90 bg-amber-50/40">
+          <div
+            onDragEnter={(e) => {
+              if (isLiveArchiveMode) return;
+              e.preventDefault();
+              if (dragOverColumnId !== "__unassigned__") {
+                setDragOverColumnId("__unassigned__");
+              }
+            }}
+            onDragOver={(e) => {
+              if (isLiveArchiveMode) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (dragOverColumnId !== "__unassigned__") {
+                setDragOverColumnId("__unassigned__");
+              }
+            }}
+            onDragLeave={(e) => {
+              const related = e.relatedTarget as Node | null;
+              if (related && e.currentTarget.contains(related)) return;
+              setDragOverColumnId((prev) => (prev === "__unassigned__" ? null : prev));
+            }}
+            onDrop={(e) => {
+              if (isLiveArchiveMode) return;
+              e.preventDefault();
+              const taskToMove = draggedTaskRef.current || draggedTask;
+              const fromRiderId = dragFromRiderIdRef.current;
+              handleEndDragTask();
+              if (taskToMove && fromRiderId) {
+                void handleManualReassignTask(taskToMove, "", fromRiderId);
+              }
+            }}
+            className={`w-[295px] h-full min-h-0 shrink-0 flex flex-col rounded-2xl border transition-all ${
+              dragOverColumnId === "__unassigned__"
+                ? "border-amber-400 ring-2 ring-amber-400/35 bg-amber-50/70"
+                : "border-amber-200/90 bg-amber-50/40"
+            }`}
+          >
             <div className="px-3.5 py-3 bg-white rounded-t-2xl border-b border-amber-200/70 flex items-center justify-between shrink-0">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -3160,7 +2748,7 @@ export function AdminDispatchAutoSim({
                   </h4>
                 </div>
                 <p className="text-[10px] text-slate-400 mt-0.5">
-                  งานที่สุ่มจาก CRM รอจ่ายให้ Rider
+                  Drag card to a Rider column to assign (ลากไปวางที่คอลัมน์ Rider เพื่อจ่ายงานจริง)
                 </p>
               </div>
               <span className="px-2 py-0.5 rounded-full text-xs font-black bg-amber-100 text-amber-800">
@@ -3173,28 +2761,42 @@ export function AdminDispatchAutoSim({
                 <div className="text-center py-10 px-4 text-xs text-slate-400 font-medium">
                   <CheckCircle2 size={24} className="mx-auto mb-2 text-emerald-400" />
                   {hydratedTasks.length === 0
-                    ? "กดปุ่ม Start Simulation เพื่อสุ่มงานชุดแรก 35 งาน"
-                    : "จ่ายงานออกจากคิว Unassigned ครบแล้ว"}
+                    ? "No jobs for selected date (ยังไม่มีคิวงานในวันที่เลือก)"
+                    : "All unassigned jobs dispatched (จ่ายงานออกจากคิวครบแล้ว)"}
                 </div>
               ) : (
-                unassignedTasks.map((task) => (
+                unassignedTasks.map((task) => {
+                  const isSyncing = syncingTaskIds.has(task.taskId);
+                  const isManualParked = Boolean(simState.manualUnassignedTaskIds?.[task.taskId]);
+                  return (
                   <div
                     key={task.taskId}
-                    className={`rounded-xl border border-l-4 p-2.5 shadow-2xs space-y-1.5 ${
+                    draggable={!isLiveArchiveMode && !isSyncing}
+                    onDragStart={(e) => handleStartDragTask(e, task)}
+                    onDragEnd={handleEndDragTask}
+                    className={`rounded-xl border border-l-4 p-2.5 shadow-2xs space-y-1.5 transition-all ${
+                      !isLiveArchiveMode ? "cursor-grab active:cursor-grabbing hover:shadow-md" : ""
+                    } ${isSyncing ? "opacity-50 pointer-events-none" : ""} ${
                       task.legType === "pickup"
                         ? "border-amber-200 border-l-amber-500 bg-amber-50/45"
                         : "border-sky-200 border-l-sky-600 bg-sky-50/45"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
-                        className="font-mono text-[11px] font-black text-slate-800 hover:text-indigo-600 hover:underline cursor-pointer"
-                        title="คลิกเพื่อเปิดหน้า Edit Job"
-                      >
-                        #{task.job.id}
-                      </button>
+                      {canOpenRealJobModal ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
+                          className="font-mono text-[11px] font-black text-slate-800 hover:text-indigo-600 hover:underline cursor-pointer"
+                          title="Click to Edit Job (คลิกเพื่อเปิดแก้ไขงาน)"
+                        >
+                          #{task.job.id}
+                        </button>
+                      ) : (
+                        <span className="font-mono text-[11px] font-black text-slate-800">
+                          #{task.job.id}
+                        </span>
+                      )}
                       <div className="flex items-center gap-1">
                         {task.expressInfo?.isExpress && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-rose-600 text-white inline-flex items-center gap-0.5">
@@ -3223,9 +2825,9 @@ export function AdminDispatchAutoSim({
                       </div>
                     </div>
                     <div
-                      onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
-                      className="cursor-pointer group space-y-1"
-                      title="คลิกเพื่อเปิดหน้า Edit Job"
+                      onClick={canOpenRealJobModal ? () => handleOpenRealJobDetail(task.job.id, task.job) : undefined}
+                      className={canOpenRealJobModal ? "cursor-pointer group space-y-1" : "space-y-1"}
+                      title={canOpenRealJobModal ? "Click to Edit Job (คลิกเพื่อเปิดแก้ไขงาน)" : undefined}
                     >
                       <p className="text-xs font-bold text-slate-900 group-hover:text-indigo-600 truncate">
                         {task.job.customerName}
@@ -3246,12 +2848,12 @@ export function AdminDispatchAutoSim({
                         }`}
                       >
                         {task.legType === "delivery"
-                          ? `📦 ผ้าอยู่: ${task.laundryBranchLabel}`
-                          : `🏭 คืนผ้าที่: ${task.laundryBranchLabel}`}
+                          ? `📦 Laundry @ ${task.laundryBranchLabel} (ผ้าอยู่สาขา)`
+                          : `🏭 Return @ ${task.laundryBranchLabel} (คืนผ้าสาขา)`}
                       </span>
                       {(simState.rejectedRiderIdsByTask?.[task.taskId]?.length || 0) > 0 && (
                         <span className="px-1.5 py-0.5 rounded border bg-rose-50 text-rose-700 border-rose-200">
-                          🚫 เว้น:{" "}
+                          🚫 Skip (เว้น):{" "}
                           {(simState.rejectedRiderIdsByTask?.[task.taskId] || [])
                             .map((rid) => {
                               const r = riders.find((x) => x.id === rid);
@@ -3271,17 +2873,17 @@ export function AdminDispatchAutoSim({
   return (
                         <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] text-slate-500 bg-white/70 rounded-lg px-1.5 py-0.5 border border-slate-200/70">
                           {createdIso && (
-                            <span>สร้าง: <strong className="text-slate-700">{format(new Date(createdIso), "dd/MM HH:mm")}</strong></span>
+                            <span>Created (สร้าง): <strong className="text-slate-700">{format(new Date(createdIso), "dd/MM HH:mm")}</strong></span>
                           )}
                           <span>
-                            หน้าร้านจ่าย:{" "}
+                            Assigned (หน้าร้านจ่าย):{" "}
                             {assignedIso ? (
                               <strong className="text-indigo-700">
                                 {format(new Date(assignedIso), "HH:mm")}
                                 {assignedRider ? ` (${assignedRider.split(" ")[0]})` : ""}
                               </strong>
                             ) : (
-                              <span className="text-slate-400">ยังไม่จ่าย</span>
+                              <span className="text-slate-400">Pending (ยังไม่จ่าย)</span>
                             )}
                           </span>
                         </div>
@@ -3300,10 +2902,10 @@ export function AdminDispatchAutoSim({
                               handleManualReassignTask(task, e.target.value);
                             }
                           }}
-                          className="h-5 text-[9.5px] font-bold bg-white hover:bg-indigo-50 border border-indigo-200 rounded px-1 text-indigo-700 max-w-[115px] truncate cursor-pointer"
-                          title="จ่ายงานนี้ให้ Rider ทันที"
+                          className="h-5 text-[9.5px] font-bold bg-white hover:bg-indigo-50 border border-indigo-200 rounded px-1 text-indigo-700 max-w-[130px] truncate cursor-pointer"
+                          title="Assign to Rider immediately (จ่ายงานให้ Rider ทันที)"
                         >
-                          <option value="">➔ จ่ายให้ Rider...</option>
+                          <option value="">➔ Assign Rider (จ่ายงาน)...</option>
                           {simRiderColumns.map((rc) => (
                             <option key={rc.rider.id} value={rc.rider.id}>
                               ➔ {rc.rider.nickname || rc.rider.name.split(" ")[0]}
@@ -3313,47 +2915,98 @@ export function AdminDispatchAutoSim({
                         {task.legType === "delivery" && (
                           <button
                             type="button"
-                            onClick={() => toggleTaskCsoPaid(task.taskId)}
-                            className={`px-1.5 py-0.5 rounded font-bold cursor-pointer border ${
+                            disabled={isRiderRole}
+                            onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
+                            className={`px-1.5 py-0.5 rounded font-bold border ${
+                              isRiderRole ? "cursor-default" : "cursor-pointer"
+                            } ${
                               task.isCsoPaid
-                                ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
-                                : "bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100"
+                                ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                                : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
                             }`}
-                            title="คลิกเพื่อสลับสถานะ CSO Paid"
+                            title={isRiderRole ? undefined : "Toggle CSO Paid status (สลับสถานะชำระเงิน)"}
                           >
-                            {task.isCsoPaid ? "✓ CSO Paid" : "💳 รอ CSO Paid"}
+                            {task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
                           </button>
                         )}
                         <button
                           type="button"
-                          onClick={() => toggleTaskReady(task.taskId)}
-                          className={`px-1.5 py-0.5 rounded font-bold cursor-pointer border ${
+                          disabled={isRiderRole}
+                          onClick={() => !isRiderRole && toggleTaskReady(task.taskId)}
+                          className={`px-1.5 py-0.5 rounded font-bold border ${
+                            isRiderRole ? "cursor-default" : "cursor-pointer"
+                          } ${
                             task.isReady
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
-                              : "bg-orange-50 text-orange-700 border-orange-300 hover:bg-orange-100"
+                              ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                              : `bg-orange-50 text-orange-700 border-orange-300 ${!isRiderRole ? "hover:bg-orange-100" : ""}`
                           }`}
-                          title="คลิกเพื่อสลับสถานะ Ready / Not Ready"
+                          title={isRiderRole ? undefined : "Toggle Ready / Not Ready (สลับสถานะความพร้อม)"}
                         >
                           {task.isReady ? "✓ Ready" : "⏳ Not Ready"}
                         </button>
+                        {isManualParked && !isLiveArchiveMode && (
+                          <button
+                            type="button"
+                            onClick={() => handleResumeAutoAssignTask(task.taskId)}
+                            className="px-1.5 py-0.5 rounded font-bold cursor-pointer border border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100"
+                            title="Unlock for automatic assignment (ปลดล็อกให้ Auto-Assign จ่ายอัตโนมัติ)"
+                          >
+                            ⚡ Auto-Assign (ปล่อย Auto)
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
 
-          {/* Rider Simulation Stack Columns */}
+          {/* Rider Live Stack Columns */}
           {simRiderColumns.map((col) => {
             const isSimOnline = isSimRiderOnline(col.rider);
+            const isDropHighlight = dragOverColumnId === col.rider.id;
 
-          
-  return (
+            return (
               <div
                 key={col.rider.id}
-                className={`w-[315px] h-full min-h-0 shrink-0 flex flex-col rounded-2xl border bg-white shadow-2xs transition-opacity ${
-                  isSimOnline ? "border-slate-200/90" : "border-slate-200/70 opacity-65"
+                onDragEnter={(e) => {
+                  if (isLiveArchiveMode) return;
+                  e.preventDefault();
+                  if (dragOverColumnId !== col.rider.id) {
+                    setDragOverColumnId(col.rider.id);
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (isLiveArchiveMode) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverColumnId !== col.rider.id) {
+                    setDragOverColumnId(col.rider.id);
+                  }
+                }}
+                onDragLeave={(e) => {
+                  const related = e.relatedTarget as Node | null;
+                  if (related && e.currentTarget.contains(related)) return;
+                  setDragOverColumnId((prev) => (prev === col.rider.id ? null : prev));
+                }}
+                onDrop={(e) => {
+                  if (isLiveArchiveMode) return;
+                  e.preventDefault();
+                  const taskToMove = draggedTaskRef.current || draggedTask;
+                  const fromRiderId = dragFromRiderIdRef.current;
+                  handleEndDragTask();
+                  if (taskToMove && fromRiderId !== col.rider.id) {
+                    void handleManualReassignTask(taskToMove, col.rider.id, fromRiderId);
+                  }
+                }}
+                className={`w-[315px] h-full min-h-0 shrink-0 flex flex-col rounded-2xl border shadow-2xs transition-all ${
+                  isDropHighlight
+                    ? "border-indigo-500 ring-2 ring-indigo-400/35 bg-indigo-50/35"
+                    : isSimOnline
+                      ? "border-slate-200/90 bg-white"
+                      : "border-slate-200/70 bg-white opacity-65"
                 }`}
               >
                 {/* Rider Header */}
@@ -3394,7 +3047,7 @@ export function AdminDispatchAutoSim({
                                 ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
                                 : "bg-slate-100 text-slate-500 border-slate-300 hover:bg-slate-200"
                             }`}
-                            title="คลิกเพื่อสลับ Online / Offline ใน Simulation"
+                            title="Toggle Online / Offline in Auto-Assign Live (สลับสถานะออนไลน์)"
                           >
                             {isSimOnline ? "● ONLINE" : "○ OFFLINE"}
                           </button>
@@ -3407,9 +3060,11 @@ export function AdminDispatchAutoSim({
 
                     <div className="text-right shrink-0 flex flex-col items-end gap-0.5">
                       <div className="flex items-center gap-1">
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          ฿{col.totalCommissionBaht.toLocaleString()}
-                        </span>
+                        {showManagementControls && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            ฿{col.totalCommissionBaht.toLocaleString()}
+                          </span>
+                        )}
                         <span
                           className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black ${
                             col.stackEntries.length >= settings.maxDailyJobs
@@ -3456,17 +3111,17 @@ export function AdminDispatchAutoSim({
                       <div className="font-black text-indigo-700">
                         {col.areaCode === "PTY" ? "PTY" : `15:${col.soi15Count} PK:${col.pkCount}`}
                       </div>
-                      <div className="text-slate-400 text-[9px]">สาขา ({col.riderHomeBranchLabel})</div>
+                      <div className="text-slate-400 text-[9px]">Branch ({col.riderHomeBranchLabel})</div>
                     </div>
                   </div>
                   <div className="flex items-center justify-between gap-1.5 text-[10px] bg-white/90 rounded-lg border border-slate-200/70 px-2 py-1">
                     <div className="flex items-center gap-1 shrink-0">
-                      <span className="text-slate-400 font-semibold">เริ่ม:</span>
+                      <span className="text-slate-400 font-semibold">Start (เริ่ม):</span>
                       <select
                         value={col.riderHomeBranchId}
                         onChange={(e) => setSimRiderBranch(col.rider.id, e.target.value)}
                         className="bg-indigo-50 border border-indigo-200 rounded px-1 py-0.2 text-[10px] font-black text-indigo-800 cursor-pointer focus:outline-none"
-                        title="เลือกสาขาเริ่มต้นของ Rider ใน Simulation"
+                        title="Select Rider's starting branch (เลือกสาขาเริ่มต้นของ Rider)"
                       >
                         {shopLocations.map((s) => (
                           <option key={s.id} value={s.id}>
@@ -3483,12 +3138,12 @@ export function AdminDispatchAutoSim({
                               ? "bg-slate-50 border-slate-200 text-slate-600"
                               : "bg-amber-50 border-amber-300 text-amber-800"
                           }`}
-                          title="เลือก Zone วิ่งของ Rider ในกรุงเทพฯ (สุขุมวิท->บางนา / สาทร-CW / รัชดา-เพชรบุรี-ประตูน้ำ)"
+                          title="Select Bangkok Rider Zone (เลือกโซนวิ่งในกรุงเทพฯ)"
                         >
                           <option value="AUTO">Zone: Auto</option>
-                          <option value="SUKHUMVIT">Zone: สุขุมวิท</option>
-                          <option value="SATHORN">Zone: สาทร</option>
-                          <option value="RATCHADA">Zone: รัชดา</option>
+                          <option value="SUKHUMVIT">Zone: Sukhumvit (สุขุมวิท)</option>
+                          <option value="SATHORN">Zone: Sathorn (สาทร)</option>
+                          <option value="RATCHADA">Zone: Ratchada (รัชดา)</option>
                         </select>
                       )}
                     </div>
@@ -3497,10 +3152,10 @@ export function AdminDispatchAutoSim({
                       title={
                         col.lastLoc
                           ? `${col.lastLoc.locationName} (#${col.lastLoc.jobId} @ ${col.lastLoc.atTimeStr})`
-                          : `ประจำสาขา ${col.riderHomeBranchLabel}`
+                          : `Home Branch ${col.riderHomeBranchLabel} (ประจำสาขา)`
                       }
                     >
-                      📍 {col.lastLoc ? `${col.lastLoc.locationName} (${col.lastLoc.atTimeStr})` : `สาขา ${col.riderHomeBranchLabel}`}
+                      📍 {col.lastLoc ? `${col.lastLoc.locationName} (${col.lastLoc.atTimeStr})` : `Branch ${col.riderHomeBranchLabel} (สาขา)`}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="font-bold text-slate-700">{col.totalDistanceKm} km</span>
@@ -3510,7 +3165,7 @@ export function AdminDispatchAutoSim({
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[9.5px] font-black transition-colors"
-                          title="เปิด Google Maps ดูเส้นทางทั้งหมดของ Rider คนนี้"
+                          title="Open full Rider route in Google Maps (เปิดเส้นทางใน Google Maps)"
                         >
                           <ExternalLink size={9.5} />
                           Maps
@@ -3524,7 +3179,7 @@ export function AdminDispatchAutoSim({
                 <div className="flex-1 overflow-y-auto p-2.5 space-y-2 bg-slate-50/40">
                   {col.stackEntries.length === 0 ? (
                     <div className="text-center py-10 px-4 text-[11px] text-slate-400">
-                      ยังไม่มีงานใน Stack
+                      No jobs in stack (ยังไม่มีงานในสาย)
                     </div>
                   ) : (
                     (() => {
@@ -3566,19 +3221,19 @@ export function AdminDispatchAutoSim({
                                 <span className="text-base">🏁</span>
                                 <div>
                                   <div className="text-[11px] font-black">
-                                    START: รับผ้าที่สาขา {col.riderHomeBranchLabel} ไปส่ง
+                                    START: Load at {col.riderHomeBranchLabel} (รับผ้าที่สาขาไปส่ง)
                                   </div>
                                   <div className="text-[9.5px] text-indigo-100 font-semibold">
                                     {homeRunnableDelivCount > 0
-                                      ? `โหลดผ้าสะอาดขึ้นรถที่ ${col.riderHomeBranchLabel} ก่อนออกวิ่ง`
+                                      ? `Load ready bags at ${col.riderHomeBranchLabel} before departure (โหลดผ้าสะอาดก่อนออกวิ่ง)`
                                       : homePendingDelivCount > 0
-                                        ? `รอผ้า Ready/CSO Paid ที่ ${col.riderHomeBranchLabel} (${homePendingDelivCount} งาน)`
-                                        : `เริ่มออกวิ่งจากสาขา ${col.riderHomeBranchLabel}`}
+                                        ? `Waiting Ready/CSO Paid at ${col.riderHomeBranchLabel} (${homePendingDelivCount} jobs / รอพร้อมส่ง)`
+                                        : `Depart from ${col.riderHomeBranchLabel} (เริ่มออกวิ่งจากสาขา)`}
                                   </div>
                                 </div>
                               </div>
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-white text-indigo-700 shrink-0">
-                                {homeRunnableDelivCount} งานส่ง
+                                {homeRunnableDelivCount} Deliv (งานส่ง)
                               </span>
                             </div>
                           )}
@@ -3616,21 +3271,26 @@ export function AdminDispatchAutoSim({
                                       <span className="text-sm">📦</span>
                                       <div>
                                         <div className="text-[11px] font-black text-indigo-900">
-                                          แวะรับผ้าเพิ่มที่สาขา {showBranchLoadBanner} ไปส่ง
+                                          Load more at {showBranchLoadBanner} (แวะรับผ้าเพิ่มที่สาขา)
                                         </div>
                                         <div className="text-[9.5px] text-indigo-600 font-semibold">
-                                          โหลดผ้าขึ้นรถระหว่างทางจากสาขา {showBranchLoadBanner}
+                                          Pick up ready bags en route (โหลดผ้าขึ้นรถระหว่างทาง)
                                         </div>
                                       </div>
                                     </div>
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-indigo-600 text-white">
-                                      {delivCountsByBranch.get(showBranchLoadBanner) || 1} งาน
+                                      {delivCountsByBranch.get(showBranchLoadBanner) || 1} jobs (งาน)
                                     </span>
                                   </div>
                                 )}
 
                             <div
+                              draggable={!isLiveArchiveMode && !task.isCompleted && !syncingTaskIds.has(task.taskId)}
+                              onDragStart={(e) => handleStartDragTask(e, task, col.rider.id)}
+                              onDragEnd={handleEndDragTask}
                               className={`rounded-xl border border-l-4 p-2.5 shadow-2xs space-y-1.5 transition-all ${
+                                !isLiveArchiveMode && !task.isCompleted ? "cursor-grab active:cursor-grabbing hover:shadow-md" : ""
+                              } ${syncingTaskIds.has(task.taskId) ? "opacity-50 pointer-events-none" : ""} ${
                                 task.isCompleted
                                   ? "border-emerald-300 border-l-emerald-600 bg-emerald-50/55"
                                   : isBlocked
@@ -3653,14 +3313,20 @@ export function AdminDispatchAutoSim({
                                   >
                                     {idx + 1}
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
-                                    className="font-mono text-[11px] font-black text-slate-800 hover:text-indigo-600 hover:underline cursor-pointer"
-                                    title="คลิกเพื่อเปิดหน้า Edit Job"
-                                  >
-                                    #{task.job.id}
-                                  </button>
+                                  {canOpenRealJobModal ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
+                                      className="font-mono text-[11px] font-black text-slate-800 hover:text-indigo-600 hover:underline cursor-pointer"
+                                      title="Click to Edit Job (คลิกเพื่อเปิดแก้ไขงาน)"
+                                    >
+                                      #{task.job.id}
+                                    </button>
+                                  ) : (
+                                    <span className="font-mono text-[11px] font-black text-slate-800">
+                                      #{task.job.id}
+                                    </span>
+                                  )}
                                   {task.isCompleted && (
                                     <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-emerald-600 text-white">
                                       ✓ Done {completedAtStr}
@@ -3696,9 +3362,9 @@ export function AdminDispatchAutoSim({
                               </div>
 
                               <div
-                                onClick={() => handleOpenRealJobDetail(task.job.id, task.job)}
-                                className="cursor-pointer group space-y-1"
-                                title="คลิกเพื่อเปิดหน้า Edit Job"
+                                onClick={canOpenRealJobModal ? () => handleOpenRealJobDetail(task.job.id, task.job) : undefined}
+                                className={canOpenRealJobModal ? "cursor-pointer group space-y-1" : "space-y-1"}
+                                title={canOpenRealJobModal ? "Click to Edit Job (คลิกเพื่อเปิดแก้ไขงาน)" : undefined}
                               >
                                 <p className="text-xs font-bold text-slate-900 group-hover:text-indigo-600 truncate">
                                   {task.job.customerName}
@@ -3719,12 +3385,14 @@ export function AdminDispatchAutoSim({
                                   }`}
                                 >
                                   {task.legType === "delivery"
-                                    ? `📦 ผ้าอยู่: ${task.laundryBranchLabel}`
-                                    : `🏭 คืนผ้าที่: ${task.laundryBranchLabel}`}
+                                    ? `📦 Laundry @ ${task.laundryBranchLabel} (ผ้าอยู่สาขา)`
+                                    : `🏭 Return @ ${task.laundryBranchLabel} (คืนผ้าสาขา)`}
                                 </span>
-                                <span className="px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-700 border-emerald-200">
-                                  +฿{task.commissionBaht}
-                                </span>
+                                {showManagementControls && (
+                                  <span className="px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-700 border-emerald-200">
+                                    +฿{task.commissionBaht}
+                                  </span>
+                                )}
                               </div>
 
                               {(() => {
@@ -3737,17 +3405,17 @@ export function AdminDispatchAutoSim({
   return (
                                   <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] text-slate-500 bg-white/70 rounded-lg px-1.5 py-0.5 border border-slate-200/70">
                                     {createdIso && (
-                                      <span>สร้าง: <strong className="text-slate-700">{format(new Date(createdIso), "dd/MM HH:mm")}</strong></span>
+                                      <span>Created (สร้าง): <strong className="text-slate-700">{format(new Date(createdIso), "dd/MM HH:mm")}</strong></span>
                                     )}
                                     <span>
-                                      หน้าร้านจ่าย:{" "}
+                                      Assigned (หน้าร้านจ่าย):{" "}
                                       {assignedIso ? (
                                         <strong className="text-indigo-700">
                                           {format(new Date(assignedIso), "HH:mm")}
                                           {assignedRider ? ` (${assignedRider.split(" ")[0]})` : ""}
                                         </strong>
                                       ) : (
-                                        <span className="text-slate-400">ยังไม่จ่าย</span>
+                                        <span className="text-slate-400">Pending (ยังไม่จ่าย)</span>
                                       )}
                                     </span>
                                   </div>
@@ -3764,26 +3432,32 @@ export function AdminDispatchAutoSim({
                                     {task.legType === "delivery" && (
                                       <button
                                         type="button"
-                                        onClick={() => toggleTaskCsoPaid(task.taskId)}
-                                        className={`px-1.5 py-0.5 rounded font-bold cursor-pointer border ${
+                                        disabled={isRiderRole}
+                                        onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
+                                        className={`px-1.5 py-0.5 rounded font-bold border ${
+                                          isRiderRole ? "cursor-default" : "cursor-pointer"
+                                        } ${
                                           task.isCsoPaid
-                                            ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
-                                            : "bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100"
+                                            ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                                            : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
                                         }`}
-                                        title="คลิกเพื่อสลับสถานะ CSO Paid (ต้อง Paid ก่อนถึงจะส่งได้)"
+                                        title={isRiderRole ? undefined : "Toggle CSO Paid status (ต้อง Paid ก่อนถึงจะส่งได้)"}
                                       >
-                                        {task.isCsoPaid ? "✓ CSO Paid" : "💳 รอ CSO Paid"}
+                                        {task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
                                       </button>
                                     )}
                                     <button
                                       type="button"
-                                      onClick={() => toggleTaskReady(task.taskId)}
-                                      className={`px-1.5 py-0.5 rounded font-bold cursor-pointer border ${
+                                      disabled={isRiderRole}
+                                      onClick={() => !isRiderRole && toggleTaskReady(task.taskId)}
+                                      className={`px-1.5 py-0.5 rounded font-bold border ${
+                                        isRiderRole ? "cursor-default" : "cursor-pointer"
+                                      } ${
                                         task.isReady
-                                          ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
-                                          : "bg-orange-100 text-orange-800 border-orange-300 hover:bg-orange-200"
+                                          ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                                          : `bg-orange-100 text-orange-800 border-orange-300 ${!isRiderRole ? "hover:bg-orange-200" : ""}`
                                       }`}
-                                      title="คลิกเพื่อสลับ Ready / Not Ready (Not Ready จะถูกย้ายไปล่างสุด)"
+                                      title={isRiderRole ? undefined : "Toggle Ready / Not Ready (งาน Not Ready จะถูกย้ายไปล่างสุด)"}
                                     >
                                       {task.isReady ? "✓ Ready" : "⏳ Not Ready"}
                                     </button>
@@ -3798,7 +3472,7 @@ export function AdminDispatchAutoSim({
                                             handleManualReassignTask(task, e.target.value, col.rider.id)
                                           }
                                           className="h-5 text-[9.5px] font-bold bg-indigo-50/80 hover:bg-indigo-100 border border-indigo-200 rounded px-1 text-indigo-800 max-w-[105px] truncate cursor-pointer"
-                                          title="โยกงานนี้ไปให้ Rider คนอื่น"
+                                          title="Reassign to another Rider (โยกงานให้ Rider คนอื่น)"
                                         >
                                           <option value="">-- Unassign --</option>
                                           {simRiderColumns.map((rc) => (
@@ -3818,7 +3492,7 @@ export function AdminDispatchAutoSim({
                                             )
                                           }
                                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded font-bold cursor-pointer border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
-                                          title="Cancel งานนี้กลับไป Unassigned (และไม่จ่ายกลับให้ Rider คนเดิม)"
+                                          title="Cancel back to Unassigned — excludes current Rider (ยกเลิกกลับคิว ไม่จ่ายซ้ำคนเดิม)"
                                         >
                                           <X size={10} />
                                           Cancel
@@ -3842,15 +3516,15 @@ export function AdminDispatchAutoSim({
                                   <span className="text-sm">🏭</span>
                                   <div>
                                     <div className="text-[11px] font-black text-amber-900">
-                                      ส่งผ้ากลับมาซักที่สาขา {bLabel}
+                                      Return laundry to {bLabel} (ส่งผ้ากลับมาซักที่สาขา)
                                     </div>
                                     <div className="text-[9.5px] text-amber-700 font-semibold">
-                                      นำผ้าที่รับมาส่งเข้าซักที่สาขา {bLabel}
+                                      Drop off collected bags for washing (นำผ้าที่รับมาส่งเข้าซัก)
                                     </div>
                                   </div>
                                 </div>
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-600 text-white">
-                                  {pickupCountsByBranch.get(bLabel) || 1} งาน
+                                  {pickupCountsByBranch.get(bLabel) || 1} jobs (งาน)
                                 </span>
                               </div>
                             ))}

@@ -20,6 +20,7 @@ import {
   LayoutList,
   Store,
   User,
+  Plus,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -53,6 +54,7 @@ interface AdminAllJobsTopUpTabProps {
   selectedBranchIds?: string[];
   allBranchesSelected?: boolean;
   onPendingCountChange?: (count: number) => void;
+  onTopUp?: () => void;
 }
 
 type StatusFilter = "ALL" | "PENDING" | "COMPLETED" | "CANCELLED";
@@ -99,6 +101,7 @@ export function AdminAllJobsTopUpTab({
   selectedBranchIds,
   allBranchesSelected = true,
   onPendingCountChange,
+  onTopUp,
 }: AdminAllJobsTopUpTabProps) {
   const [items, setItems] = useState<AllJobsTopUpItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -165,13 +168,18 @@ export function AdminAllJobsTopUpTab({
         void loadTopUps(true);
       }
     };
+    const handleTopUpUpdated = () => {
+      void loadTopUps(true);
+    };
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("tls-topup-updated", handleTopUpUpdated);
 
     return () => {
       unsub();
       if (debounceTimer) clearTimeout(debounceTimer);
       clearInterval(interval);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("tls-topup-updated", handleTopUpUpdated);
     };
   }, [loadTopUps]);
 
@@ -702,6 +710,19 @@ export function AdminAllJobsTopUpTab({
               <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
               <span>Refresh</span>
             </Button>
+            {onTopUp && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => onTopUp()}
+                className="h-9 px-3.5 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs gap-1.5 cursor-pointer"
+                title="สร้างรายการเติมเครดิต (Top-Up Wallet)"
+              >
+                <Plus size={14} />
+                <Wallet size={13} />
+                <span>Top-Up (เติมเครดิต)</span>
+              </Button>
+            )}
           </div>
         </div>
 

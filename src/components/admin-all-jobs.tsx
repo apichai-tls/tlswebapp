@@ -3328,6 +3328,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
           selectedBranchIds={effectiveSelectedBranchIds}
           allBranchesSelected={effectiveSelectedBranchIds.length >= (isAreaRestricted ? allowedBranches.length : shopLocations.length)}
           onPendingCountChange={setPendingBeamTopUpCount}
+          onTopUp={onTopUp}
         />
       ) : viewMode === "list" ? (
       <div 

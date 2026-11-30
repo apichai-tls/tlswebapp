@@ -30,6 +30,8 @@ import {
   updatePettyCashTransactionAction,
 } from "@/actions/db";
 
+const ENABLE_MOBILE_AI_OCR = false;
+
 export interface MobilePettyCashTx {
   id: string;
   txNumber?: string | null;
@@ -967,19 +969,21 @@ export function MobilePettyCash({ currentUser, onRejectedCountChange }: MobilePe
                   <span className="text-xs font-black text-slate-800">
                     🧾 รูปใบเสร็จ / ใบกำกับภาษี ({receiptUrls.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleRunAiOcr}
-                    disabled={isRunningOcr || (receiptUrls.length === 0 && !lastReceiptBase64Ref.current)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 disabled:opacity-45 text-white text-[11px] font-black shadow-xs transition-all active:scale-95 cursor-pointer"
-                  >
-                    {isRunningOcr ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <Sparkles size={13} />
-                    )}
-                    <span>{isRunningOcr ? "AI กำลังอ่าน..." : "AI อ่านบิลอัตโนมัติ"}</span>
-                  </button>
+                  {ENABLE_MOBILE_AI_OCR && (
+                    <button
+                      type="button"
+                      onClick={handleRunAiOcr}
+                      disabled={isRunningOcr || (receiptUrls.length === 0 && !lastReceiptBase64Ref.current)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 disabled:opacity-45 text-white text-[11px] font-black shadow-xs transition-all active:scale-95 cursor-pointer"
+                    >
+                      {isRunningOcr ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={13} />
+                      )}
+                      <span>{isRunningOcr ? "AI กำลังอ่าน..." : "AI อ่านบิลอัตโนมัติ"}</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Hidden File Inputs */}

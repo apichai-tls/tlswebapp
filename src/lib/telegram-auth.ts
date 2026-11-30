@@ -683,7 +683,7 @@ export async function completeTelegramLinkFromMessage(
       await sendTelegramAuthMessage(
         botToken,
         chatId,
-        `สวัสดีครับ 👋\nTelegram Chat ID ของคุณคือ: ${chatId}\n\nกรุณากดปุ่ม "ผูกบัญชี Telegram" จากหน้า Login หรือให้ Admin นำ Chat ID นี้ไปผูกในระบบ TLS POS`
+        `👋 Hello! Your Telegram Chat ID is: ${chatId}\n\nPlease tap "Link Telegram" on the Login page, or send this Chat ID to an Admin.\n\n🇹🇭 กดผูกบัญชีจากหน้า Login หรือส่งเลข Chat ID นี้ให้ Admin`
       );
     }
     return { linked: false };
@@ -704,7 +704,7 @@ export async function completeTelegramLinkFromMessage(
       await sendTelegramAuthMessage(
         botToken,
         chatId,
-        '⚠️ ลิงก์ผูกบัญชีนี้หมดอายุหรือถูกใช้งานแล้ว กรุณากดขอ "ผูกบัญชี Telegram" ใหม่อีกครั้งในระบบ TLS POS'
+        `⚠️ This link has expired or was already used. Please request a new link from the Login page.\n\n🇹🇭 ลิงก์หมดอายุหรือถูกใช้งานแล้ว กรุณากดขอผูกบัญชีใหม่อีกครั้ง`
       );
     }
     return { linked: false };
@@ -735,7 +735,7 @@ export async function completeTelegramLinkFromMessage(
     await sendTelegramAuthMessage(
       botToken,
       chatId,
-      `✅ ผูกบัญชี Telegram สำเร็จแล้ว!\n\n👤 พนักงาน: ${staff.name}\n📧 อีเมล: ${staff.email}\n\nระบบจะส่งรหัส OTP สำหรับ 2FA และรีเซ็ตรหัสผ่านเข้ามาที่แชทนี้ครับ`
+      `✅ Telegram Account Linked!\n\n👤 Staff: ${staff.name}\n📧 Email: ${staff.email}\nOTP codes for 2FA & password reset will be sent here.\n\n🇹🇭 ผูกบัญชี Telegram สำเร็จ ระบบจะส่งรหัส OTP เข้าแชทนี้`
     );
   }
 
@@ -798,11 +798,12 @@ export async function sendLoginTwoFactorOtp(params: {
   const ipLine =
     params.clientIp && params.clientIp !== 'unknown' ? `\n🌐 IP: ${params.clientIp}` : '';
   const messageText =
-    `🔐 รหัสยืนยันตัวตน 2FA (That Laundry Shop)\n\n` +
-    `รหัส OTP: ${code}\n` +
-    `👤 บัญชี: ${params.user.email}` +
+    `🔐 2FA Verification Code (That Laundry Shop)\n\n` +
+    `OTP Code: ${code}\n` +
+    `👤 Account: ${params.user.email}` +
     ipLine +
-    `\n⏳ ใช้ได้ภายใน ${OTP_TTL_MINUTES} นาที (ห้ามแจ้งรหัสนี้แก่ผู้อื่น)`;
+    `\n⏳ Valid for ${OTP_TTL_MINUTES} minutes (Do not share this code)\n\n` +
+    `🇹🇭 รหัส OTP ยืนยันตัวตน 2FA ใช้ได้ภายใน ${OTP_TTL_MINUTES} นาที (ห้ามแจ้งรหัสนี้แก่ผู้อื่น)`;
 
   const sendRes = await sendTelegramAuthMessage(
     params.botToken,

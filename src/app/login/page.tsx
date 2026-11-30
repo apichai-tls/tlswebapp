@@ -131,7 +131,7 @@ function LoginForm() {
   );
 
   const redirectAuthenticatedUser = useCallback(
-    (targetUser: { role: string }) => {
+    (targetUser: { role: string; permissions?: string[] }) => {
       const rawRedirect = searchParams.get("redirect");
       const safeRedirect =
         rawRedirect &&
@@ -141,7 +141,16 @@ function LoginForm() {
           ? rawRedirect
           : null;
 
+      const isRider = (targetUser.role || "").toLowerCase() === "rider";
+      const perms = Array.isArray(targetUser.permissions) ? targetUser.permissions : [];
+      const canRiderAccessAdmin =
+        perms.includes("auto-assign-live") || perms.includes("auto-assign-manage");
+
       if (safeRedirect) {
+        if (isRider && safeRedirect.startsWith("/admin") && !canRiderAccessAdmin) {
+          window.location.href = "/rider";
+          return;
+        }
         window.location.href = safeRedirect;
       } else {
         import("@capacitor/core")
@@ -220,7 +229,7 @@ function LoginForm() {
         });
         const data = await res.json();
         if (!res.ok || !data?.success) {
-          if (manual) toast.error(data?.error || "ตรวจสอบสถานะการผูก Telegram ไม่สำเร็จ");
+          if (manual) toast.error(data?.error || "Failed to check Telegram link status (ตรวจสอบสถานะไม่สำเร็จ)");
           return;
         }
         if (data.linked && data.challengeId) {
@@ -233,12 +242,12 @@ function LoginForm() {
           setOtpCode("");
           setResendCooldown(60);
           setView("two_factor");
-          toast.success("ผูกบัญชี Telegram สำเร็จ! กรุณากรอกรหัส OTP 6 หลักที่ส่งไปในแชท");
+          toast.success("Telegram linked! Enter the 6-digit OTP from chat. (ผูก Telegram สำเร็จ)");
         } else if (manual) {
-          toast.info("ยังไม่พบการกด Start ใน Telegram กรุณากดปุ่ม Start ในแชทกับบอทอีกครั้ง");
+          toast.info("Start not detected yet. Please tap Start in Telegram. (ยังไม่พบการกด Start)");
         }
       } catch {
-        if (manual) toast.error("ไม่สามารถตรวจสอบสถานะการเชื่อมต่อ Telegram ได้");
+        if (manual) toast.error("Unable to verify Telegram connection (ไม่สามารถตรวจสอบการเชื่อมต่อได้)");
       } finally {
         if (manual) setIsCheckingLink(false);
       }
@@ -283,7 +292,7 @@ function LoginForm() {
         setResendCooldown(60);
         setView("two_factor");
         setIsSubmitting(false);
-        toast.info(`ส่งรหัส OTP 6 หลักไปยัง ${result.maskedTelegram} แล้ว`);
+        toast.info(`6-digit OTP sent to ${result.maskedTelegram} (ส่งรหัส OTP แล้ว)`);
         return;
       }
 
@@ -313,7 +322,7 @@ function LoginForm() {
     if (!otpState?.challengeId) return;
     const cleanOtp = otpCode.replace(/\D/g, "");
     if (cleanOtp.length !== 6) {
-      toast.error("กรุณากรอกรหัส OTP 6 หลัก");
+      toast.error("Please enter the 6-digit OTP code (กรุณากรอกรหัส OTP 6 หลัก)");
       return;
     }
 
@@ -331,17 +340,17 @@ function LoginForm() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success || !data?.user) {
-        toast.error(data?.error || "รหัส OTP ไม่ถูกต้อง");
+        toast.error(data?.error || "Invalid OTP code (รหัส OTP ไม่ถูกต้อง)");
         setIsSubmitting(false);
         return;
       }
 
       persistRememberedCredentials(email, password, rememberMe);
       const loggedInUser = await finalizeLoginSession(data.user, rememberMe);
-      toast.success(`ยืนยันตัวตนสำเร็จ! Welcome back, ${loggedInUser.role}`);
+      toast.success(`Verified! Welcome back, ${loggedInUser.role}`);
       redirectAuthenticatedUser(loggedInUser);
     } catch {
-      toast.error("เกิดข้อผิดพลาดในการยืนยัน OTP");
+      toast.error("OTP verification failed (เกิดข้อผิดพลาดในการยืนยัน OTP)");
       setIsSubmitting(false);
     }
   };
@@ -360,7 +369,7 @@ function LoginForm() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success) {
-        toast.error(data?.error || "ไม่สามารถส่งรหัส OTP ใหม่ได้");
+        toast.error(data?.error || "Unable to resend OTP (ส่งรหัส OTP ใหม่ไม่สำเร็จ)");
       } else {
         setOtpState((prev) =>
           prev
@@ -373,10 +382,10 @@ function LoginForm() {
             : null
         );
         setResendCooldown(60);
-        toast.success("ส่งรหัส OTP ใหม่ไปยัง Telegram แล้ว");
+        toast.success("New OTP sent to Telegram (ส่งรหัส OTP ใหม่แล้ว)");
       }
     } catch {
-      toast.error("ไม่สามารถส่งรหัส OTP ใหม่ได้");
+      toast.error("Unable to resend OTP (ส่งรหัส OTP ใหม่ไม่สำเร็จ)");
     } finally {
       setIsSubmitting(false);
     }
@@ -385,7 +394,7 @@ function LoginForm() {
   const handleForgotRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!forgotEmail.trim()) {
-      toast.error("กรุณากรอกอีเมลของบัญชี");
+      toast.error("Please enter your email address (กรุณากรอกอีเมล)");
       return;
     }
     setIsSubmitting(true);
@@ -400,7 +409,7 @@ function LoginForm() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success) {
-        toast.error(data?.error || "ไม่สามารถส่ง OTP รีเซ็ตรหัสผ่านได้");
+        toast.error(data?.error || "Unable to send reset OTP (ส่งรหัส OTP ไม่สำเร็จ)");
         setIsSubmitting(false);
         return;
       }
@@ -413,9 +422,9 @@ function LoginForm() {
       setForgotNewPassword("");
       setForgotConfirmPassword("");
       setForgotStep("reset");
-      toast.success(`ส่งรหัส OTP รีเซ็ตรหัสผ่านไปยัง ${data.maskedTelegram} แล้ว`);
+      toast.success(`Reset OTP sent to ${data.maskedTelegram} (ส่งรหัส OTP แล้ว)`);
     } catch {
-      toast.error("ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้");
+      toast.error("Unable to connect to server (ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้)");
     } finally {
       setIsSubmitting(false);
     }
@@ -426,15 +435,15 @@ function LoginForm() {
     if (!forgotChallenge?.challengeId) return;
     const cleanOtp = forgotOtp.replace(/\D/g, "");
     if (cleanOtp.length !== 6) {
-      toast.error("กรุณากรอกรหัส OTP 6 หลัก");
+      toast.error("Please enter the 6-digit OTP code (กรุณากรอกรหัส OTP 6 หลัก)");
       return;
     }
     if (forgotNewPassword.length < 6) {
-      toast.error("รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร");
+      toast.error("Password must be at least 6 characters (รหัสผ่านอย่างน้อย 6 ตัวอักษร)");
       return;
     }
     if (forgotNewPassword !== forgotConfirmPassword) {
-      toast.error("รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน");
+      toast.error("Passwords do not match (รหัสผ่านไม่ตรงกัน)");
       return;
     }
 
@@ -452,7 +461,7 @@ function LoginForm() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success) {
-        toast.error(data?.error || "ไม่สามารถรีเซ็ตรหัสผ่านได้");
+        toast.error(data?.error || "Unable to reset password (รีเซ็ตรหัสผ่านไม่สำเร็จ)");
         setIsSubmitting(false);
         return;
       }
@@ -466,9 +475,9 @@ function LoginForm() {
       setView("credentials");
       setForgotStep("email");
       setForgotChallenge(null);
-      toast.success("ตั้งรหัสผ่านใหม่สำเร็จแล้ว! กรุณาเข้าสู่ระบบด้วยรหัสผ่านใหม่");
+      toast.success("Password updated! Please sign in with your new password. (ตั้งรหัสผ่านใหม่สำเร็จ)");
     } catch {
-      toast.error("เกิดข้อผิดพลาดในการรีเซ็ตรหัสผ่าน");
+      toast.error("Error resetting password (เกิดข้อผิดพลาดในการรีเซ็ตรหัสผ่าน)");
     } finally {
       setIsSubmitting(false);
     }
@@ -482,18 +491,21 @@ function LoginForm() {
             <ShieldCheck size={20} />
           </div>
           <div className="text-xs space-y-1">
-            <p className="font-bold text-slate-900 text-sm">ยืนยันตัวตน 2 ชั้น (Telegram 2FA)</p>
+            <p className="font-bold text-slate-900 text-sm">Two-Factor Verification (Telegram 2FA)</p>
             <p className="text-slate-600 leading-relaxed">
-              ระบบได้ส่งรหัส OTP 6 หลักไปยัง{" "}
-              <span className="font-bold text-sky-700">{otpState.maskedTelegram}</span> แล้ว
-              (หมดอายุใน 5 นาที)
+              A 6-digit OTP has been sent to{" "}
+              <span className="font-bold text-sky-700">{otpState.maskedTelegram}</span> (valid for 5 min).
+            </p>
+            <p className="text-[11px] text-slate-500">
+              ส่งรหัส OTP 6 หลักไปที่ Telegram แล้ว (หมดอายุใน 5 นาที)
             </p>
           </div>
         </div>
 
         <div className="space-y-2">
           <Label htmlFor="otpCode" className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            รหัส OTP 6 หลัก (Telegram)
+            6-Digit OTP Code
+            <span className="normal-case font-normal text-slate-400 ml-1">• รหัส OTP 6 หลัก</span>
           </Label>
           <Input
             id="otpCode"
@@ -510,14 +522,19 @@ function LoginForm() {
         </div>
 
         {otpState.trustDeviceDays > 0 && (
-          <label className="flex items-center gap-2.5 text-xs sm:text-sm font-medium text-slate-600 cursor-pointer select-none">
+          <label className="flex items-start gap-2.5 text-xs sm:text-sm font-medium text-slate-600 cursor-pointer select-none">
             <input
               type="checkbox"
               checked={trustDevice}
               onChange={(e) => setTrustDevice(e.target.checked)}
-              className="w-4 h-4 rounded border-slate-300 text-indigo-600 accent-indigo-600 cursor-pointer"
+              className="w-4 h-4 mt-0.5 rounded border-slate-300 text-indigo-600 accent-indigo-600 cursor-pointer"
             />
-            <span>จำอุปกรณ์นี้ไม่ต้องขอ OTP อีก {otpState.trustDeviceDays} วัน</span>
+            <span>
+              Trust this device for {otpState.trustDeviceDays} days
+              <span className="block text-[11px] text-slate-400 font-normal">
+                จำอุปกรณ์นี้ ไม่ต้องขอ OTP อีก {otpState.trustDeviceDays} วัน
+              </span>
+            </span>
           </label>
         )}
 
@@ -526,7 +543,7 @@ function LoginForm() {
           disabled={isSubmitting || otpCode.length !== 6}
           className="w-full h-12 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold shadow-sm shadow-indigo-600/20 text-base cursor-pointer"
         >
-          {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "ยืนยันและเข้าสู่ระบบ"}
+          {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "Verify & Sign In (ยืนยัน)"}
         </Button>
 
         <div className="flex items-center justify-between pt-1 text-xs">
@@ -539,7 +556,7 @@ function LoginForm() {
             }}
             className="text-slate-500 hover:text-slate-800 font-semibold flex items-center gap-1 cursor-pointer"
           >
-            <ArrowLeft size={14} /> กลับไปหน้า Sign In
+            <ArrowLeft size={14} /> Back to Sign In
           </button>
           <button
             type="button"
@@ -547,7 +564,7 @@ function LoginForm() {
             disabled={resendCooldown > 0 || isSubmitting}
             className="text-indigo-600 hover:text-indigo-700 disabled:text-slate-400 font-bold cursor-pointer"
           >
-            {resendCooldown > 0 ? `ขอรหัสใหม่ใน ${resendCooldown}s` : "ส่งรหัส OTP อีกครั้ง"}
+            {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend OTP (ส่งรหัสใหม่)"}
           </button>
         </div>
       </form>
@@ -566,9 +583,9 @@ function LoginForm() {
     const handleCopyTelegramLink = async () => {
       try {
         await navigator.clipboard.writeText(linkState.deepLinkUrl);
-        toast.success("คัดลอกลิงก์ผูก Telegram แล้ว นำไปเปิดในแอป/เบราว์เซอร์ได้เลย");
+        toast.success("Link copied! Open it in Telegram or your browser. (คัดลอกลิงก์แล้ว)");
       } catch {
-        toast.error("ไม่สามารถคัดลอกลิงก์ได้");
+        toast.error("Failed to copy link (คัดลอกลิงก์ไม่สำเร็จ)");
       }
     };
 
@@ -577,11 +594,14 @@ function LoginForm() {
         <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200/80 space-y-1.5">
           <div className="flex items-center gap-2 text-sky-900 font-bold text-sm">
             <Send size={16} className="text-sky-600" />
-            <span>ผูกบัญชี Telegram เพื่อใช้งาน 2FA</span>
+            <span>Link Telegram for 2FA</span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            บัญชีของคุณยังไม่ได้เชื่อมต่อ Telegram กรุณากดปุ่มด้านล่างหรือสแกน QR Code จากนั้นกดปุ่ม{" "}
-            <span className="font-bold text-slate-900">Start</span> ในแอป Telegram
+            Scan the QR code or tap the button below, then tap{" "}
+            <span className="font-bold text-slate-900">Start</span> in Telegram.
+          </p>
+          <p className="text-[11px] text-slate-500">
+            สแกน QR หรือกดปุ่มด้านล่าง แล้วกด Start ในแชท Telegram
           </p>
         </div>
 
@@ -598,7 +618,7 @@ function LoginForm() {
             className="w-full h-11 bg-[#229ED9] hover:bg-[#1b8cc2] text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
           >
             <Send size={16} />
-            <span>เปิดแอป Telegram โดยตรง (@{linkState.botUsername})</span>
+            <span>Open Telegram (@{linkState.botUsername})</span>
           </a>
 
           <div className="grid grid-cols-2 gap-2 w-full">
@@ -609,7 +629,7 @@ function LoginForm() {
               className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
             >
               <ExternalLink size={13} />
-              <span>เปิดผ่านเว็บ t.me</span>
+              <span>Open t.me Web</span>
             </a>
             <Button
               type="button"
@@ -618,14 +638,17 @@ function LoginForm() {
               className="h-9 px-3 bg-white hover:bg-slate-100 border-slate-200 text-slate-700 rounded-xl font-bold text-xs gap-1.5 cursor-pointer"
             >
               <Copy size={13} />
-              <span>คัดลอกลิงก์</span>
+              <span>Copy Link</span>
             </Button>
           </div>
         </div>
 
         <div className="flex items-center justify-center gap-2 text-xs font-semibold text-slate-500">
           <Loader2 size={14} className="animate-spin text-sky-600" />
-          <span>กำลังรอการกด Start ใน Telegram อัตโนมัติ...</span>
+          <span>
+            Waiting for Start in Telegram...{" "}
+            <span className="text-[11px] font-normal text-slate-400">(กำลังรอการกด Start)</span>
+          </span>
         </div>
 
         <div className="flex items-center justify-between pt-1">
@@ -637,7 +660,7 @@ function LoginForm() {
             }}
             className="text-xs text-slate-500 hover:text-slate-800 font-semibold flex items-center gap-1 cursor-pointer"
           >
-            <ArrowLeft size={14} /> กลับไปหน้า Sign In
+            <ArrowLeft size={14} /> Back to Sign In
           </button>
           <Button
             type="button"
@@ -648,7 +671,7 @@ function LoginForm() {
             className="text-xs font-bold gap-1.5 cursor-pointer"
           >
             <RefreshCw size={13} className={isCheckingLink ? "animate-spin" : ""} />
-            <span>ตรวจสอบอีกครั้ง</span>
+            <span>Check Again</span>
           </Button>
         </div>
       </div>
@@ -661,11 +684,16 @@ function LoginForm() {
         <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200/80 flex items-start gap-2.5">
           <KeyRound size={18} className="text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs space-y-0.5">
-            <p className="font-bold text-amber-950">รีเซ็ตรหัสผ่านผ่าน Telegram OTP</p>
+            <p className="font-bold text-amber-950">Reset Password via Telegram OTP</p>
             <p className="text-amber-800">
               {forgotStep === "email"
-                ? "กรอกอีเมลของบัญชี ระบบจะส่งรหัส OTP 6 หลักไปยัง Telegram ที่ผูกไว้"
-                : `กรอกรหัส OTP ที่ส่งไปยัง ${forgotChallenge?.maskedTelegram || "Telegram"} และตั้งรหัสผ่านใหม่`}
+                ? "Enter your account email to receive a 6-digit OTP via Telegram."
+                : `Enter the OTP sent to ${forgotChallenge?.maskedTelegram || "Telegram"} and set a new password.`}
+            </p>
+            <p className="text-[11px] text-amber-700/80">
+              {forgotStep === "email"
+                ? "กรอกอีเมลเพื่อรับรหัส OTP 6 หลักทาง Telegram"
+                : "กรอกรหัส OTP และตั้งรหัสผ่านใหม่"}
             </p>
           </div>
         </div>
@@ -695,14 +723,15 @@ function LoginForm() {
               disabled={isSubmitting}
               className="w-full h-12 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold text-base cursor-pointer"
             >
-              {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "ส่งรหัส OTP ไปยัง Telegram"}
+              {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "Send OTP to Telegram (ส่งรหัส OTP)"}
             </Button>
           </form>
         ) : (
           <form onSubmit={handleForgotResetSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="forgotOtp" className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                รหัส OTP 6 หลัก
+                6-Digit OTP Code
+                <span className="normal-case font-normal text-slate-400 ml-1">• รหัส OTP 6 หลัก</span>
               </Label>
               <Input
                 id="forgotOtp"
@@ -719,7 +748,8 @@ function LoginForm() {
 
             <div className="space-y-1.5">
               <Label htmlFor="forgotNewPwd" className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร)
+                New Password (min. 6 chars)
+                <span className="normal-case font-normal text-slate-400 ml-1">• รหัสผ่านใหม่</span>
               </Label>
               <div className="relative">
                 <Lock className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={17} />
@@ -744,7 +774,8 @@ function LoginForm() {
 
             <div className="space-y-1.5">
               <Label htmlFor="forgotConfirmPwd" className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                ยืนยันรหัสผ่านใหม่
+                Confirm New Password
+                <span className="normal-case font-normal text-slate-400 ml-1">• ยืนยันรหัสผ่านใหม่</span>
               </Label>
               <div className="relative">
                 <CheckCircle2 className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={17} />
@@ -764,7 +795,7 @@ function LoginForm() {
               disabled={isSubmitting}
               className="w-full h-12 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-semibold text-base cursor-pointer"
             >
-              {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "บันทึกรหัสผ่านใหม่"}
+              {isSubmitting ? <Loader2 className="animate-spin" size={20} /> : "Save New Password (บันทึกรหัสผ่านใหม่)"}
             </Button>
           </form>
         )}
@@ -778,7 +809,7 @@ function LoginForm() {
           }}
           className="text-xs text-slate-500 hover:text-slate-800 font-semibold flex items-center gap-1 cursor-pointer"
         >
-          <ArrowLeft size={14} /> กลับไปหน้า Sign In
+          <ArrowLeft size={14} /> Back to Sign In
         </button>
       </div>
     );
@@ -790,8 +821,9 @@ function LoginForm() {
         <div className="flex items-start gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium">
           <Clock size={18} className="text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
-            <p className="font-bold text-amber-950">เซสชันหมดอายุ (Session Timed Out)</p>
-            <p className="text-amber-800">ไม่มีการเคลื่อนไหวเกินเวลาที่กำหนด กรุณาเข้าสู่ระบบใหม่อีกครั้ง</p>
+            <p className="font-bold text-amber-950">Session Timed Out</p>
+            <p className="text-amber-800">You were signed out due to inactivity. Please sign in again.</p>
+            <p className="text-[11px] text-amber-700/80">เซสชันหมดอายุเนื่องจากไม่ได้ใช้งาน กรุณาเข้าสู่ระบบใหม่</p>
           </div>
         </div>
       )}
@@ -800,8 +832,9 @@ function LoginForm() {
         <div className="flex items-start gap-3 p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-medium">
           <Sparkles size={18} className="text-indigo-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
-            <p className="font-bold text-indigo-950">อัปเดตระบบเวอร์ชันใหม่ (System Updated)</p>
-            <p className="text-indigo-800">ระบบมีการอัปเดตเวอร์ชันใหม่ กรุณาเข้าสู่ระบบใหม่อีกครั้งเพื่อใช้งานเวอร์ชันล่าสุด</p>
+            <p className="font-bold text-indigo-950">System Updated</p>
+            <p className="text-indigo-800">A new version is available. Please sign in again to continue.</p>
+            <p className="text-[11px] text-indigo-700/80">ระบบอัปเดตเวอร์ชันใหม่ กรุณาเข้าสู่ระบบอีกครั้ง</p>
           </div>
         </div>
       )}
@@ -840,7 +873,7 @@ function LoginForm() {
             }}
             className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 cursor-pointer"
           >
-            ลืมรหัสผ่าน?
+            Forgot Password? (ลืมรหัสผ่าน)
           </button>
         </div>
         <div className="relative">

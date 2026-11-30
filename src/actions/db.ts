@@ -9,7 +9,7 @@ import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
 import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCustomerFromCache, patchSettingsInCache, primeJobCache } from '@/lib/db-cache';
 import { publishOrderEvent } from '@/lib/realtime-bus';
-import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin } from '@/lib/server-auth';
+import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
 import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
 
 function schedulePostCommitTask(task: () => Promise<void>) {
@@ -3262,7 +3262,22 @@ async function updateJobActionInternal(id: string, updates: any) {
                          existingJob.deliveryRiderId === authUser.id ||
                          existingJob.riderId === authUser.id;
       if (!isAssigned) {
-        throw new Error("403 Forbidden: Riders can only update their assigned orders.");
+        if (hasAutoAssignLiveAccess(authUser) && canUserAccessJob(authUser, existingJob)) {
+          const allowedDispatchFields = new Set([
+            'pickupRiderId', 'deliveryRiderId', 'pickupScheduledAt', 'deliveryScheduledAt',
+            'legs', 'legsJson', 'adminNotesJson',
+            'actorId', 'actorName', 'actorRole', 'expectedUpdatedAt', 'clientUpdatedAt', '_riderMetrics',
+            '__returnErrorObject', 'checkConflict', 'throwOnError',
+          ]);
+          const modifiedOtherKeys = Object.keys(updates).filter(
+            (k) => updates[k] !== undefined && !allowedDispatchFields.has(k)
+          );
+          if (modifiedOtherKeys.length > 0) {
+            throw new Error(`403 Forbidden: Auto-Assign Live riders cannot modify fields (${modifiedOtherKeys.join(', ')})`);
+          }
+        } else {
+          throw new Error("403 Forbidden: Riders can only update their assigned orders.");
+        }
       }
       const forbiddenRiderKeys = [
         'fee', 'discount', 'discountPercent', 'totalAmount', 'isPaid', 'isShopPaid',
@@ -4169,17 +4184,18 @@ async function updateJobActionInternal(id: string, updates: any) {
     followUpWarnings.push("realtimePublish");
   }
 
-  // Auto-send Delivery Proof Photo via LINE OA when a rider uploads a new delivery proof photo
+  // Auto-send Delivery Proof Photo sequentially (LINE OA first, then WhatsApp if still unsent & strictly verified)
   if (
     effectiveChanges.deliveryProofImageUrl &&
     updatedJob.deliveryProofImageUrl &&
     updatedJob.deliveryProofImageUrl !== existingJob?.deliveryProofImageUrl
   ) {
-    schedulePostCommitTask(() =>
-      import("@/lib/line-internal").then(({ tryAutoSendLineDeliveryProofOnUpload }) =>
-        tryAutoSendLineDeliveryProofOnUpload(updatedJob.id)
-      )
-    );
+    schedulePostCommitTask(async () => {
+      const { tryAutoSendLineDeliveryProofOnUpload } = await import("@/lib/line-internal");
+      await tryAutoSendLineDeliveryProofOnUpload(updatedJob.id);
+      const { tryAutoSendWhatsAppDeliveryProofOnUpload } = await import("@/lib/whatsapp-delivery-proof");
+      await tryAutoSendWhatsAppDeliveryProofOnUpload(updatedJob.id);
+    });
   }
 
   if (
@@ -14002,7 +14018,10 @@ export async function deleteSupplyVendorAction(vendorId: string) {
 // ============================================================================
 export async function getDispatchAutoSimStateAction(dateKey: string) {
   try {
-    await assertServerActionAuthorized({ forbidRoles: ["rider"] });
+    const authUser = await assertServerActionAuthorized();
+    if ((authUser.role || "").toLowerCase() === "rider" && !hasAutoAssignLiveAccess(authUser)) {
+      throw new Error("403 Forbidden: Riders are not permitted to access Auto-Assign Live.");
+    }
     const cleanKey = String(dateKey || "").replace(/[^A-Za-z0-9_-]/g, "");
     const safeKey = `TLS_DISPATCH_AUTO_SIM_V1_${cleanKey}`;
     const modeSuffix = cleanKey.includes("LIVE_SHADOW") ? "LIVE_SHADOW" : "SANDBOX";
@@ -14036,7 +14055,10 @@ export async function getDispatchAutoSimStateAction(dateKey: string) {
 
 export async function saveDispatchAutoSimStateAction(dateKey: string, stateJson: string) {
   try {
-    const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ["rider"] });
+    const authUser = await assertServerActionAuthorized({ requireWrite: true });
+    if ((authUser.role || "").toLowerCase() === "rider" && !hasAutoAssignLiveAccess(authUser)) {
+      throw new Error("403 Forbidden: Riders are not permitted to update Auto-Assign Live.");
+    }
     const canManageSettings =
       String(authUser.role || "").toLowerCase() === "admin" ||
       String(authUser.role || "").toLowerCase() === "superadmin" ||
@@ -14089,7 +14111,10 @@ export async function getJobRealAssignmentMetaAction(jobIds: string[]): Promise<
   error?: string;
 }> {
   try {
-    await assertServerActionAuthorized({ forbidRoles: ["rider"] });
+    const authUser = await assertServerActionAuthorized();
+    if ((authUser.role || "").toLowerCase() === "rider" && !hasAutoAssignLiveAccess(authUser)) {
+      throw new Error("403 Forbidden: Riders are not permitted to access job dispatch metadata.");
+    }
     const uniqueIds = Array.from(new Set((jobIds || []).filter(Boolean))).slice(0, 400);
     if (uniqueIds.length === 0) {
       return { success: true, metaByJobId: {} };

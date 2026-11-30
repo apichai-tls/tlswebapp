@@ -239,13 +239,22 @@ export const ACTION_PERMISSIONS = [
     description: "สิทธิ์ฝ่ายบัญชีในการโอนเติมวงเงินสดย่อยรายบุคคล อนุมัติ/ปฏิเสธรายการเบิกจ่าย และจัดการหมวดหมู่",
   },
   {
+    id: "auto-assign-live",
+    label: "Auto-Assign Live (View & Reassign)",
+    shortLabel: "Auto-Assign Live",
+    icon: "🛵",
+    badgeClass: "text-sky-800 bg-sky-100/90 border-sky-300",
+    labelTh: "ดูและโยกงานในหน้า Auto-Assign Live (ไม่ใช่ Manager)",
+    description: "อนุญาตให้เข้าดูเฉพาะหน้า Auto-Assign Live บน /admin และลาก/โยกงานให้ Rider ได้ (ซ่อน Constraints, ซ่อนค่าคอม Rider และเข้าเมนู Admin อื่นไม่ได้)",
+  },
+  {
     id: "auto-assign-manage",
     label: "Auto-Assign Management",
     shortLabel: "Auto-Assign Mgmt",
     icon: "🤖",
     badgeClass: "text-emerald-800 bg-emerald-100/90 border-emerald-300",
-    labelTh: "จัดการระบบ Auto-Assign Live (Constraints & เคลียร์งาน)",
-    description: "สิทธิ์ในการปรับตั้งค่าเงื่อนไข Constraints และกดปุ่มเคลียร์งานที่จัดในหน้า Auto-Assign Live",
+    labelTh: "จัดการระบบ Auto-Assign Live (Constraints & ควบคุมการจ่ายสาย)",
+    description: "สิทธิ์ในการปรับตั้งค่าเงื่อนไข Constraints และจัดการสายงานในหน้า Auto-Assign Live",
   },
 ];
 

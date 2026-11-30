@@ -11,6 +11,7 @@ import {
   getBeamPaymentLink,
   getBeamChargesByReference,
   disableBeamPaymentLink, resolveBeamSettlementDate,
+  toEnglishBeamUrl,
 } from '@/lib/beam';
 
 export interface CreateOnlinePaymentResult {
@@ -281,11 +282,12 @@ export async function createJobOnlinePaymentAction(
         }
 
         if (linkCheck.data.status === 'ACTIVE') {
-          const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=10&data=${encodeURIComponent(existingLink.url)}`;
+          const existingEnUrl = toEnglishBeamUrl(existingLink.url);
+          const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=10&data=${encodeURIComponent(existingEnUrl)}`;
           return {
             success: true,
             paymentLinkId: existingLink.id,
-            paymentUrl: existingLink.url,
+            paymentUrl: existingEnUrl,
             qrCodeUrl,
             amount,
           };
@@ -849,7 +851,7 @@ export async function getAllJobsTopUpListAction(params?: { limit?: number }): Pr
         isWise,
         status: normalizedStatus,
         paymentLinkId: meta.paymentLinkId ? String(meta.paymentLinkId) : null,
-        paymentUrl: meta.paymentUrl ? String(meta.paymentUrl) : null,
+        paymentUrl: meta.paymentUrl ? toEnglishBeamUrl(String(meta.paymentUrl)) : null,
         slipImageUrl: meta.slipImageUrl ? String(meta.slipImageUrl) : null,
         branchId: effectiveBranchId,
         createdBy: String(meta.createdBy || meta.actorName || 'Staff'),

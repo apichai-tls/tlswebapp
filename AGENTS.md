@@ -18,3 +18,9 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 # Playwright Test Execution Rule
 - Do NOT run Playwright or E2E tests automatically after UI or layout modifications unless explicitly requested by the user.
+
+# Scheduled Releases
+- **2026-12-01 (01/12/2026):** Telegram 2FA & Forgot Password commits `b78f427` and `9c73943` on `feature/multi-brand-crm` are scheduled to be pushed to `origin/main` (details and checklist in `docs/RELEASE_SCHEDULE.md`). Still requires explicit user confirmation in chat before running `git push`.
+
+# Saved Technical Notes (Future Backlog)
+- **WhatsApp `smb_message_echoes` (Meta Developer Dashboard):** Saved checklist and verification steps in `docs/WHATSAPP_SMB_MESSAGE_ECHOES.md` for enabling 24/7 WA Web/App outbound reply sync via Meta Webhook without requiring Cloud Run `--no-cpu-throttling` (deferred until user asks to do it).

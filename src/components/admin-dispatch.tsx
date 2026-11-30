@@ -28,15 +28,11 @@ import {
   Sparkles,
   Route,
   ExternalLink,
-  CheckCircle2,
   AlertTriangle,
-  FlaskConical,
-  Bot,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { AdminTaskTracker } from "@/components/admin-task-tracker";
-import { AdminDispatchRouteCompare } from "@/components/admin-dispatch-route-compare";
 import { AdminDispatchAutoSim } from "@/components/admin-dispatch-auto-sim";
 import { optimizeRiderRoute, calculateEstimatedDistanceKm, getTaskExpressPriorityTier } from "@/lib/route-optimizer";
 
@@ -202,18 +198,28 @@ export const AdminDispatch = React.memo(function AdminDispatch({ onEditJob }: { 
   const isArthidUser = Boolean(
     user && (/\barthid\b/i.test(user.name || "") || /\barthid\b/i.test(user.email || ""))
   );
-  const canViewAutoAssignLive = Boolean(isAdminUser || isArthidUser);
-  const canManageAutoAssign = canViewAutoAssignLive;
-  const [dispatchTab, setDispatchTab] = useState<"calendar" | "board" | "compare" | "auto_sim" | "auto_live">("calendar");
+  const canManageAutoAssign = Boolean(
+    isAdminUser || isArthidUser || userPermissions.includes("auto-assign-manage")
+  );
+  const canViewAutoAssignLive = Boolean(
+    canManageAutoAssign || userPermissions.includes("auto-assign-live")
+  );
+  const isAutoAssignOnlyUser = Boolean(
+    user?.role === "rider" && canViewAutoAssignLive && !userPermissions.includes("dispatch")
+  );
+  const [dispatchTab, setDispatchTab] = useState<"calendar" | "board" | "auto_live">(() =>
+    user?.role === "rider" ? "auto_live" : "calendar"
+  );
 
   useEffect(() => {
-    if (
-      (!isAdminUser && (dispatchTab === "compare" || dispatchTab === "auto_sim")) ||
-      (!canViewAutoAssignLive && dispatchTab === "auto_live")
-    ) {
+    if (isAutoAssignOnlyUser && dispatchTab !== "auto_live") {
+      setDispatchTab("auto_live");
+      return;
+    }
+    if (!canViewAutoAssignLive && dispatchTab === "auto_live") {
       setDispatchTab("calendar");
     }
-  }, [isAdminUser, canViewAutoAssignLive, dispatchTab]);
+  }, [isAutoAssignOnlyUser, canViewAutoAssignLive, dispatchTab]);
   const [showOfflineRiders, setShowOfflineRiders] = useState(false);
   const [boardSortMode, setBoardSortMode] = useState<"optimized" | "time">("optimized");
   const [boardDateScope, setBoardDateScope] = useState<"today" | "all_active">("today");
@@ -1124,55 +1130,39 @@ export const AdminDispatch = React.memo(function AdminDispatch({ onEditJob }: { 
           {/* Row 1: Tab Switcher on Left, Area & Show Completed on Right */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200/80 shrink-0">
-              <button
-                type="button"
-                onClick={() => setDispatchTab("calendar")}
-                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
-                  dispatchTab === "calendar"
-                    ? "bg-slate-900 text-white shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                <CalendarIcon size={14} className={dispatchTab === "calendar" ? "text-indigo-400" : "text-slate-400"} />
-                <span>Schedule Calendar</span>
-              </button>
+              {!isAutoAssignOnlyUser && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchTab("calendar")}
+                    className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                      dispatchTab === "calendar"
+                        ? "bg-slate-900 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <CalendarIcon size={14} className={dispatchTab === "calendar" ? "text-indigo-400" : "text-slate-400"} />
+                    <span>Schedule Calendar</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => setDispatchTab("board")}
-                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
-                  dispatchTab === "board"
-                    ? "bg-slate-900 text-white shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                <LayoutGrid size={14} className={dispatchTab === "board" ? "text-amber-400" : "text-slate-400"} />
-                <span>Rider Route</span>
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
-                  dispatchTab === "board" ? "bg-amber-400 text-slate-950" : "bg-slate-200 text-slate-700"
-                }`}>
-                  {todayTaskCount}
-                </span>
-              </button>
-
-              {isAdminUser && (
-                <button
-                  type="button"
-                  onClick={() => setDispatchTab("compare")}
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
-                    dispatchTab === "compare"
-                      ? "bg-indigo-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  <FlaskConical size={14} className={dispatchTab === "compare" ? "text-amber-300" : "text-indigo-500"} />
-                  <span>Route Compare</span>
-                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
-                    dispatchTab === "compare" ? "bg-white text-indigo-700" : "bg-indigo-100 text-indigo-700"
-                  }`}>
-                    Lab
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchTab("board")}
+                    className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                      dispatchTab === "board"
+                        ? "bg-slate-900 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <LayoutGrid size={14} className={dispatchTab === "board" ? "text-amber-400" : "text-slate-400"} />
+                    <span>Rider Route</span>
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                      dispatchTab === "board" ? "bg-amber-400 text-slate-950" : "bg-slate-200 text-slate-700"
+                    }`}>
+                      {todayTaskCount}
+                    </span>
+                  </button>
+                </>
               )}
 
               {canViewAutoAssignLive && (
@@ -1231,8 +1221,8 @@ export const AdminDispatch = React.memo(function AdminDispatch({ onEditJob }: { 
             </div>
           </div>
 
-          {/* Row 2: Rider Filter Strip & Route Optimization Summary (hidden in Auto-Assign Sim/Live tabs) */}
-          {dispatchTab !== "auto_sim" && dispatchTab !== "auto_live" && (
+          {/* Row 2: Rider Filter Strip & Route Optimization Summary (hidden in Auto-Assign Live tab) */}
+          {dispatchTab !== "auto_live" && (
           <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-100">
             <div className="flex items-center gap-2 overflow-x-auto hide-scrollbar py-0.5 flex-1">
               <span className="text-xs font-black uppercase tracking-wider text-slate-500 shrink-0 mr-1 flex items-center gap-1.5">
@@ -1502,42 +1492,11 @@ export const AdminDispatch = React.memo(function AdminDispatch({ onEditJob }: { 
               className="font-sans flex-1"
             />
           </div>
-        ) : isAdminUser && dispatchTab === "compare" ? (
-          /* ===================================================================== */
-          /* TAB 3: ROUTE COMPARE LAB (LEGACY VS SMART BRANCH + TIME ROUTE)        */
-          /* ===================================================================== */
-          <AdminDispatchRouteCompare
-            riderColumns={boardColumnsData.riderColumns}
-            shopLocations={shopLocations}
-            getRiderOriginCoords={getRiderOriginCoords}
-            isTaskReadyForRouteOptimization={isTaskReadyForRouteOptimization}
-            onOpenJobDetail={openJobDetail}
-            boardDateScope={boardDateScope}
-            onChangeBoardDateScope={setBoardDateScope}
-            todayTaskCount={todayTaskCount}
-            allActiveTaskCount={allActiveTaskCount}
-          />
-        ) : isAdminUser && dispatchTab === "auto_sim" ? (
-          /* ===================================================================== */
-          /* TAB 4: AUTO-ASSIGN SIMULATION LAB (ADMIN ONLY, VIRTUAL SANDBOX)       */
-          /* ===================================================================== */
-          <AdminDispatchAutoSim
-            mode="sim"
-            allJobs={allJobs}
-            riders={filteredRiders}
-            shopLocations={shopLocations}
-            effectiveArea={effectiveArea}
-            isAreaRestricted={isAreaRestricted}
-            allowedBranchIds={allowedBranchIds}
-            getRiderOriginCoords={getRiderOriginCoords}
-            onOpenJobDetail={openJobDetail}
-          />
         ) : canViewAutoAssignLive && dispatchTab === "auto_live" ? (
           /* ===================================================================== */
-          /* TAB 5: AUTO-ASSIGN LIVE QUEUE (PERMISSION-CONTROLLED MGMT / LIVE VIEW) */
+          /* TAB 3: AUTO-ASSIGN LIVE QUEUE (PERMISSION-CONTROLLED MGMT / LIVE VIEW) */
           /* ===================================================================== */
           <AdminDispatchAutoSim
-            mode="live_shadow"
             canManageAutoAssign={canManageAutoAssign}
             allJobs={allJobs}
             riders={filteredRiders}

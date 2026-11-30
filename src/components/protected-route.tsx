@@ -16,12 +16,15 @@ export function ProtectedRoute({
   const router = useRouter();
   const pathname = usePathname();
 
-  const isRoleAllowed = (role?: string) => {
-    if (!allowedRole || !role) return true;
+  const isRoleAllowed = (targetUser?: typeof user) => {
+    if (!allowedRole || !targetUser?.role) return true;
+    const role = targetUser.role;
     const roles = Array.isArray(allowedRole) ? allowedRole : [allowedRole];
     if (roles.includes("non-rider") || roles.includes("staff") || roles.includes("admin")) {
-      // If allowed roles represent office/staff/admin, allow any non-rider role
+      // Allow non-riders, plus riders explicitly granted Auto-Assign Live access
       if (role !== "rider") return true;
+      const perms = Array.isArray((targetUser as any).permissions) ? (targetUser as any).permissions : [];
+      return perms.includes("auto-assign-live") || perms.includes("auto-assign-manage");
     }
     return roles.includes(role);
   };
@@ -44,13 +47,13 @@ export function ProtectedRoute({
                     : "/billing";
                 router.push(preferredApkRoute);
               }
-            } else if (allowedRole && !isRoleAllowed(user.role)) {
+            } else if (allowedRole && !isRoleAllowed(user)) {
               // Role mismatch, send them to their proper dashboard
               window.location.replace(user.role === "rider" ? "/rider" : "/admin");
             }
           })
           .catch(() => {
-            if (allowedRole && !isRoleAllowed(user.role)) {
+            if (allowedRole && !isRoleAllowed(user)) {
               window.location.replace(user.role === "rider" ? "/rider" : "/admin");
             }
           });
@@ -69,7 +72,7 @@ export function ProtectedRoute({
 
   // If not logged in, or role mismatch, render nothing while redirect happens
   if (!user) return null;
-  if (allowedRole && !isRoleAllowed(user.role)) return null;
+  if (allowedRole && !isRoleAllowed(user)) return null;
 
   return <>{children}</>;
 }

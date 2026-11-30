@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Receipt,
   FileText,
+  Film,
   Sparkles,
   ExternalLink,
   X,
@@ -319,72 +320,210 @@ export function JobCustomerChatPanel({
     }
   };
 
-  const uploadChatImageFile = async (file: File) => {
-    setIsUploadingPhoto(true);
+  const captureVideoPosterBlob = async (file: File): Promise<Blob | null> => {
+    if (typeof document === 'undefined') return null;
+    try {
+      const objUrl = URL.createObjectURL(file);
+      return await new Promise<Blob | null>((resolve) => {
+        const v = document.createElement('video');
+        v.preload = 'metadata';
+        v.muted = true;
+        v.playsInline = true;
+        v.src = objUrl;
+        const cleanup = (b: Blob | null) => {
+          URL.revokeObjectURL(objUrl);
+          resolve(b);
+        };
+        const timer = setTimeout(() => cleanup(null), 4000);
+        v.onloadeddata = () => {
+          try {
+            v.currentTime = Math.min(0.2, v.duration || 0);
+          } catch {
+            clearTimeout(timer);
+            cleanup(null);
+          }
+        };
+        v.onseeked = () => {
+          clearTimeout(timer);
+          try {
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1, 480 / Math.max(v.videoWidth || 480, 1));
+            canvas.width = Math.max(160, Math.round((v.videoWidth || 320) * scale));
+            canvas.height = Math.max(90, Math.round((v.videoHeight || 240) * scale));
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+              canvas.toBlob((blob) => cleanup(blob), 'image/jpeg', 0.78);
+            } else {
+              cleanup(null);
+            }
+          } catch {
+            cleanup(null);
+          }
+        };
+        v.onerror = () => {
+          clearTimeout(timer);
+          cleanup(null);
+        };
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const uploadSingleChatFile = async (file: File) => {
     let previewToRevoke = '';
     try {
-      const compressed = await compressRiderImage(file, {
-        fileName: `chat-${jobId || 'job'}-${Date.now()}`,
-      });
-      previewToRevoke = compressed.previewUrl;
-      const actualContentType = compressed.file.type || 'image/jpeg';
-      const subType = `chat-${Date.now()}`;
+      const lowerName = (file.name || '').toLowerCase();
+      const isVid =
+        file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(lowerName);
+      const isImg =
+        !isVid &&
+        (file.type.startsWith('image/') ||
+          /\.(jpg|jpeg|png|webp|gif|heic)$/i.test(lowerName));
+
+      if (isVid && file.size > 16 * 1024 * 1024) {
+        toast.error(
+          `ไฟล์วิดีโอ "${file.name}" ใหญ่เกิน 16 MB (ขีดจำกัดของ WhatsApp) กรุณาย่อขนาดก่อนส่ง`
+        );
+        return;
+      }
+      if (!isVid && file.size > 25 * 1024 * 1024) {
+        toast.error(`ไฟล์ "${file.name}" มีขนาดใหญ่เกิน 25 MB กรุณาย่อขนาดก่อนส่ง`);
+        return;
+      }
+
       const entityId = jobId || customerId || 'social';
+      const uploadBlobToStorage = async (
+        blob: File | Blob,
+        fname: string,
+        ctype: string
+      ): Promise<string> => {
+        const subType = `chat-${Date.now()}`;
+        try {
+          const res = await fetch('/api/upload-url', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...getClientAuthHeaders(),
+            },
+            body: JSON.stringify({
+              entityType: 'job',
+              entityId,
+              subType,
+              contentType: ctype,
+              filename: fname,
+            }),
+          });
+          if (!res.ok) throw new Error('Upload auth failed');
+          const { uploadUrl, publicUrl, filePath } = await res.json();
+          const putRes = await fetch(uploadUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': ctype },
+            body: blob,
+          });
+          if (!putRes.ok) throw new Error('GCS PUT failed');
+          return publicUrl || filePath || '';
+        } catch {
+          const fd = new FormData();
+          fd.append('file', blob, fname);
+          fd.append('entityType', 'job');
+          fd.append('entityId', entityId);
+          fd.append('subType', subType);
+          const fbRes = await fetch('/api/upload-local', {
+            method: 'POST',
+            headers: { ...getClientAuthHeaders() },
+            body: fd,
+          });
+          if (!fbRes.ok) throw new Error('Upload fallback failed');
+          const fbData = await fbRes.json();
+          return fbData.publicUrl || '';
+        }
+      };
 
-      let uploadedUrl = '';
-      try {
-        const res = await fetch('/api/upload-url', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...getClientAuthHeaders(),
-          },
-          body: JSON.stringify({
-            entityType: 'job',
-            entityId,
-            subType,
-            contentType: actualContentType,
-          }),
-        });
-        if (!res.ok) throw new Error('Upload auth failed');
-        const { uploadUrl, publicUrl, filePath } = await res.json();
-        const putRes = await fetch(uploadUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': actualContentType },
-          body: compressed.file,
-        });
-        if (!putRes.ok) throw new Error('GCS PUT failed');
-        uploadedUrl = publicUrl || filePath;
-      } catch {
-        const fd = new FormData();
-        fd.append('file', compressed.file);
-        fd.append('entityType', 'job');
-        fd.append('entityId', entityId);
-        fd.append('subType', subType);
-        const fbRes = await fetch('/api/upload-local', {
-          method: 'POST',
-          headers: { ...getClientAuthHeaders() },
-          body: fd,
-        });
-        if (!fbRes.ok) throw new Error('Upload fallback failed');
-        const fbData = await fbRes.json();
-        uploadedUrl = fbData.publicUrl;
+      let blobToUpload: File | Blob = file;
+      let uploadName = file.name || 'Document';
+      let contentType = file.type;
+
+      if (isImg) {
+        try {
+          const compressed = await compressRiderImage(file, {
+            fileName: `chat-${jobId || 'job'}-${Date.now()}`,
+          });
+          previewToRevoke = compressed.previewUrl;
+          blobToUpload = compressed.file;
+          uploadName = compressed.file.name || file.name || 'Photo.jpg';
+          contentType = compressed.file.type || 'image/jpeg';
+        } catch {
+          uploadName = file.name || `chat-${Date.now()}.jpg`;
+          contentType = file.type || 'image/jpeg';
+        }
+      } else if (isVid) {
+        uploadName = file.name || `chat-${Date.now()}.mp4`;
+        contentType = file.type || 'video/mp4';
+      } else {
+        contentType =
+          file.type ||
+          (lowerName.endsWith('.pdf')
+            ? 'application/pdf'
+            : lowerName.endsWith('.docx')
+              ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+              : lowerName.endsWith('.doc')
+                ? 'application/msword'
+                : lowerName.endsWith('.xlsx')
+                  ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                  : lowerName.endsWith('.xls')
+                    ? 'application/vnd.ms-excel'
+                    : 'application/octet-stream');
       }
 
-      if (uploadedUrl) {
-        setPendingAttachments((prev) => [
-          ...prev,
-          { type: 'image', url: uploadedUrl, name: file.name || 'Photo.jpg' },
-        ]);
+      const uploadedUrl = await uploadBlobToStorage(blobToUpload, uploadName, contentType);
+      if (!uploadedUrl) {
+        toast.error(`Failed to upload "${file.name || 'file'}"`);
+        return;
       }
+
+      let previewUrl: string | undefined;
+      if (isVid) {
+        const posterBlob = await captureVideoPosterBlob(file);
+        if (posterBlob) {
+          const thumbUrl = await uploadBlobToStorage(
+            posterBlob,
+            `video-thumb-${Date.now()}.jpg`,
+            'image/jpeg'
+          ).catch(() => '');
+          if (thumbUrl) previewUrl = thumbUrl;
+        }
+      }
+
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          type: isVid ? 'video' : isImg ? 'image' : 'file',
+          url: uploadedUrl,
+          ...(previewUrl ? { previewUrl } : {}),
+          name: file.name || (isVid ? 'Video.mp4' : isImg ? 'Photo.jpg' : 'Document'),
+        },
+      ]);
     } catch (err: any) {
-      toast.error(`Failed to upload image: ${err?.message || 'Unknown error'}`);
+      toast.error(`Failed to upload "${file.name || 'file'}": ${err?.message || 'Unknown error'}`);
     } finally {
       if (previewToRevoke && previewToRevoke.startsWith('blob:')) {
         try {
           URL.revokeObjectURL(previewToRevoke);
         } catch {}
       }
+    }
+  };
+
+  const uploadChatFiles = async (files: File[]) => {
+    if (!files || files.length === 0) return;
+    setIsUploadingPhoto(true);
+    try {
+      for (const f of files) {
+        await uploadSingleChatFile(f);
+      }
+    } finally {
       setIsUploadingPhoto(false);
     }
   };
@@ -399,6 +538,13 @@ export function JobCustomerChatPanel({
     setPendingAttachments([]);
     setIsSending(true);
 
+    const firstFileAtt = attachmentsToSend.find((a) => a.type === 'file');
+    const fallbackAttText = attachmentsToSend.some((a) => a.type === 'video')
+      ? '🎥 [Sent a video]'
+      : firstFileAtt
+        ? `📎 [Sent a file: ${firstFileAtt.name || 'Document'}]`
+        : '📷 [Sent a photo]';
+
     // Optimistic message
     const tempId = `temp_${Date.now()}`;
     const nowIso = new Date().toISOString();
@@ -408,7 +554,7 @@ export function JobCustomerChatPanel({
       channel: activeConversation.channel,
       direction: 'outbound',
       senderName: 'Staff',
-      text: text || (attachmentsToSend.length > 0 ? '📷 [Sent a photo]' : ''),
+      text: text || (attachmentsToSend.length > 0 ? fallbackAttText : ''),
       attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       status: 'sent',
       createdAt: nowIso,
@@ -781,20 +927,31 @@ export function JobCustomerChatPanel({
                               className="object-cover max-h-[180px] w-auto group-hover:scale-105 transition-transform"
                             />
                           </button>
+                        ) : att.type === 'video' ? (
+                          <video
+                            key={idx}
+                            src={att.url}
+                            poster={att.previewUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="rounded-xl max-w-[220px] max-h-[200px] border border-black/10 bg-black"
+                          />
                         ) : (
                           <a
                             key={idx}
                             href={att.url}
                             target="_blank"
                             rel="noreferrer"
-                            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold underline ${
+                            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold underline ${
                               isOut ? 'bg-black/15 text-white' : 'bg-slate-100 text-indigo-700'
                             }`}
                           >
-                            <ExternalLink size={12} />
-                            <span className="truncate max-w-[150px]">
+                            <FileText size={12} className="shrink-0" />
+                            <span className="truncate max-w-[160px]">
                               {att.name || 'Attachment'}
                             </span>
+                            <ExternalLink size={11} className="shrink-0 opacity-80" />
                           </a>
                         )
                       )}
@@ -910,22 +1067,53 @@ export function JobCustomerChatPanel({
                   : lowerUrl.includes('receipt-')
                     ? 'REC'
                     : null;
+                const rawExt = (att.name || '').split('.').pop()?.toUpperCase();
+                const fileExt = rawExt && rawExt.length <= 5 ? rawExt : 'FILE';
                 return (
                   <div
                     key={idx}
-                    className="relative w-14 h-14 rounded-lg border border-slate-200 overflow-hidden bg-slate-50 shrink-0"
+                    className={`relative h-14 rounded-lg border border-slate-200 overflow-hidden bg-slate-50 shrink-0 ${
+                      att.type === 'file' ? 'max-w-[155px] px-2 pr-6 flex items-center gap-1.5' : 'w-14'
+                    }`}
                   >
-                    <img src={att.url} alt="Pending" className="w-full h-full object-cover" />
-                    {docBadge && (
-                      <span
-                        className={`absolute bottom-0.5 left-0.5 px-1 py-0 rounded text-[9px] font-black leading-tight shadow ${
-                          docBadge === 'INV'
-                            ? 'bg-amber-500 text-white'
-                            : 'bg-indigo-600 text-white'
-                        }`}
-                      >
-                        {docBadge}
-                      </span>
+                    {att.type === 'image' ? (
+                      <>
+                        <img src={att.url} alt={att.name || 'Pending'} className="w-full h-full object-cover" />
+                        {docBadge && (
+                          <span
+                            className={`absolute bottom-0.5 left-0.5 px-1 py-0 rounded text-[9px] font-black leading-tight shadow ${
+                              docBadge === 'INV'
+                                ? 'bg-amber-500 text-white'
+                                : 'bg-indigo-600 text-white'
+                            }`}
+                          >
+                            {docBadge}
+                          </span>
+                        )}
+                      </>
+                    ) : att.type === 'video' ? (
+                      <div className="w-full h-full bg-slate-900 flex items-center justify-center relative">
+                        {att.previewUrl ? (
+                          <img src={att.previewUrl} alt={att.name || 'Video'} className="w-full h-full object-cover opacity-85" />
+                        ) : (
+                          <Film size={18} className="text-slate-300" />
+                        )}
+                        <span className="absolute bottom-0.5 left-0.5 px-1 py-0 rounded text-[9px] font-black leading-tight shadow bg-violet-600 text-white">
+                          VID
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-col items-center justify-center shrink-0">
+                          <FileText size={16} className="text-indigo-600" />
+                          <span className="mt-0.5 px-1 py-0 rounded text-[8px] font-black leading-tight bg-indigo-100 text-indigo-700">
+                            {fileExt}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-slate-700 truncate">
+                          {att.name || 'Document'}
+                        </span>
+                      </>
                     )}
                     <button
                       type="button"
@@ -947,12 +1135,13 @@ export function JobCustomerChatPanel({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/*,video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.pdf,.doc,.docx,.xls,.xlsx"
+              multiple
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
+                const files = Array.from(e.target.files || []);
                 if (e.target) e.target.value = '';
-                if (f) void uploadChatImageFile(f);
+                if (files.length > 0) void uploadChatFiles(files);
               }}
             />
 
@@ -964,15 +1153,16 @@ export function JobCustomerChatPanel({
               onPaste={(e) => {
                 const items = e.clipboardData?.items;
                 if (!items) return;
+                const pastedFiles: File[] = [];
                 for (let i = 0; i < items.length; i++) {
-                  if (items[i].type.startsWith('image/')) {
+                  if (items[i].type.startsWith('image/') || items[i].kind === 'file') {
                     const file = items[i].getAsFile();
-                    if (file) {
-                      e.preventDefault();
-                      void uploadChatImageFile(file);
-                      break;
-                    }
+                    if (file) pastedFiles.push(file);
                   }
+                }
+                if (pastedFiles.length > 0) {
+                  e.preventDefault();
+                  void uploadChatFiles(pastedFiles);
                 }
               }}
               onKeyDown={(e) => {
@@ -996,14 +1186,14 @@ export function JobCustomerChatPanel({
                   disabled={isUploadingPhoto || isSending}
                   onClick={() => fileInputRef.current?.click()}
                   className="h-7.5 px-2.5 rounded-lg border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-bold gap-1.5 shrink-0 cursor-pointer"
-                  title="Attach photo"
+                  title="Attach photos, videos, or files (PDF/DOC/XLS) — multiple supported"
                 >
                   {isUploadingPhoto ? (
                     <Loader2 size={13} className="animate-spin text-indigo-600" />
                   ) : (
                     <Paperclip size={13} />
                   )}
-                  <span>Photo</span>
+                  <span>Photo / File</span>
                 </Button>
                 <span className="text-[10px] text-slate-400 truncate hidden xl:inline">
                   Enter to send • Shift+Enter new line

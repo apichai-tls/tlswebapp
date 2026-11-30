@@ -393,6 +393,14 @@ function AdminPageContent() {
 
   // Restore tab from URL hash/query param, or auto-navigate to first accessible tab for this user
   useEffect(() => {
+    if (user?.role === 'rider') {
+      const canLiveDispatch = Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+      if (canLiveDispatch) {
+        setActiveTab('dispatch');
+      }
+      return;
+    }
+
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
@@ -424,6 +432,9 @@ function AdminPageContent() {
       "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
+      if (user.role === 'rider') {
+        return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+      }
       if (user.role === 'admin') return true;
       if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'item-check') return true;
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
@@ -1230,6 +1241,9 @@ function AdminPageContent() {
   };
 
   const hasAccess = (key: string) => {
+    if (user?.role === 'rider') {
+      return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+    }
     if (user?.role === 'admin') return true;
     if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'supplies' || key === 'inbox') return true;
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
@@ -6343,7 +6357,11 @@ function AdminPageContent() {
   }, []);
 
   const stableHandleTopUp = useCallback((customer?: Customer | null) => {
-    setTopUpCustomer(customer || null);
+    const validCustomer =
+      customer && typeof customer === "object" && "id" in customer && typeof (customer as any).name === "string"
+        ? customer
+        : null;
+    setTopUpCustomer(validCustomer);
     setShowTopUpDialog(true);
   }, []);
 
@@ -6356,6 +6374,9 @@ function AdminPageContent() {
     setActiveTab("calculator");
     window.history.replaceState(null, "", "#calculator");
   }, []);
+
+  const isNonameBrandJob =
+    ((activeJob as any)?.brand || (!editingJobId ? selectedProfileCustomer?.brand : null)) === "noname_laundry";
 
   return (
     <>
@@ -6471,7 +6492,7 @@ function AdminPageContent() {
                   </Link>
                 )}
 
-                {systemSettings.enableItemCountQc !== "false" && (
+                {user?.role !== "rider" && systemSettings.enableItemCountQc !== "false" && (
                   <motion.a
                     href="#item-check"
                     onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("item-check"); }}
@@ -6491,6 +6512,7 @@ function AdminPageContent() {
                   </motion.a>
                 )}
 
+                {hasAccess("tasks") && (
                 <motion.a
                   href="#tasks"
                   onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("tasks"); }}
@@ -6508,6 +6530,7 @@ function AdminPageContent() {
                   <ClipboardCheck size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "tasks" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
                   {!isSidebarCollapsed && <span className="truncate">Tasks</span>}
                 </motion.a>
+                )}
 
                 {canAccessAiBrain && (
                   <motion.a
@@ -6764,6 +6787,7 @@ function AdminPageContent() {
             )}
 
             {/* Group 4: Management */}
+            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
             <div className="space-y-1">
               {!isSidebarCollapsed ? (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400 select-none">
@@ -6907,6 +6931,7 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
+              {hasAccess("supplies") && (
               <motion.a
                 href="#supplies"
                 onClick={(e) => {
@@ -6932,7 +6957,9 @@ function AdminPageContent() {
                   </span>
                 )}
               </motion.a>
+              )}
             </div>
+            )}
           </nav>
 
           {/* Sidebar User Profile & Actions Footer */}
@@ -7070,7 +7097,7 @@ function AdminPageContent() {
                         <span>Billing</span>
                       </Link>
                     )}
-                    {systemSettings.enableItemCountQc !== "false" && (
+                    {user?.role !== "rider" && systemSettings.enableItemCountQc !== "false" && (
                       <a
                         href="#item-check"
                         onClick={(e) => {
@@ -7086,6 +7113,7 @@ function AdminPageContent() {
                         <span>Item Count & QC</span>
                       </a>
                     )}
+                    {hasAccess("tasks") && (
                     <a
                       href="#tasks"
                       onClick={(e) => {
@@ -7100,6 +7128,7 @@ function AdminPageContent() {
                       <ClipboardCheck size={17} className={activeTab === "tasks" ? "text-indigo-600" : "text-slate-400"} />
                       <span>Tasks</span>
                     </a>
+                    )}
                     {canAccessAiBrain && (
                       <a
                         href="#ai-brain"
@@ -7266,6 +7295,7 @@ function AdminPageContent() {
                   )}
 
                   {/* Management */}
+                  {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("inbox") || hasAccess("supplies")) && (
                   <div className="space-y-1">
                     <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400">Management</p>
                     {hasAccess("reports") && (
@@ -7373,6 +7403,7 @@ function AdminPageContent() {
                         <span>Settings</span>
                       </a>
                     )}
+                    {hasAccess("inbox") && (
                     <a
                       href="#inbox"
                       onClick={(e) => {
@@ -7388,6 +7419,8 @@ function AdminPageContent() {
                       <MessageSquare size={17} className={activeTab === "inbox" ? "text-emerald-600" : "text-emerald-500"} />
                       <span>Social Inbox (WhatsApp & LINE)</span>
                     </a>
+                    )}
+                    {hasAccess("supplies") && (
                     <a
                       href="#supplies"
                       onClick={(e) => {
@@ -7403,7 +7436,9 @@ function AdminPageContent() {
                       <Droplets size={17} className={activeTab === "supplies" ? "text-sky-600" : "text-sky-500"} />
                       <span>Order Supplies</span>
                     </a>
+                    )}
                   </div>
+                  )}
                 </nav>
 
                 {/* Drawer Footer Actions */}
@@ -7642,7 +7677,7 @@ function AdminPageContent() {
                 <LogOut size={16} />
               </Button>
 
-              {(user?.role === 'admin' || hasAccess('dashboard') || hasAccess('jobs') || hasAccess('dispatch')) && (
+              {(user?.role === 'admin' || hasAccess('dashboard') || hasAccess('jobs') || (hasAccess('dispatch') && user?.role !== 'rider')) && (
                 <Dialog 
                   open={dialogOpen} 
                   onOpenChange={(open, eventDetails) => {
@@ -7683,15 +7718,20 @@ function AdminPageContent() {
                         </button>
                       </div>
                     )}
-                <DialogHeader className="px-4 py-3 border-b border-slate-200/90 bg-white shrink-0 flex flex-col lg:flex-row gap-3 items-start lg:items-center justify-between">
+                <DialogHeader className={`px-4 py-3 border-b shrink-0 flex flex-col lg:flex-row gap-3 items-start lg:items-center justify-between transition-colors ${isNonameBrandJob ? "bg-sky-100 border-sky-200/90" : "bg-white border-slate-200/90"}`}>
                   <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
                     <DialogTitle className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold text-slate-900 shrink-0">
-                      <div className="w-9 h-9 rounded-xl bg-indigo-50 border border-indigo-200/80 text-indigo-600 flex items-center justify-center shrink-0 shadow-2xs">
+                      <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 shadow-2xs ${isNonameBrandJob ? "bg-sky-200/80 border-sky-300 text-sky-700" : "bg-indigo-50 border-indigo-200/80 text-indigo-600"}`}>
                         <Package size={18} />
                       </div>
                       <div className="flex flex-col">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="tracking-tight">{editingJobId ? "Edit Job" : "Create New Job"}</span>
+                          {isNonameBrandJob && (
+                            <Badge className="bg-sky-600 text-white border border-sky-700/30 py-0 px-2 h-5 text-[10px] font-black uppercase tracking-wider rounded-md shadow-2xs">
+                              Noname
+                            </Badge>
+                          )}
                           {editingJobId && (
                             <span className="font-mono text-xs font-extrabold text-indigo-700 bg-indigo-50/90 px-2 py-0.5 rounded-lg border border-indigo-200/80">
                               #{formatJobDisplayId(editingJobId)}
@@ -9358,13 +9398,13 @@ function AdminPageContent() {
                         <div className="space-y-2 pt-2 border-t border-slate-100">
                           {isPickup && (
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <Label htmlFor="schedule-pickup" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
-                                  <Clock size={13} className="text-amber-500" />
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                <Label htmlFor="schedule-pickup" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider whitespace-nowrap">
+                                  <Clock size={13} className="text-amber-500 shrink-0" />
                                   <span>Pickup Time & Rider</span>
                                 </Label>
-                                <div className="flex items-center gap-2.5">
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -9376,7 +9416,7 @@ function AdminPageContent() {
                                     />
                                     <span className="text-[11px] text-slate-600 font-semibold">Meet up</span>
                                   </Label>
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -9390,14 +9430,15 @@ function AdminPageContent() {
                                   </Label>
                                 </div>
                               </div>
-                              <div className="grid grid-cols-[1.55fr_1fr] gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <DateTimePicker
                                   id="schedule-pickup"
                                   value={pickupScheduledTime}
                                   onChange={setPickupScheduledTime}
+                                  className="flex-[1.55_1_220px] min-w-0"
                                 />
                                 <select
-                                  className="flex h-8 w-full rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
+                                  className="flex flex-[1_1_135px] min-w-[135px] h-8 rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
                                   value={pickupRiderId}
                                   onChange={(e) => {
                                     const nextRiderId = e.target.value;
@@ -9441,14 +9482,14 @@ function AdminPageContent() {
                           )}
 
                           <div className={`space-y-1 ${isPickup ? 'pt-1.5 border-t border-slate-100' : ''}`}>
-                            <div className="flex items-center justify-between gap-2">
-                              <Label htmlFor="schedule-delivery" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
-                                <CalendarClock size={13} className="text-indigo-500" />
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                              <Label htmlFor="schedule-delivery" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider whitespace-nowrap">
+                                <CalendarClock size={13} className="text-indigo-500 shrink-0" />
                                 <span>{isDelivery ? "Delivery Time & Rider" : "Est. Return Date"}</span>
                               </Label>
                               {isDelivery && (
-                                <div className="flex items-center gap-2.5">
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -9460,7 +9501,7 @@ function AdminPageContent() {
                                     />
                                     <span className="text-[11px] text-slate-600 font-semibold">Meet up</span>
                                   </Label>
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -9475,15 +9516,16 @@ function AdminPageContent() {
                                 </div>
                               )}
                             </div>
-                            <div className={isDelivery ? "grid grid-cols-[1.55fr_1fr] gap-2" : "flex flex-col gap-1"}>
+                            <div className={isDelivery ? "flex flex-wrap items-center gap-1.5" : "flex flex-col gap-1"}>
                               <DateTimePicker
                                 id="schedule-delivery"
                                 value={deliveryScheduledTime}
                                 onChange={setDeliveryScheduledTime}
+                                className={isDelivery ? "flex-[1.55_1_220px] min-w-0" : undefined}
                               />
                               {isDelivery && (
                                 <select
-                                  className="flex h-8 w-full rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
+                                  className="flex flex-[1_1_135px] min-w-[135px] h-8 rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
                                   value={deliveryRiderId}
                                   onChange={(e) => {
                                     const nextRiderId = e.target.value;
@@ -10065,7 +10107,7 @@ function AdminPageContent() {
   <>
                     {/* COL 3: Job Photos & Service Catalog / Payment Overview */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 h-full min-h-0 overflow-hidden pr-0.5 pb-2 min-w-0"
+                      className="col-span-1 flex flex-col gap-2.5 h-full min-h-0 overflow-y-auto custom-scrollbar pr-0.5 pb-2 min-w-0"
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -10170,7 +10212,7 @@ function AdminPageContent() {
                       </div>
 
                       {/* Laundry Service Type & Speed / Paid Summary */}
-                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs flex-1 flex flex-col gap-2 min-h-0 overflow-hidden">
+                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs flex-1 flex flex-col gap-2 min-h-[260px] overflow-hidden">
                         {isPaidJob ? (
                           <div className="flex-1 flex flex-col rounded-xl overflow-hidden border border-emerald-200/80 bg-gradient-to-b from-emerald-50/40 via-white to-slate-50/50">
                             {/* Paid Banner Header */}
@@ -10363,14 +10405,14 @@ function AdminPageContent() {
                                   </p>
                                 </div>
                               ) : (
-                                <div className={`grid grid-cols-2 gap-2.5 pt-2 flex-1 ${visibleCategories.length <= 4 ? "auto-rows-[minmax(48px,auto)]" : "auto-rows-[minmax(48px,1fr)]"}`}>
+                                <div className={`grid grid-cols-2 gap-2 pt-1.5 pb-1 pr-0.5 flex-1 min-h-0 overflow-y-auto custom-scrollbar ${visibleCategories.length <= 4 ? "auto-rows-[minmax(40px,auto)]" : "auto-rows-[minmax(40px,1fr)]"}`}>
                                   {visibleCategories.map((cat) => (
                                     <Button
                                       key={cat}
                                       type="button"
                                       variant="outline"
                                       disabled={isPricingLocked}
-                                      className="h-full min-h-[48px] px-2 py-1.5 text-xs font-bold uppercase justify-center text-center whitespace-normal break-words leading-snug hover:bg-indigo-50 hover:text-indigo-600 border-slate-200 rounded-lg shadow-sm"
+                                      className="h-full min-h-[40px] px-2 py-1.5 text-xs font-bold uppercase justify-center text-center whitespace-normal break-words leading-snug hover:bg-indigo-50 hover:text-indigo-600 border-slate-200 rounded-lg shadow-sm"
                                       onClick={() => setDialogSelectedCategory(cat)}
                                     >
                                       {cat}
@@ -13319,11 +13361,12 @@ function AdminPageContent() {
               jobs={jobs} 
               onEditJob={stableHandleEditFullJob} 
               onCreateJob={stableHandleCreateNewJob} 
+              onTopUp={stableHandleTopUp}
               onSplitDelivery={stableHandleOpenSplitDelivery}
               savingJobIds={savingJobIds} 
             />
           )}
-          {activeTab === "dispatch" && hasAccess("dispatch") && <AdminDispatch onEditJob={stableHandleEditFullJob} />}
+          {activeTab === "dispatch" && hasAccess("dispatch") && <AdminDispatch onEditJob={user?.role === "rider" ? undefined : stableHandleEditFullJob} />}
           {activeTab === "riders" && hasAccess("riders") && <AdminRiders />}
           {activeTab === "map" && hasAccess("map") && <AdminLiveMap />}
           {activeTab === "pos" && hasAccess("pos") && <AdminPOS />}
@@ -13334,13 +13377,13 @@ function AdminPageContent() {
               onViewJob={stableHandleEditFullJob}
             />
           )}
-          {activeTab === "calculator" && (
+          {activeTab === "calculator" && hasAccess("calculator") && (
             <AdminFeeCalculator 
               onNavigateToPois={stableHandleNavigateToPois} 
               onCreateOrder={stableHandleCreateOrderFromCalculator}
             />
           )}
-          {activeTab === "pois" && (
+          {activeTab === "pois" && hasAccess("pois") && (
             <AdminPoiManager 
               onBack={stableHandleNavigateToCalculator} 
               initialSubTab={((typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("subtab") : "duplicates") as any) || "duplicates"}
@@ -13358,7 +13401,7 @@ function AdminPageContent() {
           {activeTab === "tasks" && hasAccess("tasks") && <AdminTasks />}
           {activeTab === "ai-brain" && canAccessAiBrain && <AdminAiBrain />}
 
-          {activeTab === "item-check" && (
+          {activeTab === "item-check" && user?.role !== "rider" && (
             systemSettings.enableItemCountQc !== "false" ? (
               <AdminLaundryChecklistBoard
                 jobs={jobs}
@@ -13894,9 +13937,11 @@ function AdminPageContent() {
           onClose={() => {
             setShowTopUpDialog(false);
             setTopUpCustomer(null);
+            window.dispatchEvent(new CustomEvent("tls-topup-updated"));
           }}
           onSuccess={(receiptNo) => {
             console.log("[TopUp] Created receipt:", receiptNo);
+            window.dispatchEvent(new CustomEvent("tls-topup-updated"));
           }}
         />
       )}
