@@ -862,4 +862,21 @@ model SocialMediaJob {
   @@index([messageId])
 }
 
+model LineContact {
+  userId              String    @id
+  displayName         String    @default("LINE User")
+  pictureUrl          String?
+  statusMessage       String?
+  lastInteractionAt   DateTime  @default(now())
+  followedAt          DateTime?
+  lastMessageText     String?   @db.Text
+  linkedCustomerId    String?
+  linkedCustomerName  String?
+  linkedCustomerPhone String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([lastInteractionAt(sort: Desc)])
+  @@index([linkedCustomerId])
+}
 
