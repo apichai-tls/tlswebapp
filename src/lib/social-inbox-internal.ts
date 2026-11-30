@@ -840,6 +840,21 @@ export async function querySocialConversations(limit = 1000): Promise<SocialConv
   return watered.slice(0, limit);
 }
 
+export async function queryDeltaSocialConversations(
+  sinceDate: Date,
+  limit = 150
+): Promise<SocialConversation[]> {
+  await ensureSocialInboxSchemaAndMigrate();
+  const rows = await prisma.socialConversation.findMany({
+    where: {
+      OR: [{ updatedAt: { gte: sinceDate } }, { lastMessageAt: { gte: sinceDate } }],
+    },
+    orderBy: { lastMessageAt: 'desc' },
+    take: limit,
+  });
+  return applyReadWatermarks(rows.map(mapDbRowToConversation));
+}
+
 export async function queryConversationMessages(
   conversationId: string,
   limit = 1000

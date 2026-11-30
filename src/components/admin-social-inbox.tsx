@@ -417,6 +417,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const [templateLang, setTemplateLang] = useState<'en' | 'th' | 'both'>('en');
   const [openWaWebOnSend, setOpenWaWebOnSend] = useState(false);
   const [sendingMsg, setSendingMsg] = useState(false);
+  const sendingMsgRef = useRef(false);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
 
   // Auto-resize composer textarea so users can always see multi-line or long messages
@@ -679,6 +680,9 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const latestMsgTsRef = useRef<string | undefined>(undefined);
 
   const syncLiveInboxNow = useCallback(async (forceFull = false) => {
+    if (!forceFull && sendingMsgRef.current) {
+      return;
+    }
     if (isSyncingLiveRef.current) {
       pendingResyncRef.current = true;
       return;
@@ -741,9 +745,21 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 `💬 New ${chLabel} message from ${latest.senderName}: "${latest.text.slice(0, 60)}"`
               );
             }
-            const merged = Array.from(byId.values());
+            const merged = Array.from(byId.values()).sort(
+              (a, b) =>
+                new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+            );
             if (merged.length > 0) {
-              latestMsgTsRef.current = merged[merged.length - 1].createdAt;
+              let maxIso = merged[merged.length - 1].createdAt;
+              let maxMs = new Date(maxIso || 0).getTime();
+              for (const m of merged) {
+                const t = new Date(m.createdAt || 0).getTime();
+                if (t > maxMs) {
+                  maxMs = t;
+                  maxIso = m.createdAt;
+                }
+              }
+              latestMsgTsRef.current = maxIso;
             }
             const inFlightOptimistic = prev.filter((m) => m.id.startsWith('optimistic_'));
             return inFlightOptimistic.length > 0 ? [...merged, ...inFlightOptimistic] : merged;
@@ -780,22 +796,41 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           });
         }
 
+        const nowMs = Date.now();
+        const protectUnread = (c: SocialConversation): SocialConversation => {
+          const readAt = recentlyReadConvIdsRef.current.get(c.id);
+          const lastMsgMs = c.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
+          const isReadAfterLastMsg = Boolean(
+            readAt && lastMsgMs <= readAt + 2000 && nowMs - readAt < 60000
+          );
+          const isCurrentlyOpen = c.id === selectedConvIdRef.current;
+          if (
+            c.unreadCount > 0 &&
+            (isReadAfterLastMsg || (isCurrentlyOpen && c.id !== latestInboundConvId))
+          ) {
+            return { ...c, unreadCount: 0 };
+          }
+          return c;
+        };
+
         if (Array.isArray(res.conversations)) {
-          const nowMs = Date.now();
-          const mergedConversations = res.conversations.map((c: SocialConversation) => {
-            const readAt = recentlyReadConvIdsRef.current.get(c.id);
-            const lastMsgMs = c.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
-            const isReadAfterLastMsg = Boolean(readAt && lastMsgMs <= readAt + 2000 && nowMs - readAt < 60000);
-            const isCurrentlyOpen = c.id === selectedConvIdRef.current;
-            if (
-              c.unreadCount > 0 &&
-              (isReadAfterLastMsg || (isCurrentlyOpen && c.id !== latestInboundConvId))
-            ) {
-              return { ...c, unreadCount: 0 };
-            }
-            return c;
+          setConversations(res.conversations.map(protectUnread));
+        } else if (Array.isArray(res.deltaConversations) && res.deltaConversations.length > 0) {
+          const protectedDelta = res.deltaConversations.map(protectUnread);
+          setConversations((prev) => {
+            const byId = new Map<string, SocialConversation>();
+            for (const c of prev) byId.set(c.id, c);
+            for (const dc of protectedDelta) byId.set(dc.id, dc);
+            return Array.from(byId.values()).sort((a, b) => {
+              const aUnread = (a.unreadCount || 0) > 0 ? 1 : 0;
+              const bUnread = (b.unreadCount || 0) > 0 ? 1 : 0;
+              if (aUnread !== bUnread) return bUnread - aUnread;
+              return (
+                new Date(b.lastMessageAt || 0).getTime() -
+                new Date(a.lastMessageAt || 0).getTime()
+              );
+            });
           });
-          setConversations(mergedConversations);
         }
       }
     } catch {
@@ -1031,7 +1066,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       // SSE (tls-social-updated) still pushes live messages in <50ms while hidden.
       if (isHidden || (typeof document !== 'undefined' && document.hidden)) return;
       syncLiveInboxNow(false);
-    }, 1500);
+    }, 4000);
 
     return () => {
       window.removeEventListener('tls-social-updated', handleSseSocialUpdate);
@@ -2837,6 +2872,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     };
 
     try {
+      sendingMsgRef.current = true;
       setComposerText('');
       setStagedAttachments([]);
       setAttachmentUrl('');
@@ -2916,6 +2952,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       setComposerText(textToSend);
       toast.error('Error sending message: ' + e.message);
     } finally {
+      sendingMsgRef.current = false;
       setSendingMsg(false);
     }
   };
