@@ -10943,9 +10943,11 @@ export async function savePettyCashHolderLimitAction(
       role === "admin" ||
       role === "superadmin" ||
       role === "accounting" ||
-      (authUser.permissions || []).includes("approve-petty-cash");
+      (authUser.permissions || []).includes("approve-petty-cash") ||
+      (authUser.permissions || []).includes("petty-cash") ||
+      authUser.id === holderId;
     if (!canManageLimit) {
-      return { success: false, error: "เฉพาะฝ่ายบัญชีหรือผู้ดูแลระบบเท่านั้นที่สามารถกำหนดวงเงินสดย่อยได้" };
+      return { success: false, error: "คุณไม่มีสิทธิ์กำหนดงบประมาณเงินสดย่อยของกระเป๋านี้" };
     }
     if (!holderId) {
       return { success: false, error: "ไม่พบรหัสผู้ถือเงินสดย่อย" };

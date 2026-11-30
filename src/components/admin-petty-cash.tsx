@@ -35,6 +35,10 @@ import {
   Calendar,
   Car,
   BarChart3,
+  Paperclip,
+  Layers,
+  ArrowRight,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -262,6 +266,51 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   const expenseMenuRef = useRef<HTMLDivElement | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const [dateMenuOpen, setDateMenuOpen] = useState<boolean>(false);
+  const dateMenuRef = useRef<HTMLDivElement | null>(null);
+  const [filterMenuOpen, setFilterMenuOpen] = useState<boolean>(false);
+  const filterMenuRef = useRef<HTMLDivElement | null>(null);
+  const [reviewTargetTx, setReviewTargetTx] = useState<PettyCashTx | null>(null);
+  const [budgetModalTarget, setBudgetModalTarget] = useState<{
+    holderId: string;
+    holderName: string;
+    currentLimit: number;
+    currentBalance: number;
+  } | null>(null);
+  const [budgetModalAmount, setBudgetModalAmount] = useState<string>("");
+  const [isSavingBudgetModal, setIsSavingBudgetModal] = useState<boolean>(false);
+
+  const handleOpenBudgetModal = (target: {
+    holderId: string;
+    holderName: string;
+    currentLimit: number;
+    currentBalance: number;
+  }) => {
+    setBudgetModalTarget(target);
+    setBudgetModalAmount(String(target.currentLimit));
+  };
+
+  const handleSaveWalletBudget = async () => {
+    if (!budgetModalTarget) return;
+    const parsed = Number(budgetModalAmount);
+    if (Number.isNaN(parsed) || parsed < 0) {
+      toast.error("กรุณาระบุงบประมาณที่ถูกต้อง (0 หรือมากกว่า)");
+      return;
+    }
+    setIsSavingBudgetModal(true);
+    try {
+      const res = await savePettyCashHolderLimitAction(budgetModalTarget.holderId, parsed);
+      if (res.success && res.holderLimits) {
+        setHolderLimits(res.holderLimits);
+        toast.success(`บันทึกงบประมาณของ ${budgetModalTarget.holderName} เป็น ฿${parsed.toLocaleString()} เรียบร้อยแล้ว`);
+        setBudgetModalTarget(null);
+      } else {
+        toast.error(res.error || "ไม่สามารถบันทึกงบประมาณได้");
+      }
+    } finally {
+      setIsSavingBudgetModal(false);
+    }
+  };
   const [showSummaryTable, setShowSummaryTable] = useState<boolean>(false);
   const [activeViewTab, setActiveViewTab] = useState<"ledger" | "claims" | "wallets" | "report" | "fuel">("ledger");
   const [fuelIncludeMaintenance, setFuelIncludeMaintenance] = useState<boolean>(false);
@@ -425,6 +474,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     const perms = parsePermissionsList(currentUser.permissions);
     return perms.includes("approve-petty-cash");
   }, [currentUser, parsePermissionsList]);
+
+  // Fuel & Vehicle tab is visible only to Management/Admin/Accounting or users explicitly granted "petty-cash-fuel"
+  const canViewFuelTab = useMemo(() => {
+    if (canApproveOrTopUp) return true;
+    if (!currentUser) return false;
+    const perms = parsePermissionsList(currentUser.permissions);
+    return perms.includes("petty-cash-fuel");
+  }, [canApproveOrTopUp, currentUser, parsePermissionsList]);
 
   // Available Petty Cash Holders — ONLY users who have permission to access Petty Cash
   const holderOptions = useMemo(() => {
@@ -1237,6 +1294,12 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
         setExportMenuOpen(false);
       }
+      if (dateMenuRef.current && !dateMenuRef.current.contains(e.target as Node)) {
+        setDateMenuOpen(false);
+      }
+      if (filterMenuRef.current && !filterMenuRef.current.contains(e.target as Node)) {
+        setFilterMenuOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && (e.key === "n" || e.key === "N")) {
@@ -1669,6 +1732,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     });
 
     setIsSubmittingReport(true);
+    const preOpenedPdfWin = typeof window !== "undefined" ? window.open("", "_blank") : null;
     try {
       const res = await submitPettyCashReplenishmentReportAction({
         holderId: reportHolderId,
@@ -1687,14 +1751,19 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
       if (res.success) {
         toast.success(
-          `ส่งใบสรุปค่าใช้จ่าย (${res.report?.reportNumber || "Report"}) ยอดขอเบิก ฿${reqAmt.toLocaleString(undefined, { minimumFractionDigits: 2 })} ให้ฝ่ายบัญชีตรวจสอบเรียบร้อยแล้ว`
+          `ส่งใบสรุปค่าใช้จ่าย (${res.report?.reportNumber || "Report"}) ยอดขอเบิก ฿${reqAmt.toLocaleString(undefined, { minimumFractionDigits: 2 })} และสร้าง PDF สำหรับเซ็นอนุมัติแล้ว`
         );
         setSubmitReportModalOpen(false);
         setActiveViewTab("claims");
+        handleExportPdf(preOpenedPdfWin, res.report?.reportNumber || undefined);
         await loadData();
       } else {
+        preOpenedPdfWin?.close();
         toast.error(res.error || "ไม่สามารถส่งสรุป Report ได้");
       }
+    } catch (err) {
+      preOpenedPdfWin?.close();
+      throw err;
     } finally {
       setIsSubmittingReport(false);
     }
@@ -2290,10 +2359,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   };
 
   // Export PDF (Thai Accounting A4 Summary + Pivot Matrix + Baht Text + 3 Signature Boxes)
-  const handleExportPdf = () => {
+  const handleExportPdf = (existingWin?: Window | null | any, reportNumberOverride?: string) => {
     setExportMenuOpen(false);
+    const validExistingWin: Window | null =
+      existingWin && typeof existingWin === "object" && "document" in existingWin && !existingWin.closed
+        ? (existingWin as Window)
+        : null;
     const rep = thaiAccountingReport;
     if (rep.expenseItems.length === 0 && rep.custodians.length === 0) {
+      validExistingWin?.close();
       toast.error("ไม่มีรายการสำหรับ Export PDF");
       return;
     }
@@ -2311,39 +2385,49 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     const fileTitle = `petty-cash-report-${format(new Date(), "yyyyMMdd-HHmm")}`;
     const isSingle = rep.isSingleCustodian;
     const colCount = isSingle ? 1 : rep.custodians.length;
-    // Shrink table font cleanly when many custodians are present so A4 portrait never overflows
-    const pivotFontPx = colCount >= 7 ? 7.5 : colCount >= 5 ? 8.5 : 9.5;
-    const pivotPadPx = colCount >= 7 ? "4px 4px" : colCount >= 5 ? "5px 5px" : "6px 8px";
+    const autoTopupNeeded = Math.max(0, Math.round((rep.totalQuotaLimit - rep.totalNetCashBalance) * 100) / 100);
+    // Scale pivot font cleanly when many custodians are present so A4 portrait never overflows
+    const pivotFontPx = colCount >= 7 ? 8.5 : colCount >= 5 ? 9.5 : 10.5;
+    const pivotPadPx = colCount >= 7 ? "5px 5px" : colCount >= 5 ? "6px 6px" : "7px 9px";
 
     const section1RowsHtml =
       rep.expenseItems.length > 0
         ? rep.expenseItems
             .map((t, idx) => {
               const catLabel = rep.formatCategoryLabel(t);
-              const dateIso = format(new Date(t.transactionDate), "yyyy-MM-dd");
+              const dateIso = format(new Date(t.transactionDate), "dd MMM yyyy");
               const shortHolder = (t.holderName || "").trim().split(/\s+/)[0] || t.holderName;
               const vendor = t.vendorName || "–";
               const billNo = t.invoiceNo || t.txNumber || "–";
+              const statusHtml =
+                t.status === "APPROVED"
+                  ? `<span class="badge badge-green">Approved</span>`
+                  : `<span class="badge badge-amber">Pending</span>`;
               return `
                 <tr>
-                  <td style="text-align:center;color:#475569;">${idx + 1}</td>
-                  <td style="white-space:nowrap;color:#334155;">${escapeHtml(dateIso)}</td>
-                  ${isSingle ? "" : `<td style="color:#0f172a;font-weight:500;">${escapeHtml(shortHolder)}</td>`}
-                  <td style="color:#0f172a;">${escapeHtml(catLabel)}</td>
-                  <td style="color:#1e293b;">${escapeHtml(t.description || "–")}</td>
-                  <td style="color:#334155;">${escapeHtml(vendor)}</td>
-                  <td style="white-space:nowrap;color:#475569;">${escapeHtml(billNo)}</td>
-                  <td class="num" style="font-weight:600;color:#0f172a;">฿${fmtMoney(t.amount)}</td>
+                  <td style="text-align:center;color:#64748b;font-weight:600;">${idx + 1}</td>
+                  <td style="white-space:nowrap;color:#334155;font-weight:500;">${escapeHtml(dateIso)}</td>
+                  ${isSingle ? "" : `<td style="color:#0f172a;font-weight:600;white-space:nowrap;">${escapeHtml(shortHolder)}</td>`}
+                  <td style="color:#1e293b;word-break:break-word;">
+                    <div style="font-weight:600;color:#0f172a;">${escapeHtml(t.description || "–")}</div>
+                    <div style="font-size:9px;color:#64748b;margin-top:2px;">${escapeHtml(catLabel)}</div>
+                  </td>
+                  <td style="color:#334155;word-break:break-word;">
+                    <div>${escapeHtml(vendor)}</div>
+                    <div style="font-size:9px;color:#94a3b8;">${escapeHtml(billNo)}</div>
+                  </td>
+                  <td style="text-align:center;white-space:nowrap;">${statusHtml}</td>
+                  <td class="num" style="font-weight:700;color:#0f172a;">฿${fmtMoney(t.amount)}</td>
                 </tr>
               `;
             })
             .join("")
-        : `<tr><td colspan="${isSingle ? 7 : 8}" style="text-align:center;color:#94a3b8;padding:14px;">ไม่มีรายการค่าใช้จ่ายในงวดที่เลือก</td></tr>`;
+        : `<tr><td colspan="${isSingle ? 6 : 7}" style="text-align:center;color:#94a3b8;padding:18px;">ไม่มีรายการค่าใช้จ่ายในงวดที่เลือก</td></tr>`;
 
     const pivotHeadersHtml = isSingle
       ? ""
       : rep.custodians
-          .map((c, idx) => `<th class="num">${idx + 1}. ${escapeHtml(c.shortName)} (บาท)</th>`)
+          .map((c, idx) => `<th class="num">${idx + 1}. ${escapeHtml(c.shortName)}</th>`)
           .join("");
 
     const pivotRowsHtml =
@@ -2355,24 +2439,24 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 : rep.custodians
                     .map((c) => {
                       const val = r.byHolder[c.holderId] || 0;
-                      return `<td class="num">${val > 0 ? `฿${fmtMoney(val)}` : "-"}</td>`;
+                      return `<td class="num">${val > 0 ? `฿${fmtMoney(val)}` : "–"}</td>`;
                     })
                     .join("");
               return `
                 <tr>
-                  <td style="color:#0f172a;font-weight:500;">${escapeHtml(r.category)}</td>
+                  <td style="color:#0f172a;font-weight:600;">${escapeHtml(r.category)}</td>
                   ${cells}
                   <td class="num" style="font-weight:700;color:#0f172a;background:#f8fafc;">฿${fmtMoney(r.rowTotal)}</td>
                 </tr>
               `;
             })
             .join("")
-        : `<tr><td colspan="${isSingle ? 2 : rep.custodians.length + 2}" style="text-align:center;color:#94a3b8;padding:12px;">ไม่มีข้อมูลค่าใช้จ่าย</td></tr>`;
+        : `<tr><td colspan="${isSingle ? 2 : rep.custodians.length + 2}" style="text-align:center;color:#94a3b8;padding:14px;">ไม่มีข้อมูลค่าใช้จ่าย</td></tr>`;
 
     const pivotExpenseTotalsHtml = isSingle
       ? ""
       : rep.custodians
-          .map((c) => `<td class="num" style="font-weight:700;color:#0f172a;">฿${fmtMoney(c.periodExpense)}</td>`)
+          .map((c) => `<td class="num" style="font-weight:700;color:#be123c;">฿${fmtMoney(c.periodExpense)}</td>`)
           .join("");
 
     const pivotNetBalanceTotalsHtml = isSingle
@@ -2384,23 +2468,93 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           )
           .join("");
 
+    const pivotAutoTopupTotalsHtml = isSingle
+      ? ""
+      : rep.custodians
+          .map((c) => {
+            const hSumm = holderSummaries.find((h) => h.holderId === c.holderId);
+            const cLimit = getHolderLimit(c.holderId, hSumm?.isAccounting || false);
+            const cTopup = Math.max(0, Math.round((cLimit - c.currentBalance) * 100) / 100);
+            return `<td class="num" style="font-weight:800;color:#3730a3;">฿${fmtMoney(cTopup)}</td>`;
+          })
+          .join("");
+
     const htmlContent = `<!DOCTYPE html>
 <html lang="th">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(fileTitle)}</title>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    @page { size: A4 portrait; margin: 11mm 12mm; }
+    @page { size: A4 portrait; margin: 12mm 12mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     body {
       font-family: 'Noto Sans Thai', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       color: #0f172a;
       margin: 0;
-      padding: 0;
-      font-size: 10px;
-      line-height: 1.4;
+      padding: 24px 16px 40px 16px;
+      font-size: 11px;
+      line-height: 1.45;
+      background: #f1f5f9;
+    }
+    .toolbar {
+      max-width: 210mm;
+      margin: 0 auto 14px auto;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn-print {
+      background: linear-gradient(135deg, #4f46e5, #2563eb);
+      color: #ffffff;
+      border: none;
+      border-radius: 10px;
+      padding: 9px 18px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(79, 70, 229, 0.25);
+    }
+    .btn-close {
       background: #ffffff;
+      color: #334155;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .page-sheet {
+      max-width: 210mm;
+      width: 100%;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+      padding: 13mm 13mm 14mm 13mm;
+      overflow: hidden;
+    }
+    @media print {
+      body { background: #ffffff; padding: 0; margin: 0; }
+      .toolbar { display: none !important; }
+      .page-sheet {
+        max-width: 100%;
+        width: 100%;
+        margin: 0;
+        padding: 0;
+        border-radius: 0;
+        box-shadow: none;
+      }
+    }
+    .accent-bar {
+      height: 5px;
+      background: linear-gradient(90deg, #4f46e5, #2563eb);
+      border-radius: 99px;
+      margin-bottom: 14px;
     }
     th.num, td.num, .num {
       text-align: right !important;
@@ -2411,237 +2565,332 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      border-bottom: 1.5px solid #cbd5e1;
-      padding-bottom: 8px;
-      margin-bottom: 10px;
+      gap: 12px;
+      border-bottom: 1.5px solid #e2e8f0;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+    }
+    .doc-badge {
+      display: inline-block;
+      background: #eef2ff;
+      color: #4338ca;
+      border: 1px solid #c7d2fe;
+      border-radius: 99px;
+      padding: 2px 9px;
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin-bottom: 4px;
     }
     .company-name {
-      font-size: 15px;
+      font-size: 17px;
       font-weight: 800;
       color: #0f172a;
       margin: 0 0 2px 0;
+      letter-spacing: -0.01em;
     }
     .report-sub {
-      font-size: 10.5px;
+      font-size: 11px;
       color: #475569;
       margin: 0;
     }
+    .meta-line {
+      font-size: 10.5px;
+      color: #475569;
+      margin-top: 5px;
+    }
     .period-right {
       text-align: right;
+      flex-shrink: 0;
     }
     .period-pill {
       display: inline-block;
-      border: 1px solid #94a3b8;
-      border-radius: 5px;
-      padding: 3px 9px;
-      font-size: 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 10.5px;
       font-weight: 700;
       color: #0f172a;
-      background: #ffffff;
+      background: #f8fafc;
     }
     .print-date {
-      font-size: 9px;
+      font-size: 9.5px;
+      color: #64748b;
+      margin-top: 4px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: #ffffff;
+    }
+    .kpi-card.hero {
+      background: linear-gradient(135deg, #4f46e5, #2563eb);
+      border-color: #4f46e5;
+      color: #ffffff;
+    }
+    .kpi-label {
+      font-size: 9.5px;
+      font-weight: 600;
+      color: #64748b;
+    }
+    .kpi-card.hero .kpi-label {
+      color: #e0e7ff;
+    }
+    .kpi-val {
+      font-size: 16px;
+      font-weight: 800;
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+    }
+    .kpi-card.hero .kpi-val {
+      color: #ffffff;
+    }
+    .kpi-sub {
+      font-size: 8.5px;
       color: #64748b;
       margin-top: 3px;
     }
-    .summary-bar {
-      display: grid;
-      grid-template-columns: 1.15fr 1fr 1fr 1fr 1fr;
-      gap: 8px;
-      align-items: center;
-      border: 1px solid #cbd5e1;
-      border-radius: 8px;
-      padding: 7px 10px;
-      margin-bottom: 12px;
-      background: #ffffff;
-      font-size: 9.5px;
-    }
-    .summary-item-label {
-      color: #64748b;
-      font-size: 8.5px;
-    }
-    .summary-item-val {
-      font-weight: 700;
-      color: #0f172a;
-      margin-top: 1px;
+    .kpi-card.hero .kpi-sub {
+      color: #c7d2fe;
     }
     .section-title {
-      font-size: 10.5px;
+      font-size: 11.5px;
       font-weight: 800;
       color: #0f172a;
-      margin: 10px 0 5px 0;
+      margin: 14px 0 7px 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .section-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 99px;
+      background: #4f46e5;
+      display: inline-block;
     }
     table {
       width: 100%;
       border-collapse: collapse;
-      margin-bottom: 10px;
-      border: 1px solid #cbd5e1;
+      margin-bottom: 12px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      overflow: hidden;
     }
-    .tbl-items { font-size: 9.2px; }
+    .tbl-items { font-size: 10px; }
     .tbl-items th, .tbl-items td {
       border-bottom: 1px solid #e2e8f0;
-      border-right: 1px solid #f1f5f9;
-      padding: 5px 6px;
+      padding: 6px 7px;
       vertical-align: top;
       text-align: left;
     }
     .tbl-items th {
-      background: #f1f5f9;
+      background: #f8fafc;
       font-weight: 700;
-      color: #0f172a;
-      border-bottom: 1.5px solid #94a3b8;
+      color: #334155;
+      border-bottom: 1.5px solid #cbd5e1;
       white-space: nowrap;
+      font-size: 9.5px;
     }
     .tbl-pivot { font-size: ${pivotFontPx}px; }
     .tbl-pivot th, .tbl-pivot td {
       border-bottom: 1px solid #e2e8f0;
-      border-right: 1px solid #e2e8f0;
+      border-right: 1px solid #f1f5f9;
       padding: ${pivotPadPx};
       vertical-align: middle;
       text-align: left;
     }
     .tbl-pivot th {
-      background: #f1f5f9;
+      background: #f8fafc;
       font-weight: 700;
-      color: #0f172a;
-      border-bottom: 1.5px solid #94a3b8;
+      color: #334155;
+      border-bottom: 1.5px solid #cbd5e1;
     }
     .row-total td {
       background: #f8fafc;
-      border-top: 1.5px solid #94a3b8;
+      border-top: 1.5px solid #cbd5e1;
     }
     .row-net td {
-      background: #dcfce7 !important;
-      border-top: 1px solid #86efac;
+      background: #ecfdf5 !important;
+      border-top: 1px solid #a7f3d0;
     }
+    .row-topup td {
+      background: #eef2ff !important;
+      border-top: 1.5px solid #c7d2fe;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 99px;
+      font-size: 8.5px;
+      font-weight: 700;
+    }
+    .badge-green { background: #ecfdf5; color: #047857; }
+    .badge-amber { background: #fffbeb; color: #b45309; }
     .sig-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 14px;
-      margin-top: 18px;
+      margin-top: 20px;
       page-break-inside: avoid;
     }
     .sig-box {
-      border: 1px dashed #cbd5e1;
-      border-radius: 6px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      border-radius: 10px;
       text-align: center;
-      padding: 8px 10px 10px 10px;
-      font-size: 9.5px;
+      padding: 10px 12px 12px 12px;
+      font-size: 10px;
       color: #334155;
     }
+    .sig-sub {
+      font-size: 8.5px;
+      color: #94a3b8;
+      margin-top: 1px;
+    }
     .sig-line {
-      border-bottom: 1px solid #64748b;
-      height: 28px;
+      border-bottom: 1px dashed #94a3b8;
+      height: 30px;
       width: 82%;
-      margin: 0 auto 6px auto;
+      margin: 0 auto 7px auto;
     }
   </style>
 </head>
 <body>
-  <div class="header">
-    <div>
-      <h1 class="company-name">บริษัท แดท ลอนดรี้ ช็อป จำกัด</h1>
-      <p class="report-sub">รายงานสรุปค่าใช้จ่ายเงินสดย่อย</p>
-    </div>
-    <div class="period-right">
-      <div class="period-pill">ประจำงวด: ${escapeHtml(rep.thaiPeriodLabel)}</div>
-      <div class="print-date">วันที่พิมพ์: ${escapeHtml(rep.printedDateBE)}</div>
-    </div>
+  <div class="toolbar">
+    <button class="btn-close" onclick="window.close()">Close</button>
+    <button class="btn-print" onclick="window.print()">Print / Save as PDF</button>
   </div>
 
-  <div class="summary-bar">
-    <div>
-      <span class="summary-item-label">ผู้รับผิดชอบ:</span>
-      <div class="summary-item-val" style="${isSingle ? "font-size:13px;font-weight:800;" : ""}">${escapeHtml(rep.selectedHolderLabel)}</div>
-    </div>
-    <div>
-      <span class="summary-item-label">หมวดหมู่:</span>
-      <div class="summary-item-val">${escapeHtml(rep.selectedCategoryLabel)}</div>
-    </div>
-    <div>
-      <span class="summary-item-label">วงเงินที่ตั้งไว้:</span>
-      <div class="summary-item-val">฿${fmtMoney(rep.totalQuotaLimit)}</div>
-    </div>
-    <div>
-      <span class="summary-item-label">ยอดจ่ายรวมในงวดนี้:</span>
-      <div class="summary-item-val" style="color:#be123c;">฿${fmtMoney(rep.totalExpenseInPeriod)}</div>
-    </div>
-    <div>
-      <span class="summary-item-label">เงินสดคงเหลือ:</span>
-      <div class="summary-item-val" style="color:${rep.totalNetCashBalance < 0 ? "#be123c" : "#047857"};">฿${fmtMoney(rep.totalNetCashBalance)}</div>
-    </div>
-  </div>
+  <div class="page-sheet">
+    <div class="accent-bar"></div>
 
-  <div class="section-title">• 1. รายการใบเสร็จและรายละเอียดค่าใช้จ่ายตามเงื่อนไขที่เลือก</div>
-  <table class="tbl-items">
-    <thead>
-      <tr>
-        <th style="text-align:center;width:32px;">ลำดับ</th>
-        <th style="width:70px;">วันที่</th>
-        ${isSingle ? "" : `<th style="width:68px;">ผู้รับผิดชอบ</th>`}
-        <th style="width:105px;">หมวดหมู่</th>
-        <th>รายละเอียดรายการ</th>
-        <th style="width:100px;">ผู้รับเงิน / ร้านค้า</th>
-        <th style="width:74px;">เลขที่บิล</th>
-        <th class="num" style="width:80px;">จำนวนเงิน (บาท)</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${section1RowsHtml}
-      <tr class="row-total">
-        <td colspan="${isSingle ? 6 : 7}" style="text-align:right;font-weight:700;color:#0f172a;">รวมจ่ายค่าใช้จ่าย:</td>
-        <td class="num" style="font-weight:800;color:#0f172a;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
-      </tr>
-      <tr>
-        <td colspan="${isSingle ? 4 : 5}" style="text-align:right;color:#64748b;">จำนวนเงินตัวอักษร:</td>
-        <td colspan="3" style="text-align:right;font-weight:700;font-style:italic;color:#0f172a;white-space:nowrap;">${escapeHtml(rep.thaiBahtTotalText)}</td>
-      </tr>
-    </tbody>
-  </table>
-
-  <div class="section-title">${
-    isSingle
-      ? "• 2. ตารางสรุปยอดค่าใช้จ่ายตามหมวดหมู่"
-      : "• 2. ตารางสรุปยอดค่าใช้จ่าย (หมวดหมู่ค่าใช้จ่าย X ผู้รับผิดชอบ)"
-  }</div>
-  <table class="tbl-pivot">
-    <thead>
-      <tr>
-        <th>หมวดหมู่</th>
-        ${pivotHeadersHtml}
-        <th class="num" style="background:#e2e8f0;">${isSingle ? "รวม (บาท)" : "รวมทุกรายคน (บาท)"}</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${pivotRowsHtml}
-      <tr class="row-total">
-        <td style="font-weight:700;color:#0f172a;">รวมจ่ายค่าใช้จ่ายและรอเบิกจ่าย (บาท):</td>
-        ${pivotExpenseTotalsHtml}
-        <td class="num" style="font-weight:800;color:#0f172a;background:#e2e8f0;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
-      </tr>
-      <tr class="row-net">
-        <td style="font-weight:700;color:#065f46;">เงินสดคงเหลือสุทธิ (บาท):</td>
-        ${pivotNetBalanceTotalsHtml}
-        <td class="num" style="font-weight:800;color:${rep.totalNetCashBalance < 0 ? "#be123c" : "#065f46"};">฿${fmtMoney(rep.totalNetCashBalance)}</td>
-      </tr>
-    </tbody>
-  </table>
-
-  <div class="sig-grid">
-    <div class="sig-box">
-      <div style="font-weight:600;">ผู้จัดทำรายงาน</div>
-      <div class="sig-line"></div>
-      <div>วันที่ ____ / ____ / ________</div>
+    <div class="header">
+      <div>
+        <div class="doc-badge">Petty Cash Approval Report${reportNumberOverride ? ` • ${escapeHtml(reportNumberOverride)}` : ""}</div>
+        <h1 class="company-name">บริษัท แดท ลอนดรี้ ช็อป จำกัด</h1>
+        <p class="report-sub">รายงานสรุปค่าใช้จ่ายและขอเบิกชดเชยเงินสดย่อย</p>
+        <div class="meta-line">
+          ผู้รับผิดชอบ: <strong style="color:#0f172a;">${escapeHtml(rep.selectedHolderLabel)}</strong>
+          &nbsp;•&nbsp; หมวดหมู่: <strong style="color:#0f172a;">${escapeHtml(rep.selectedCategoryLabel)}</strong>
+        </div>
+      </div>
+      <div class="period-right">
+        <div class="period-pill">ประจำงวด: ${escapeHtml(rep.thaiPeriodLabel)}</div>
+        <div class="print-date">วันที่พิมพ์: ${escapeHtml(rep.printedDateBE)}</div>
+      </div>
     </div>
-    <div class="sig-box">
-      <div style="font-weight:600;">ผู้ตรวจสอบบัญชี</div>
-      <div class="sig-line"></div>
-      <div>วันที่ ____ / ____ / ________</div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Wallet Budget (งบประมาณ)</div>
+        <div class="kpi-val">฿${fmtMoney(rep.totalQuotaLimit)}</div>
+        <div class="kpi-sub">วงเงินที่ตั้งไว้</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Spent (ยอดใช้จ่ายจริง)</div>
+        <div class="kpi-val" style="color:#e11d48;">-฿${fmtMoney(rep.totalExpenseInPeriod)}</div>
+        <div class="kpi-sub">${rep.expenseItems.length} รายการใบเสร็จ</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Current Balance (คงเหลือ)</div>
+        <div class="kpi-val" style="color:${rep.totalNetCashBalance < 0 ? "#e11d48" : "#059669"};">฿${fmtMoney(rep.totalNetCashBalance)}</div>
+        <div class="kpi-sub">เงินสดคงเหลือสุทธิ</div>
+      </div>
+      <div class="kpi-card hero">
+        <div class="kpi-label">Auto Top-Up Needed (เติมคืน)</div>
+        <div class="kpi-val">฿${fmtMoney(autoTopupNeeded)}</div>
+        <div class="kpi-sub">ยอดที่บริษัทต้องเติมให้เต็มงบ</div>
+      </div>
     </div>
-    <div class="sig-box">
-      <div style="font-weight:600;">ผู้อนุมัติ</div>
-      <div class="sig-line"></div>
-      <div>วันที่ ____ / ____ / ________</div>
+
+    <div class="section-title"><span class="section-dot"></span> ${
+      isSingle
+        ? "1. สรุปยอดค่าใช้จ่ายตามหมวดหมู่และยอดเติมเงินคืน"
+        : "1. สรุปยอดค่าใช้จ่ายและยอดเติมเงินคืน (หมวดหมู่ X ผู้รับผิดชอบ)"
+    }</div>
+    <table class="tbl-pivot">
+      <thead>
+        <tr>
+          <th>หมวดหมู่ (Category)</th>
+          ${pivotHeadersHtml}
+          <th class="num" style="background:#eef2ff;color:#312e81;">${isSingle ? "รวม (บาท)" : "รวมทั้งหมด (บาท)"}</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${pivotRowsHtml}
+        <tr class="row-total">
+          <td style="font-weight:700;color:#0f172a;">รวมยอดใช้จ่ายในงวดนี้ (Total Spent)</td>
+          ${pivotExpenseTotalsHtml}
+          <td class="num" style="font-weight:800;color:#be123c;background:#fff1f2;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
+        </tr>
+        <tr class="row-net">
+          <td style="font-weight:700;color:#065f46;">เงินสดคงเหลือสุทธิ (Current Balance)</td>
+          ${pivotNetBalanceTotalsHtml}
+          <td class="num" style="font-weight:800;color:${rep.totalNetCashBalance < 0 ? "#be123c" : "#065f46"};">฿${fmtMoney(rep.totalNetCashBalance)}</td>
+        </tr>
+        <tr class="row-topup">
+          <td style="font-weight:800;color:#312e81;">ยอดที่บริษัทต้องเติมคืนให้เต็มงบ (Auto Top-Up)</td>
+          ${pivotAutoTopupTotalsHtml}
+          <td class="num" style="font-weight:800;color:#312e81;background:#e0e7ff;">฿${fmtMoney(autoTopupNeeded)}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="section-title"><span class="section-dot"></span> 2. รายละเอียดใบเสร็จและรายการค่าใช้จ่าย (${rep.expenseItems.length} รายการ)</div>
+    <table class="tbl-items">
+      <thead>
+        <tr>
+          <th style="text-align:center;width:28px;">#</th>
+          <th style="width:74px;">วันที่</th>
+          ${isSingle ? "" : `<th style="width:66px;">ผู้เบิก</th>`}
+          <th>รายละเอียด &amp; หมวดหมู่</th>
+          <th style="width:110px;">ร้านค้า / เลขที่บิล</th>
+          <th style="text-align:center;width:62px;">สถานะ</th>
+          <th class="num" style="width:82px;">จำนวนเงิน</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${section1RowsHtml}
+        <tr class="row-total">
+          <td colspan="${isSingle ? 5 : 6}" style="text-align:right;font-weight:700;color:#0f172a;">รวมค่าใช้จ่ายทั้งหมด (Total Spent):</td>
+          <td class="num" style="font-weight:800;color:#0f172a;font-size:11px;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
+        </tr>
+        <tr>
+          <td colspan="${isSingle ? 3 : 4}" style="text-align:right;color:#64748b;font-size:9.5px;">จำนวนเงินตัวอักษร:</td>
+          <td colspan="3" style="text-align:right;font-weight:700;font-style:italic;color:#0f172a;font-size:10px;">${escapeHtml(rep.thaiBahtTotalText)}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="sig-grid">
+      <div class="sig-box">
+        <div style="font-weight:700;color:#0f172a;">ผู้จัดทำรายงาน</div>
+        <div class="sig-sub">Prepared by</div>
+        <div class="sig-line"></div>
+        <div>วันที่ ____ / ____ / ________</div>
+      </div>
+      <div class="sig-box">
+        <div style="font-weight:700;color:#0f172a;">ผู้ตรวจสอบบัญชี</div>
+        <div class="sig-sub">Verified by Accounting</div>
+        <div class="sig-line"></div>
+        <div>วันที่ ____ / ____ / ________</div>
+      </div>
+      <div class="sig-box">
+        <div style="font-weight:700;color:#0f172a;">ผู้อนุมัติเติมเงิน</div>
+        <div class="sig-sub">Approved by Management</div>
+        <div class="sig-line"></div>
+        <div>วันที่ ____ / ____ / ________</div>
+      </div>
     </div>
   </div>
 
@@ -2656,7 +2905,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 </body>
 </html>`;
 
-    const printWin = window.open("", "_blank");
+    const printWin = validExistingWin || window.open("", "_blank");
     if (!printWin) {
       toast.error("กรุณาอนุญาต Pop-up เพื่อเปิดหน้าต่าง Export PDF");
       return;
@@ -2667,101 +2916,34 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   };
 
   return (
-    <div className="space-y-4 pb-12 font-sans text-slate-900">
-      {/* ── 1. MODERN MINIMALIST HEADER & DATE / ACTION BAR ───────────────────── */}
-      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0 shadow-xs">
-            <Wallet size={20} />
+    <div className="w-full max-w-full box-border px-2 sm:px-3 lg:px-4 space-y-5 pb-12 font-sans text-slate-900">
+      {/* ── 1. CLEAN MODERN HEADER & PRIMARY ACTIONS ──────────────────────────── */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 w-full min-w-0">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white flex items-center justify-center shrink-0 shadow-sm shadow-indigo-500/20">
+            <Wallet size={22} />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-lg font-extrabold text-slate-900 tracking-tight whitespace-nowrap">
-                Petty Cash
-              </h1>
-              <span className="text-xs font-medium text-slate-400 whitespace-nowrap">
-                ระบบบริหารเงินสดย่อย
-              </span>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70 text-[10.5px] font-semibold whitespace-nowrap">
-                {holderSummaries.length} Wallets
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-0.5 truncate">
-              Custodian wallets, instant expense tracking & replenishment
+            <h1 className="text-2xl sm:text-[26px] font-extrabold text-slate-900 tracking-tight leading-tight">
+              Petty Cash
+            </h1>
+            <p className="text-sm text-slate-500 font-medium mt-0.5">
+              ระบบบริหารเงินสดย่อย
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 shrink-0">
-          {/* Compact Date Filter Segment */}
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 bg-slate-100/80 border border-slate-200/70 rounded-xl p-1">
-            {(() => {
-              const todayStr = format(new Date(), "yyyy-MM-dd");
-              const now = new Date();
-              const thisMonthStart = format(new Date(now.getFullYear(), now.getMonth(), 1), "yyyy-MM-dd");
-              const thisMonthEnd = format(new Date(now.getFullYear(), now.getMonth() + 1, 0), "yyyy-MM-dd");
-              const lastMonthStart = format(new Date(now.getFullYear(), now.getMonth() - 1, 1), "yyyy-MM-dd");
-              const lastMonthEnd = format(new Date(now.getFullYear(), now.getMonth(), 0), "yyyy-MM-dd");
-
-              const isAll = !dateFrom && !dateTo;
-              const isToday = dateFrom === todayStr && dateTo === todayStr;
-              const isThisMonth = dateFrom === thisMonthStart && dateTo === thisMonthEnd;
-              const isLastMonth = dateFrom === lastMonthStart && dateTo === lastMonthEnd;
-
-              return (
-                <div className="flex items-center gap-0.5">
-                  {[
-                    { label: "All", active: isAll, onClick: () => { setDateFrom(""); setDateTo(""); } },
-                    { label: "Today", active: isToday, onClick: () => { setDateFrom(todayStr); setDateTo(todayStr); } },
-                    { label: "This Month", active: isThisMonth, onClick: () => { setDateFrom(thisMonthStart); setDateTo(thisMonthEnd); } },
-                    { label: "Last Month", active: isLastMonth, onClick: () => { setDateFrom(lastMonthStart); setDateTo(lastMonthEnd); } },
-                  ].map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      onClick={p.onClick}
-                      className={`px-2 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-all cursor-pointer ${
-                        p.active
-                          ? "bg-white text-slate-900 shadow-2xs"
-                          : "text-slate-500 hover:text-slate-800"
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              );
-            })()}
-
-            <div className="flex items-center gap-1 pl-1 border-l border-slate-200">
-              <Input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="h-7 w-[108px] text-[11px] font-mono rounded-lg border-transparent bg-white/80 hover:bg-white px-1.5"
-                title="From Date"
-              />
-              <span className="text-slate-400 text-xs">–</span>
-              <Input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="h-7 w-[108px] text-[11px] font-mono rounded-lg border-transparent bg-white/80 hover:bg-white px-1.5"
-                title="To Date"
-              />
-            </div>
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Button
             type="button"
             variant="outline"
             size="sm"
             onClick={loadData}
             disabled={isLoading}
-            className="h-9 w-8 p-0 border-slate-200 text-slate-500 hover:text-slate-900 hover:bg-slate-50 rounded-xl cursor-pointer shrink-0"
-            title="Refresh"
+            className="h-10 w-10 p-0 border-slate-200 bg-white text-slate-500 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50/40 rounded-xl cursor-pointer shrink-0 shadow-2xs"
+            title="Refresh data"
           >
-            <RefreshCw size={14} className={isLoading ? "animate-spin text-indigo-600" : ""} />
+            <RefreshCw size={15} className={isLoading ? "animate-spin text-indigo-600" : ""} />
           </Button>
 
           {canApproveOrTopUp && (
@@ -2775,49 +2957,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   setNewCategoryInput("");
                   setCatModalOpen(true);
                 }}
-                className="h-9 px-2.5 text-[11.5px] font-semibold border-slate-200 text-slate-700 hover:bg-slate-50 rounded-xl gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="h-10 w-10 p-0 border-slate-200 bg-white text-slate-500 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50/40 rounded-xl cursor-pointer shrink-0 shadow-2xs"
+                title="Manage Categories (จัดการหมวดหมู่)"
               >
-                <Settings2 size={13.5} className="text-slate-400" />
-                <span>Categories</span>
+                <Settings2 size={15} />
               </Button>
-
-              <div className="relative shrink-0" ref={exportMenuRef}>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setExportMenuOpen((prev) => !prev)}
-                  className="h-9 px-2.5 text-[11.5px] font-semibold border-slate-200 text-slate-700 hover:bg-slate-50 rounded-xl gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <Download size={13.5} className="text-slate-500" />
-                  <span>Export</span>
-                  <ChevronDown size={12.5} className={`text-slate-400 transition-transform ${exportMenuOpen ? "rotate-180" : ""}`} />
-                </Button>
-
-                {exportMenuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-white border border-slate-200 shadow-lg py-1.5 z-50 text-xs">
-                    <button
-                      type="button"
-                      onClick={handleExportCsv}
-                      className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
-                    >
-                      <FileText size={14} className="text-emerald-600 shrink-0" />
-                      <span>Export Excel (.csv)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportPdf}
-                      className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
-                    >
-                      <FileText size={14} className="text-rose-600 shrink-0" />
-                      <span>Print / PDF Report</span>
-                    </button>
-                  </div>
-                )}
-              </div>
 
               <Button
                 type="button"
+                variant="outline"
                 size="sm"
                 onClick={() =>
                   handleOpenCreateModal("TOPUP", {
@@ -2826,21 +2974,22 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     branchId: currentUser?.branchId || holderSummaries[0]?.branchId || "HQ",
                   })
                 }
-                className="h-9 px-2.5 text-[11.5px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl gap-1 shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
+                className="h-10 px-3.5 text-[13px] font-semibold border-emerald-200/80 bg-white hover:bg-emerald-50/60 hover:border-emerald-300 text-slate-800 rounded-xl gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
               >
-                <Plus size={13.5} />
-                <span>Top-up (เติมเงิน)</span>
+                <Plus size={15} className="text-emerald-600" />
+                <span>Top up / เติมเงิน</span>
               </Button>
 
               <Button
                 type="button"
+                variant="outline"
                 size="sm"
-                onClick={() => handleOpenSubmitReportModal()}
-                className="h-9 px-2.5 text-[11.5px] font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-1 shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
-                title="สรุป Report การใช้จ่ายของรอบนี้เพื่อขอเบิกชดเชยเงินสดย่อย"
+                onClick={() => setActiveViewTab("report")}
+                className="h-10 px-3.5 text-[13px] font-semibold border-indigo-200/80 bg-white hover:bg-indigo-50/60 hover:border-indigo-300 text-slate-800 rounded-xl gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
+                title="เตรียมรายงานสรุปค่าใช้จ่ายและส่งขออนุมัติเติมเงินสดย่อย"
               >
-                <Files size={13.5} />
-                <span>Submit Report (สรุปเบิกเงินสดย่อย)</span>
+                <FileText size={14} className="text-indigo-600" />
+                <span>Report &amp; Top-up / สรุปขอเติมเงิน</span>
               </Button>
             </>
           )}
@@ -2849,104 +2998,96 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             type="button"
             size="sm"
             onClick={() => handleOpenCreateModal("EXPENSE", undefined, "EXPENSE_DOC")}
-            className="h-9 px-2.5 text-[11.5px] font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl gap-1 shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
+            className="h-10 px-4 text-[13px] font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-1.5 shadow-sm shadow-indigo-500/20 cursor-pointer whitespace-nowrap"
           >
-            <ArrowUpRight size={13.5} />
-            <span>Record Expense (เบิกจ่าย)</span>
+            <Receipt size={14} />
+            <span>Record expense / บันทึกรายจ่าย</span>
           </Button>
         </div>
       </div>
 
-      {/* ── 2. CLEAN 4-CARD KPI SUMMARY STRIP ─────────────────────────────────── */}
+      {/* ── 2. MODERN 4-CARD KPI SUMMARY STRIP ────────────────────────────────── */}
       {canApproveOrTopUp ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {/* Card 1: Total Balance */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500">
-                Total Balance (คงเหลือรวม)
-              </span>
-              <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
-                <Wallet size={16} />
-              </span>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {/* Card 1: Indigo Brand Hero — Total Balance */}
+          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white p-5 rounded-2xl shadow-md shadow-indigo-500/15 flex flex-col justify-between min-h-[152px]">
+            <span className="text-sm font-medium text-indigo-100">
+              Total balance (ยอดเงินรวม)
+            </span>
+            <div
+              className={`text-[32px] font-extrabold tracking-tight tabular-nums mt-2 leading-none ${
+                (holderFilter === "ALL" ? dashboardDetails.totalWalletBalanceAll : kpiStats.netBalance) < 0
+                  ? "text-rose-200"
+                  : "text-white"
+              }`}
+            >
+              ฿{(holderFilter === "ALL" ? dashboardDetails.totalWalletBalanceAll : kpiStats.netBalance).toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
             </div>
-            <div className="mt-2">
-              <div
-                className={`text-2xl font-extrabold font-mono tracking-tight ${
-                  (holderFilter === "ALL" ? dashboardDetails.totalWalletBalanceAll : kpiStats.netBalance) < 0
-                    ? "text-rose-600"
-                    : "text-slate-900"
-                }`}
-              >
-                ฿{(holderFilter === "ALL" ? dashboardDetails.totalWalletBalanceAll : kpiStats.netBalance).toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-100">
-                <span>
-                  Accounting: <strong className="text-slate-700 font-mono">฿{kpiStats.accountingPoolBalance.toLocaleString()}</strong>
-                </span>
-                <span>
-                  Stores: <strong className="text-slate-700 font-mono">฿{kpiStats.storePoolBalance.toLocaleString()}</strong>
-                </span>
-              </div>
+            <div className="flex items-center justify-between text-[13px] text-indigo-100 mt-4 pt-3 border-t border-white/15">
+              <span>
+                Accounting: <strong className="text-white font-semibold tabular-nums">฿{kpiStats.accountingPoolBalance.toLocaleString()}</strong>
+              </span>
+              <span>
+                Stores: <strong className="text-white font-semibold tabular-nums">฿{kpiStats.storePoolBalance.toLocaleString()}</strong>
+              </span>
             </div>
           </div>
 
-          {/* Card 2: Replenished / Inflow */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
+          {/* Card 2: Total Replenished */}
+          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500">
-                Total Replenished (ยอดเติมเงิน)
+              <span className="text-sm font-medium text-slate-600">
+                Total replenished (ยอดเติมเงิน)
               </span>
-              <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
                 <ArrowDownLeft size={16} />
               </span>
             </div>
-            <div className="mt-2">
-              <div className="text-2xl font-extrabold font-mono text-emerald-600 tracking-tight">
-                +฿{kpiStats.companyTopupTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-100">
-                <span>
-                  To Stores: <strong className="text-sky-600 font-mono">฿{kpiStats.transferredToStoreTotal.toLocaleString()}</strong>
-                </span>
-                <span>
-                  Quota: <strong className="text-slate-700 font-mono">฿{dashboardDetails.totalLimitAll.toLocaleString()}</strong>
-                </span>
-              </div>
+            <div className="text-[32px] font-extrabold text-emerald-600 tracking-tight tabular-nums mt-2 leading-none">
+              +฿{kpiStats.companyTopupTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </div>
+            <div className="flex items-center justify-between text-[13px] text-slate-500 mt-4 pt-3 border-t border-slate-100">
+              <span>
+                To stores: <strong className="text-indigo-600 font-semibold tabular-nums">฿{kpiStats.transferredToStoreTotal.toLocaleString()}</strong>
+              </span>
+              <span>
+                Budget: <strong className="text-slate-800 font-semibold tabular-nums">฿{dashboardDetails.totalLimitAll.toLocaleString()}</strong>
+              </span>
             </div>
           </div>
 
           {/* Card 3: Total Expenses */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
+          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500">
-                Total Expenses (เบิกจ่ายจริง)
+              <span className="text-sm font-medium text-slate-600">
+                Total expenses (เบิกจ่ายจริง)
               </span>
-              <span className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
+              <span className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
                 <ArrowUpRight size={16} />
               </span>
             </div>
-            <div className="mt-2">
-              <div className="text-2xl font-extrabold font-mono text-rose-600 tracking-tight">
-                -฿{kpiStats.realExpenseTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-100">
-                <span>
-                  Approved: <strong className="text-slate-700 font-mono">฿{dashboardDetails.approvedExpenseTotal.toLocaleString()}</strong>
-                </span>
-                <span>{dashboardDetails.expenseTxCount} bills</span>
-              </div>
+            <div className="text-[32px] font-extrabold text-rose-600 tracking-tight tabular-nums mt-2 leading-none">
+              -฿{kpiStats.realExpenseTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </div>
+            <div className="flex items-center justify-between text-[13px] text-slate-500 mt-4 pt-3 border-t border-slate-100">
+              <span>
+                Approved: <strong className="text-slate-800 font-semibold tabular-nums">฿{dashboardDetails.approvedExpenseTotal.toLocaleString()}</strong>
+              </span>
+              <span className="text-slate-600 font-medium">{dashboardDetails.expenseTxCount} bills</span>
             </div>
           </div>
 
-          {/* Card 4: Pending Review & Replenish Needed */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500">
-                Pending Audit (รอตรวจบิล)
+          {/* Card 4: Warm Amber Tinted — Pending Audit */}
+          <div className="bg-amber-50/75 p-5 rounded-2xl border border-amber-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
+            <span className="text-sm font-semibold text-amber-900/80">
+              Pending audit (รอตรวจบิล)
+            </span>
+            <div className="flex items-center justify-between gap-2 mt-2">
+              <span className="text-[32px] font-extrabold text-amber-600 tracking-tight tabular-nums leading-none">
+                {kpiStats.pendingCount}
               </span>
               <button
                 type="button"
@@ -2954,353 +3095,222 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   setActiveViewTab("ledger");
                   setStatusFilter(statusFilter === "PENDING" ? "ALL" : "PENDING");
                 }}
-                className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 text-[13px] font-bold transition-colors cursor-pointer ${
                   statusFilter === "PENDING"
-                    ? "bg-amber-600 text-white"
-                    : "bg-amber-50 text-amber-700 hover:bg-amber-100"
+                    ? "px-2.5 py-1 rounded-lg bg-amber-600 text-white"
+                    : "text-indigo-700 hover:text-indigo-800 underline underline-offset-4 decoration-indigo-300"
                 }`}
               >
-                {statusFilter === "PENDING" ? "Showing Pending" : "Filter Pending"}
+                <span>{statusFilter === "PENDING" ? "Showing pending" : "Review bills"}</span>
+                {statusFilter !== "PENDING" && <ArrowRight size={14} />}
               </button>
             </div>
-            <div className="mt-2">
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-extrabold font-mono text-amber-600 tracking-tight">
-                  {kpiStats.pendingCount}
-                </span>
-                <span className="text-xs font-mono text-slate-400">
-                  (฿{kpiStats.pendingAmount.toLocaleString()})
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-100">
-                <span>
-                  To Replenish: <strong className="text-amber-700 font-mono">฿{dashboardDetails.totalShortfallAll.toLocaleString()}</strong>
-                </span>
-                <span>Slips: {dashboardDetails.attachmentCompliancePct}%</span>
-              </div>
+            <div className="flex items-center justify-between text-[13px] text-slate-600 mt-4 pt-3 border-t border-amber-200/60">
+              <span>
+                To replenish: <strong className="text-slate-900 font-semibold tabular-nums">฿{dashboardDetails.totalShortfallAll.toLocaleString()}</strong>
+              </span>
+              <span className="text-slate-600 font-medium">Slips: {dashboardDetails.attachmentCompliancePct}%</span>
             </div>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex items-center justify-between">
-            <div>
-              <span className="text-xs font-semibold text-slate-500">My Balance (คงเหลือของคุณ)</span>
-              <div className={`text-2xl font-extrabold font-mono mt-1 ${currentUserBalance < 0 ? "text-rose-600" : "text-slate-900"}`}>
-                ฿{currentUserBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-              <span className="text-[11px] text-slate-400">
-                {currentUser?.name || "You"} • {getBranchDisplayName(currentUser?.branchId)}
-              </span>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white p-5 rounded-2xl shadow-md shadow-indigo-500/15 flex flex-col justify-between min-h-[146px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-indigo-100">My balance (คงเหลือของคุณ)</span>
+              {currentUser?.id && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenBudgetModal({
+                      holderId: currentUser.id,
+                      holderName: currentUser.name || "My Wallet",
+                      currentLimit: getHolderLimit(currentUser.id, false),
+                      currentBalance: currentUserBalance,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Edit2 size={12} /> Budget: ฿{getHolderLimit(currentUser.id, false).toLocaleString()}
+                </button>
+              )}
             </div>
-            <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center">
-              <Wallet size={20} />
+            <div className={`text-[32px] font-extrabold tracking-tight tabular-nums mt-2 leading-none ${currentUserBalance < 0 ? "text-rose-200" : "text-white"}`}>
+              ฿{currentUserBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </div>
+            <div className="text-[13px] text-indigo-100 mt-3 pt-2.5 border-t border-white/15">
+              {currentUser?.name || "You"} • {getBranchDisplayName(currentUser?.branchId)}
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex items-center justify-between">
-            <div>
-              <span className="text-xs font-semibold text-slate-500">Received (ยอดรับโอน)</span>
-              <div className="text-2xl font-extrabold font-mono text-emerald-600 mt-1">
-                +฿{(currentUserSummary?.totalTopup ?? kpiStats.totalCredit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-              <span className="text-[11px] text-slate-400">Replenished to your wallet</span>
+          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[146px]">
+            <span className="text-sm font-medium text-slate-600">Received (ยอดรับโอน)</span>
+            <div className="text-[32px] font-extrabold text-emerald-600 tracking-tight tabular-nums mt-2 leading-none">
+              +฿{(currentUserSummary?.totalTopup ?? kpiStats.totalCredit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <ArrowDownLeft size={20} />
+            <div className="text-[13px] text-slate-500 mt-3 pt-2.5 border-t border-slate-100">
+              Replenished to your wallet
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex items-center justify-between">
-            <div>
-              <span className="text-xs font-semibold text-slate-500">Spent (ยอดเบิกจ่าย)</span>
-              <div className="text-2xl font-extrabold font-mono text-rose-600 mt-1">
-                -฿{(currentUserSummary?.totalExpense ?? kpiStats.realExpenseTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-              <span className="text-[11px] text-amber-600 font-medium">
-                Pending review: {kpiStats.pendingCount} bills
-              </span>
+          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[146px]">
+            <span className="text-sm font-medium text-slate-600">Spent (ยอดเบิกจ่าย)</span>
+            <div className="text-[32px] font-extrabold text-rose-600 tracking-tight tabular-nums mt-2 leading-none">
+              -฿{(currentUserSummary?.totalExpense ?? kpiStats.realExpenseTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
-              <ArrowUpRight size={20} />
+            <div className="text-[13px] text-amber-600 font-medium mt-3 pt-2.5 border-t border-slate-100">
+              Pending review: {kpiStats.pendingCount} bills
             </div>
           </div>
         </div>
       )}
 
-      {/* ── 3. VIEW NAVIGATION TABS + COMPACT WALLET PILLS ───────────────────── */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        {/* Segmented View Switcher */}
-        <div className="inline-flex flex-wrap items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70 self-start">
+      {/* ── 3. CLEAN UNDERLINE NAVIGATION TABS ────────────────────────────────── */}
+      <div className="border-b border-slate-200 flex items-center justify-between gap-4 overflow-x-auto">
+        <div className="flex items-center gap-1 sm:gap-2 min-w-max">
           {(canApproveOrTopUp
             ? [
-                { id: "ledger", label: "Transactions (รายการเดินบัญชี)", count: filteredTransactions.length, badgeColor: "" },
-                { id: "wallets", label: "Custodian Wallets (กระเป๋ารายบุคคล)", count: holderSummaries.length, badgeColor: "" },
+                { id: "ledger", label: "Transactions (รายการเดินบัญชี)", icon: FileText, pendingDot: false },
+                { id: "wallets", label: "Custodian wallets (กระเป๋าผู้ดูแล)", icon: Wallet, pendingDot: false },
                 {
-                  id: "claims",
-                  label: "Replenishment Claims (สรุปเบิกเงินสดย่อย)",
-                  count: replenishmentReports.filter((r) => r.status === "PENDING_APPROVAL").length || replenishmentReports.length,
-                  badgeColor: replenishmentReports.some((r) => r.status === "PENDING_APPROVAL")
-                    ? "bg-amber-600 text-white"
-                    : "",
+                  id: "report",
+                  label: "Report & Top-up (สรุปยอดและขอเติมเงิน)",
+                  icon: BarChart3,
+                  pendingDot: replenishmentReports.some((r) => r.status === "PENDING_APPROVAL"),
                 },
-                { id: "report", label: "Summary & Analytics (ตารางสรุปยอด)", count: null, badgeColor: "" },
-                { id: "fuel", label: "Fuel & Vehicle (สรุปค่าน้ำมัน)", count: fuelAnalytics.totalCount, badgeColor: "bg-sky-100 text-sky-700" },
+                { id: "fuel", label: "Fuel & vehicle (สรุปค่าน้ำมัน)", icon: Car, pendingDot: false },
               ]
             : [
-                { id: "ledger", label: "My Transactions (รายการเดินบัญชี)", count: filteredTransactions.length, badgeColor: "" },
+                { id: "ledger", label: "My transactions (รายการเดินบัญชี)", icon: FileText, pendingDot: false },
                 {
-                  id: "claims",
-                  label: "My Replenishment Claims (ประวัติสรุปเบิกเงินสดย่อย)",
-                  count: replenishmentReports.filter((r) => r.holderId === currentUser?.id).length,
-                  badgeColor: "",
+                  id: "report",
+                  label: "Report & Top-up (สรุปยอดและขอเติมเงิน)",
+                  icon: BarChart3,
+                  pendingDot: replenishmentReports.some((r) => r.holderId === currentUser?.id && r.status === "PENDING_APPROVAL"),
                 },
-                { id: "fuel", label: "Fuel & Vehicle (สรุปค่าน้ำมัน)", count: fuelAnalytics.totalCount, badgeColor: "bg-sky-100 text-sky-700" },
+                ...(canViewFuelTab
+                  ? [{ id: "fuel", label: "Fuel & vehicle (สรุปค่าน้ำมัน)", icon: Car, pendingDot: false }]
+                  : []),
               ]
           ).map((t) => {
-            const isActive = activeViewTab === t.id;
+            const isActive =
+              activeViewTab === t.id || (t.id === "report" && activeViewTab === "claims");
+            const IconComp = t.icon;
             return (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setActiveViewTab(t.id as any)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                className={`px-3.5 sm:px-4 pb-3.5 pt-1 text-sm transition-all flex items-center gap-2 border-b-2 -mb-[1px] whitespace-nowrap cursor-pointer ${
                   isActive
-                    ? "bg-white text-slate-900 shadow-2xs"
-                    : "text-slate-500 hover:text-slate-800"
+                    ? "border-indigo-600 text-indigo-700 font-bold"
+                    : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
                 }`}
               >
+                <IconComp size={16} className={isActive ? "text-indigo-600" : "text-slate-400"} />
                 <span>{t.label}</span>
-                {t.count !== null && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${
-                      t.badgeColor
-                        ? t.badgeColor
-                        : isActive
-                          ? "bg-slate-900 text-white"
-                          : "bg-slate-200/80 text-slate-600"
-                    }`}
-                  >
-                    {t.count}
-                  </span>
+                {t.pendingDot && (
+                  <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" title="Pending approval requests" />
                 )}
               </button>
             );
           })}
         </div>
+      </div>
 
-        {/* Quick Reset / Active Filter Indicator on Tab Bar */}
-        {canApproveOrTopUp && (holderFilter !== "ALL" || branchFilter !== "ALL" || statusFilter !== "ALL" || typeFilter !== "ALL" || dateFrom || dateTo || searchQuery.trim()) && (
+      {/* ── 3A. UNIFIED REPORT & TOP-UP SUB-VIEW SWITCHER ─────────────────────── */}
+      {(activeViewTab === "report" || activeViewTab === "claims") && (() => {
+        const pendingClaimsCount = replenishmentReports.filter((r) =>
+          canApproveOrTopUp ? r.status === "PENDING_APPROVAL" : r.holderId === currentUser?.id && r.status === "PENDING_APPROVAL"
+        ).length;
+        const totalClaimsCount = replenishmentReports.filter((r) =>
+          canApproveOrTopUp ? true : r.holderId === currentUser?.id
+        ).length;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex items-center bg-slate-100/90 p-1 rounded-xl border border-slate-200/80">
+              <button
+                type="button"
+                onClick={() => setActiveViewTab("report")}
+                className={`px-4 py-2 rounded-lg text-sm font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                  activeViewTab === "report"
+                    ? "bg-white text-indigo-700 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <BarChart3 size={15} />
+                <span>Prepare Report &amp; Submit (เตรียมรายงานขอเติมเงิน)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveViewTab("claims")}
+                className={`px-4 py-2 rounded-lg text-sm font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                  activeViewTab === "claims"
+                    ? "bg-white text-indigo-700 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Layers size={15} />
+                <span>Submitted Requests (รายการส่งขออนุมัติ)</span>
+                {pendingClaimsCount > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white text-xs font-bold tabular-nums">
+                    {pendingClaimsCount} pending
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-600 text-xs font-bold tabular-nums">
+                    {totalClaimsCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── 3B. COMPACT WALLET FILTER STRIP (Only for non-ledger tabs) ────────── */}
+      {canApproveOrTopUp && holderSummaries.length > 0 && (activeViewTab === "report" || activeViewTab === "fuel" || activeViewTab === "claims") && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-sm font-semibold text-slate-600 mr-1">Wallet:</span>
           <button
             type="button"
             onClick={() => {
               setHolderFilter("ALL");
+              setClaimsHolderFilter("ALL");
               setBranchFilter("ALL");
-              setCategoryFilter("ALL");
-              setStatusFilter("ALL");
-              setTypeFilter("ALL");
-              setDateFrom("");
-              setDateTo("");
-              setSearchQuery("");
             }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition-colors cursor-pointer self-start sm:self-auto"
+            className={`px-3.5 py-2 rounded-xl text-[13px] font-semibold transition-all cursor-pointer border ${
+              holderFilter === "ALL"
+                ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                : "bg-white text-slate-600 border-slate-200 hover:bg-indigo-50/40 hover:border-indigo-200"
+            }`}
           >
-            ล้างตัวกรองทั้งหมด (Show All Transactions)
+            All wallets ({holderSummaries.length})
           </button>
-        )}
-      </div>
-
-      {/* ── 3B. CLEAR WALLET SELECTOR BAR (คลิกเลือกกระเป๋าเพื่อดูรายการเดินบัญชีของแต่ละคน) ── */}
-      {canApproveOrTopUp && holderSummaries.length > 0 && (activeViewTab === "ledger" || activeViewTab === "report" || activeViewTab === "fuel" || activeViewTab === "claims") && (
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-                <Wallet size={14} className="text-indigo-600" />
-                <span>เลือกกระเป๋าเงินสดย่อย (Select Wallet to View Transactions):</span>
-              </span>
-              <span className="text-[11px] text-slate-500">
-                คลิกที่ชื่อเพื่อกรองดูรายการเดินบัญชีของคนนั้น หรือเลือก &ldquo;ดูรวมทุกกระเป๋า&rdquo;
-              </span>
-            </div>
-            {holderFilter !== "ALL" && (
+          {holderSummaries.map((h) => {
+            const isSelected = holderFilter === h.holderId;
+            return (
               <button
+                key={h.holderId}
                 type="button"
                 onClick={() => {
-                  setHolderFilter("ALL");
-                  setClaimsHolderFilter("ALL");
+                  const nextHolder = isSelected ? "ALL" : h.holderId;
+                  setHolderFilter(nextHolder);
+                  setClaimsHolderFilter(nextHolder);
                   setBranchFilter("ALL");
                 }}
-                className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold border border-indigo-200 cursor-pointer"
+                className={`px-3.5 py-2 rounded-xl text-[13px] font-semibold transition-all cursor-pointer border flex items-center gap-2 ${
+                  isSelected
+                    ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-indigo-50/40 hover:border-indigo-200"
+                }`}
               >
-                ← ดูรวมทุกกระเป๋า (Show All {transactions.length} Transactions)
+                <span>{h.holderName}</span>
+                <span className={`text-xs tabular-nums ${isSelected ? "text-indigo-100" : "text-slate-400"}`}>
+                  ฿{h.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
               </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
-            {/* Card 0: All Wallets Combined */}
-            {(() => {
-              const isAllSelected = holderFilter === "ALL";
-              const totalTxCount = holderSummaries.reduce((s, h) => s + h.txCount, 0);
-              const totalPending = holderSummaries.reduce((s, h) => s + h.pendingCount, 0);
-              return (
-                <div
-                  onClick={() => {
-                    setHolderFilter("ALL");
-                    setClaimsHolderFilter("ALL");
-                    setBranchFilter("ALL");
-                  }}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${
-                    isAllSelected
-                      ? "bg-slate-900 text-white border-slate-900 shadow-sm ring-2 ring-slate-900/15"
-                      : "bg-slate-50/70 hover:bg-white text-slate-800 border-slate-200/90 hover:border-slate-300"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-extrabold flex items-center gap-1.5">
-                        <span>ดูรวมทุกกระเป๋า</span>
-                        {isAllSelected && (
-                          <span className="px-1.5 py-0.2 rounded bg-emerald-500 text-white text-[9.5px] font-bold">
-                            กำลังดู
-                          </span>
-                        )}
-                      </div>
-                      <div className={`text-[10.5px] mt-0.5 ${isAllSelected ? "text-slate-300" : "text-slate-500"}`}>
-                        All Wallets ({holderSummaries.length} คน)
-                      </div>
-                    </div>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md font-mono text-[10.5px] font-bold ${
-                        isAllSelected ? "bg-white/15 text-white" : "bg-slate-200/80 text-slate-700"
-                      }`}
-                    >
-                      {totalTxCount} รายการ
-                    </span>
-                  </div>
-
-                  <div className="flex items-end justify-between gap-2 pt-1 border-t border-slate-200/20">
-                    <div>
-                      <span className={`text-[10px] block ${isAllSelected ? "text-slate-300" : "text-slate-400"}`}>
-                        ยอดคงเหลือรวม
-                      </span>
-                      <span className="font-mono font-extrabold text-sm">
-                        ฿{dashboardDetails.totalWalletBalanceAll.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </span>
-                    </div>
-                    {totalPending > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold">
-                        ⏳ {totalPending} รอตรวจ
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Individual Custodian Cards */}
-            {holderSummaries.map((h) => {
-              const isSelected = holderFilter === h.holderId;
-              const limit = getHolderLimit(h.holderId, h.isAccounting);
-              const branchName = getBranchDisplayName(h.branchId);
-              return (
-                <div
-                  key={h.holderId}
-                  onClick={() => {
-                    const nextHolder = isSelected ? "ALL" : h.holderId;
-                    setHolderFilter(nextHolder);
-                    setClaimsHolderFilter(nextHolder);
-                    setBranchFilter("ALL");
-                  }}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${
-                    isSelected
-                      ? "bg-indigo-50/90 border-indigo-500 text-indigo-950 shadow-sm ring-2 ring-indigo-500/20"
-                      : "bg-white hover:bg-slate-50/80 border-slate-200/90 hover:border-slate-300 text-slate-800"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-extrabold truncate flex items-center gap-1.5">
-                        <span className="truncate">{h.holderName}</span>
-                        {isSelected && (
-                          <span className="px-1.5 py-0.2 rounded bg-indigo-600 text-white text-[9.5px] font-bold shrink-0">
-                            กำลังดู
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10.5px] text-slate-500 truncate mt-0.5 flex items-center gap-1">
-                        <span
-                          className={`px-1.5 py-0.1 rounded text-[9.5px] font-bold ${
-                            h.isAccounting ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"
-                          }`}
-                        >
-                          {h.isAccounting ? "Accounting" : "Store"}
-                        </span>
-                        <span className="truncate">• {branchName}</span>
-                      </div>
-                    </div>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md font-mono text-[10.5px] font-bold shrink-0 ${
-                        isSelected ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700"
-                      }`}
-                    >
-                      {h.txCount} รายการ
-                    </span>
-                  </div>
-
-                  <div className="flex items-end justify-between gap-2 pt-1 border-t border-slate-100">
-                    <div>
-                      <span className="text-[10px] text-slate-400 block">
-                        คงเหลือ / วงเงิน ฿{limit.toLocaleString()}
-                      </span>
-                      <span
-                        className={`font-mono font-extrabold text-sm ${
-                          h.currentBalance <= 0 ? "text-amber-600" : "text-emerald-600"
-                        }`}
-                      >
-                        ฿{h.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {h.pendingCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
-                          ⏳ {h.pendingCount}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenSubmitReportModal(h.holderId);
-                        }}
-                        className="px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white text-[10px] font-bold border border-indigo-200 transition-colors cursor-pointer"
-                        title={`สร้างใบสรุปเบิกเงินสดย่อยของ ${h.holderName}`}
-                      >
-                        สรุปเบิก
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenCreateModal("TOPUP", {
-                            id: h.holderId,
-                            name: h.holderName,
-                            branchId: h.branchId,
-                          });
-                        }}
-                        className="w-5 h-5 rounded bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white flex items-center justify-center border border-emerald-200 transition-colors cursor-pointer"
-                        title={`Top-up เติมเงินให้ ${h.holderName}`}
-                      >
-                        <Plus size={11} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+            );
+          })}
         </div>
       )}
 
@@ -3595,20 +3605,37 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     </div>
                   </div>
 
-                  {/* Clean Quota Bar */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-500">
-                        Quota: <strong className="font-mono text-slate-700">฿{limit.toLocaleString()}</strong>
-                      </span>
-                      <span className="text-slate-400 font-mono text-[11px]">
-                        {shortfall > 0 ? `Shortfall: ฿${shortfall.toLocaleString()}` : "Full Quota"}
+                  {/* Clean Budget & Top-Up Bar */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-sm">
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-600">
+                          Budget: <strong className="font-mono text-slate-900">฿{limit.toLocaleString()}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenBudgetModal({
+                              holderId: h.holderId,
+                              holderName: h.holderName,
+                              currentLimit: limit,
+                              currentBalance: h.currentBalance,
+                            })
+                          }
+                          className="px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          title="Set or change wallet budget"
+                        >
+                          <Edit2 size={11} /> Edit
+                        </button>
+                      </div>
+                      <span className={`font-mono text-xs font-semibold ${shortfall > 0 ? "text-indigo-600" : "text-emerald-600"}`}>
+                        {shortfall > 0 ? `Top-up needed: ฿${shortfall.toLocaleString()}` : "Full Budget"}
                       </span>
                     </div>
-                    <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
                       <div
                         className={`h-full rounded-full transition-all ${
-                          fillPct < 25 ? "bg-amber-500" : "bg-emerald-500"
+                          fillPct < 25 ? "bg-amber-500" : "bg-indigo-600"
                         }`}
                         style={{ width: `${Math.max(fillPct, h.currentBalance > 0 ? 4 : 0)}%` }}
                       />
@@ -3616,21 +3643,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </div>
 
                   {/* Compact 3-Metric Row */}
-                  <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
-                    <div className="p-2 rounded-xl bg-slate-50 border border-slate-100">
-                      <span className="text-[10px] text-slate-400 block">Received</span>
+                  <div className="grid grid-cols-3 gap-2.5 pt-1 text-sm">
+                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                      <span className="text-xs text-slate-500 block">Received</span>
                       <span className="font-mono font-bold text-emerald-600">
                         +฿{h.totalTopup.toLocaleString()}
                       </span>
                     </div>
-                    <div className="p-2 rounded-xl bg-slate-50 border border-slate-100">
-                      <span className="text-[10px] text-slate-400 block">Spent</span>
+                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                      <span className="text-xs text-slate-500 block">Spent</span>
                       <span className="font-mono font-bold text-rose-600">
                         -฿{h.totalExpense.toLocaleString()}
                       </span>
                     </div>
-                    <div className="p-2 rounded-xl bg-slate-50 border border-slate-100">
-                      <span className="text-[10px] text-slate-400 block">Pending</span>
+                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                      <span className="text-xs text-slate-500 block">Pending</span>
                       <span className="font-mono font-bold text-amber-600">
                         {h.pendingCount} bills
                       </span>
@@ -3645,7 +3672,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       setHolderFilter(isSelected ? "ALL" : h.holderId);
                       setActiveViewTab("ledger");
                     }}
-                    className="text-xs font-semibold text-indigo-600 hover:underline cursor-pointer"
+                    className="text-sm font-semibold text-slate-600 hover:text-indigo-600 hover:underline cursor-pointer"
                   >
                     View {h.txCount} transactions →
                   </button>
@@ -3662,7 +3689,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           "EXPENSE_DOC"
                         )
                       }
-                      className="h-8 px-2 text-xs font-semibold rounded-lg border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      className="h-9 px-2.5 text-xs font-semibold rounded-lg border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
                       - Expense
                     </Button>
@@ -3670,11 +3697,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => handleOpenSubmitReportModal(h.holderId)}
-                      className="h-8 px-2.5 text-xs font-bold rounded-lg border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
-                      title="สรุป Report ค่าใช้จ่ายของกระเป๋านี้เพื่อขอเบิกชดเชย"
+                      onClick={() => {
+                        setHolderFilter(h.holderId);
+                        setClaimsHolderFilter(h.holderId);
+                        setActiveViewTab("report");
+                      }}
+                      className="h-9 px-3 text-xs font-bold rounded-lg border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-600 hover:text-white cursor-pointer"
+                      title="เปิดรายงานสรุปค่าใช้จ่ายและส่งขออนุมัติเติมเงินของกระเป๋านี้"
                     >
-                      สรุปเบิก
+                      Report &amp; Top-up
                     </Button>
                     <Button
                       type="button"
@@ -3686,9 +3717,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           branchId: h.branchId,
                         })
                       }
-                      className="h-8 px-2.5 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white gap-1 cursor-pointer"
+                      className="h-9 px-3 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white gap-1 cursor-pointer"
                     >
-                      <Plus size={12} />
+                      <Plus size={13} />
                       <span>Top-up</span>
                     </Button>
                   </div>
@@ -3699,303 +3730,492 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         </div>
       )}
 
-      {/* ── TAB 3: SUMMARY & ANALYTICS REPORT (แบบฟอร์มรายงานสรุปค่าใช้จ่ายเงินสดย่อย) ──────── */}
-      {canApproveOrTopUp && activeViewTab === "report" && (
-        <div className="space-y-4">
-          <div className="bg-white p-5 sm:p-7 rounded-2xl border border-slate-200/90 shadow-xs space-y-5">
-            {/* Report Header */}
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-200 pb-4">
-              <div>
-                <h2 className="text-lg font-extrabold text-slate-900">
-                  บริษัท แดท ลอนดรี้ ช็อป จำกัด
-                </h2>
-                <p className="text-xs font-medium text-slate-500 mt-0.5">
-                  รายงานสรุปค่าใช้จ่ายเงินสดย่อย
-                </p>
-              </div>
-              <div className="flex flex-col sm:items-end gap-1.5">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="inline-block border border-slate-400 rounded-md px-2.5 py-1 text-xs font-bold text-slate-900 bg-white">
-                    ประจำงวด: {thaiAccountingReport.thaiPeriodLabel}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleExportCsv}
-                    className="h-7.5 text-xs font-semibold border-slate-200 rounded-lg gap-1 cursor-pointer"
-                  >
-                    <Download size={13} />
-                    <span>Excel (.csv)</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={handleExportPdf}
-                    className="h-7.5 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-lg gap-1 cursor-pointer"
-                  >
-                    <FileText size={13} />
-                    <span>Print / PDF</span>
-                  </Button>
+      {/* ── TAB 3: MODERN ANALYTICS & REPLENISHMENT APPROVAL REPORT ──────────── */}
+      {activeViewTab === "report" && (() => {
+        const effectiveHolderId = canApproveOrTopUp
+          ? holderFilter !== "ALL"
+            ? holderFilter
+            : null
+          : currentUser?.id || null;
+        const singleHolderSummary = effectiveHolderId
+          ? holderSummaries.find((h) => h.holderId === effectiveHolderId)
+          : null;
+
+        const budgetLimit = singleHolderSummary
+          ? getHolderLimit(singleHolderSummary.holderId, singleHolderSummary.isAccounting)
+          : thaiAccountingReport.totalQuotaLimit;
+        const netBalance = singleHolderSummary
+          ? singleHolderSummary.currentBalance
+          : thaiAccountingReport.totalNetCashBalance;
+        const totalSpent = thaiAccountingReport.totalExpenseInPeriod;
+        const autoTopupNeeded = Math.max(0, Math.round((budgetLimit - netBalance) * 100) / 100);
+        const remainingPct = budgetLimit > 0 ? Math.min(100, Math.max(0, Math.round((netBalance / budgetLimit) * 100))) : 0;
+        const usedPct = budgetLimit > 0 ? Math.min(100, Math.max(0, 100 - remainingPct)) : 0;
+
+        return (
+          <div className="space-y-5">
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+              {/* Top Indigo Accent Bar */}
+              <div className="h-1.5 bg-gradient-to-r from-indigo-600 via-blue-600 to-indigo-500" />
+
+              <div className="p-5 sm:p-7 space-y-6">
+                {/* Report Header */}
+                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 pb-5 border-b border-slate-100">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-xs font-bold uppercase tracking-wide">
+                        Approval Report
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 text-xs font-semibold">
+                        ประจำงวด: {thaiAccountingReport.thaiPeriodLabel}
+                      </span>
+                      <span className="text-xs text-slate-400">
+                        พิมพ์วันที่ {thaiAccountingReport.printedDateBE}
+                      </span>
+                    </div>
+                    <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+                      บริษัท แดท ลอนดรี้ ช็อป จำกัด — รายงานสรุปค่าใช้จ่ายและขอเบิกชดเชยเงินสดย่อย
+                    </h2>
+                    <p className="text-sm text-slate-500">
+                      Wallet / ผู้รับผิดชอบ:{" "}
+                      <strong className="text-slate-900 font-bold">
+                        {singleHolderSummary ? singleHolderSummary.holderName : thaiAccountingReport.selectedHolderLabel}
+                      </strong>
+                      {" • "}หมวดหมู่: <strong className="text-slate-700">{thaiAccountingReport.selectedCategoryLabel}</strong>
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => handleOpenSubmitReportModal(effectiveHolderId || undefined)}
+                      className="h-10 px-4 text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-2 shadow-sm shadow-indigo-500/20 cursor-pointer"
+                    >
+                      <FileText size={15} />
+                      <span>
+                        Submit &amp; Print Approval PDF{autoTopupNeeded > 0 ? ` (฿${autoTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ""}
+                      </span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleExportCsv}
+                      className="h-10 px-3.5 text-sm font-semibold border-slate-200 hover:bg-slate-50 rounded-xl gap-1.5 cursor-pointer"
+                    >
+                      <Download size={15} className="text-emerald-600" />
+                      <span>Excel</span>
+                    </Button>
+                  </div>
                 </div>
-                <span className="text-[11px] text-slate-400">
-                  วันที่พิมพ์: {thaiAccountingReport.printedDateBE}
-                </span>
-              </div>
-            </div>
 
-            {/* Filter & Summary Banner */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/40 text-xs">
-              <div>
-                <span className="text-[11px] text-slate-500 block">ผู้รับผิดชอบ:</span>
-                <span
-                  className={`font-extrabold text-slate-900 ${
-                    thaiAccountingReport.isSingleCustodian ? "text-base" : "text-xs"
-                  }`}
-                >
-                  {thaiAccountingReport.selectedHolderLabel}
-                </span>
-              </div>
-              <div>
-                <span className="text-[11px] text-slate-500 block">หมวดหมู่:</span>
-                <span className="font-bold text-slate-900">
-                  {thaiAccountingReport.selectedCategoryLabel}
-                </span>
-              </div>
-              <div>
-                <span className="text-[11px] text-slate-500 block">วงเงินที่ตั้งไว้:</span>
-                <span className="font-mono font-extrabold text-slate-900">
-                  ฿{thaiAccountingReport.totalQuotaLimit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-              <div>
-                <span className="text-[11px] text-slate-500 block">ยอดจ่ายรวมในงวดนี้:</span>
-                <span className="font-mono font-extrabold text-rose-700">
-                  ฿{thaiAccountingReport.totalExpenseInPeriod.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-              <div>
-                <span className="text-[11px] text-slate-500 block">เงินสดคงเหลือ:</span>
-                <span
-                  className={`font-mono font-extrabold ${
-                    thaiAccountingReport.totalNetCashBalance < 0 ? "text-rose-700" : "text-emerald-700"
-                  }`}
-                >
-                  ฿{thaiAccountingReport.totalNetCashBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-            </div>
-
-            {/* Section 1: Detailed Expense Table */}
-            <div className="space-y-2">
-              <h3 className="text-xs font-extrabold text-slate-900">
-                • 1. รายการใบเสร็จและรายละเอียดค่าใช้จ่ายตามเงื่อนไขที่เลือก
-              </h3>
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-100 border-b border-slate-300 text-[11px] font-bold text-slate-800">
-                      <th className="py-2.5 px-2.5 text-center w-12">ลำดับ</th>
-                      <th className="py-2.5 px-2.5 whitespace-nowrap">วันที่</th>
-                      {!thaiAccountingReport.isSingleCustodian && (
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">ผู้รับผิดชอบ</th>
+                {/* 4-Card Budget & Auto Top-Up Calculation Strip */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                  {/* Card 1: Wallet Budget (Editable at any time) */}
+                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-slate-50/60 flex flex-col justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-600">
+                        Wallet Budget (วงเงินงบประมาณ)
+                      </span>
+                      {singleHolderSummary && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenBudgetModal({
+                              holderId: singleHolderSummary.holderId,
+                              holderName: singleHolderSummary.holderName,
+                              currentLimit: budgetLimit,
+                              currentBalance: singleHolderSummary.currentBalance,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <Edit2 size={12} /> Edit
+                        </button>
                       )}
-                      <th className="py-2.5 px-2.5">หมวดหมู่</th>
-                      <th className="py-2.5 px-2.5">รายละเอียดรายการ</th>
-                      <th className="py-2.5 px-2.5">ผู้รับเงิน / ร้านค้า</th>
-                      <th className="py-2.5 px-2.5 whitespace-nowrap">เลขที่บิล</th>
-                      <th className="py-2.5 px-2.5 text-right whitespace-nowrap">จำนวนเงิน (บาท)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {thaiAccountingReport.expenseItems.length > 0 ? (
-                      thaiAccountingReport.expenseItems.map((t, idx) => (
-                        <tr key={t.id} className="hover:bg-slate-50/70">
-                          <td className="py-2 px-2.5 text-center text-slate-500">{idx + 1}</td>
-                          <td className="py-2 px-2.5 whitespace-nowrap font-mono text-slate-700">
-                            {format(new Date(t.transactionDate), "yyyy-MM-dd")}
-                          </td>
-                          {!thaiAccountingReport.isSingleCustodian && (
-                            <td className="py-2 px-2.5 font-medium text-slate-900 whitespace-nowrap">
-                              {(t.holderName || "").trim().split(/\s+/)[0] || t.holderName}
+                    </div>
+                    <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 tabular-nums">
+                      ฿{budgetLimit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                    <span className="text-xs text-slate-500">
+                      {singleHolderSummary
+                        ? "ปรับแก้งบประมาณของกระเป๋านี้ได้ตลอดเวลา"
+                        : `รวมงบประมาณทุกกระเป๋า (${holderSummaries.length} ใบ)`}
+                    </span>
+                  </div>
+
+                  {/* Card 2: Total Spent in Period */}
+                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-white flex flex-col justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-600">
+                      Total Spent (ยอดใช้จ่ายจริง)
+                    </span>
+                    <div className="text-2xl sm:text-3xl font-extrabold text-rose-600 tabular-nums">
+                      -฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                    <span className="text-xs text-slate-500">
+                      {thaiAccountingReport.expenseItems.length} รายการใบเสร็จในงวดนี้
+                    </span>
+                  </div>
+
+                  {/* Card 3: Current Cash Balance */}
+                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-white flex flex-col justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-600">
+                      Current Balance (เงินสดคงเหลือ)
+                    </span>
+                    <div
+                      className={`text-2xl sm:text-3xl font-extrabold tabular-nums ${
+                        netBalance < 0 ? "text-rose-600" : "text-emerald-600"
+                      }`}
+                    >
+                      ฿{netBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                    <span className="text-xs text-slate-500">
+                      คงเหลือ {remainingPct}% ของวงเงินที่ตั้งไว้
+                    </span>
+                  </div>
+
+                  {/* Card 4: Auto-Calculated Top-Up Needed (Indigo Hero) */}
+                  <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-500/15 flex flex-col justify-between gap-2">
+                    <span className="text-sm font-semibold text-indigo-100">
+                      Auto Top-Up Needed (ยอดที่ต้องเติมคืน)
+                    </span>
+                    <div className="text-2xl sm:text-3xl font-extrabold text-white tabular-nums">
+                      ฿{autoTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                    <span className="text-xs text-indigo-100">
+                      {autoTopupNeeded > 0
+                        ? `คำนวณอัตโนมัติ: งบ ฿${budgetLimit.toLocaleString()} − คงเหลือ ฿${netBalance.toLocaleString()}`
+                        : "ยอดเงินสดเต็มวงเงินแล้ว"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Budget Utilization Progress Bar */}
+                <div className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/70 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                    <span className="font-bold text-slate-800">
+                      Budget Utilization (สัดส่วนการใช้งบประมาณ)
+                    </span>
+                    <span className="text-slate-600 font-medium">
+                      ใช้ไป <strong className="text-rose-600">{usedPct}%</strong> • คงเหลือ{" "}
+                      <strong className="text-emerald-600">{remainingPct}%</strong>
+                    </span>
+                  </div>
+                  <div className="w-full h-3 bg-slate-200/80 rounded-full overflow-hidden flex">
+                    <div
+                      className="h-full bg-gradient-to-r from-indigo-500 to-blue-500 transition-all duration-300"
+                      style={{ width: `${remainingPct}%` }}
+                      title={`Remaining: ${remainingPct}%`}
+                    />
+                    <div
+                      className="h-full bg-rose-400/80 transition-all duration-300"
+                      style={{ width: `${usedPct}%` }}
+                      title={`Used / To Top-Up: ${usedPct}%`}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <span>
+                      จำนวนเงินค่าใช้จ่ายตัวอักษร: <strong className="text-slate-800 italic">{thaiAccountingReport.thaiBahtTotalText}</strong>
+                    </span>
+                    {!singleHolderSummary && (
+                      <span className="text-indigo-600 font-medium">
+                        คลิกเลือกกระเป๋าด้านบนเพื่อปรับงบประมาณและออกใบขอเติมเงินรายบุคคล
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Section 1: Visual Category Breakdown & Pivot Summary */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-base font-extrabold text-slate-900">
+                      1. Spending Breakdown by Category (สรุปค่าใช้จ่ายแยกตามหมวดหมู่)
+                    </h3>
+                    <span className="text-sm font-semibold text-slate-500">
+                      {thaiAccountingReport.pivotRows.length} หมวดหมู่
+                    </span>
+                  </div>
+
+                  {thaiAccountingReport.pivotRows.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {thaiAccountingReport.pivotRows.map((r) => {
+                        const pct = totalSpent > 0 ? Math.round((r.rowTotal / totalSpent) * 100) : 0;
+                        return (
+                          <div
+                            key={r.category}
+                            className="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-sm">
+                              <span className="font-semibold text-slate-800 truncate">{r.category}</span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
+                                  {pct}%
+                                </span>
+                                <span className="font-mono font-bold text-slate-900">
+                                  ฿{r.rowTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-blue-500"
+                                style={{ width: `${Math.max(pct, 3)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Summary Matrix Table (includes Budget, Spent, Remaining & Auto Top-Up per Custodian) */}
+                  <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                          <th className="py-3.5 px-4">หมวดหมู่ (Category)</th>
+                          {!thaiAccountingReport.isSingleCustodian &&
+                            thaiAccountingReport.custodians.map((c, idx) => (
+                              <th key={c.holderId} className="py-3.5 px-3 text-right whitespace-nowrap">
+                                {idx + 1}. {c.shortName}
+                              </th>
+                            ))}
+                          <th className="py-3.5 px-4 text-right bg-indigo-50/50 text-indigo-900 whitespace-nowrap">
+                            {thaiAccountingReport.isSingleCustodian ? "รวม (บาท)" : "รวมทั้งหมด (บาท)"}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {thaiAccountingReport.pivotRows.length > 0 ? (
+                          thaiAccountingReport.pivotRows.map((r) => (
+                            <tr key={r.category} className="hover:bg-slate-50/70">
+                              <td className="py-3 px-4 font-semibold text-slate-900">{r.category}</td>
+                              {!thaiAccountingReport.isSingleCustodian &&
+                                thaiAccountingReport.custodians.map((c) => {
+                                  const val = r.byHolder[c.holderId] || 0;
+                                  return (
+                                    <td
+                                      key={c.holderId}
+                                      className="py-3 px-3 text-right font-mono text-slate-700 whitespace-nowrap"
+                                    >
+                                      {val > 0
+                                        ? `฿${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                        : "–"}
+                                    </td>
+                                  );
+                                })}
+                              <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 bg-slate-50/60 whitespace-nowrap">
+                                ฿{r.rowTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          ))
+                        ) : (
+                          <tr>
+                            <td
+                              colSpan={thaiAccountingReport.isSingleCustodian ? 2 : thaiAccountingReport.custodians.length + 2}
+                              className="py-8 text-center text-slate-400"
+                            >
+                              ไม่มีข้อมูลค่าใช้จ่ายในช่วงเวลานี้
                             </td>
-                          )}
-                          <td className="py-2 px-2.5 text-slate-800">
-                            {thaiAccountingReport.formatCategoryLabel(t)}
-                          </td>
-                          <td className="py-2 px-2.5 text-slate-700">{t.description || "–"}</td>
-                          <td className="py-2 px-2.5 text-slate-600">{t.vendorName || "–"}</td>
-                          <td className="py-2 px-2.5 font-mono text-slate-600 whitespace-nowrap">
-                            {t.invoiceNo || t.txNumber || "–"}
-                          </td>
-                          <td className="py-2 px-2.5 text-right font-mono font-semibold text-slate-900 whitespace-nowrap">
-                            ฿{Number(t.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </tr>
+                        )}
+
+                        <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                          <td className="py-3 px-4">รวมยอดใช้จ่ายในงวดนี้ (Total Spent)</td>
+                          {!thaiAccountingReport.isSingleCustodian &&
+                            thaiAccountingReport.custodians.map((c) => (
+                              <td key={c.holderId} className="py-3 px-3 text-right font-mono text-rose-600 whitespace-nowrap">
+                                ฿{c.periodExpense.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            ))}
+                          <td className="py-3 px-4 text-right font-mono font-extrabold text-rose-700 bg-rose-50/60 whitespace-nowrap">
+                            ฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
                         </tr>
-                      ))
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={thaiAccountingReport.isSingleCustodian ? 7 : 8}
-                          className="py-6 text-center text-slate-400"
-                        >
-                          ไม่มีรายการค่าใช้จ่ายในงวดที่เลือก
-                        </td>
-                      </tr>
-                    )}
-                    <tr className="bg-slate-50 border-t border-slate-300 font-bold text-slate-900">
-                      <td
-                        colSpan={thaiAccountingReport.isSingleCustodian ? 6 : 7}
-                        className="py-2.5 px-2.5 text-right"
-                      >
-                        รวมจ่ายค่าใช้จ่าย:
-                      </td>
-                      <td className="py-2.5 px-2.5 text-right font-mono font-extrabold whitespace-nowrap">
-                        ฿{thaiAccountingReport.totalExpenseInPeriod.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                    <tr className="bg-white text-slate-600">
-                      <td
-                        colSpan={thaiAccountingReport.isSingleCustodian ? 4 : 5}
-                        className="py-2 px-2.5 text-right text-[11px]"
-                      >
-                        จำนวนเงินตัวอักษร:
-                      </td>
-                      <td
-                        colSpan={3}
-                        className="py-2 px-2.5 text-right font-bold italic text-slate-900 text-[11px] whitespace-nowrap"
-                      >
-                        {thaiAccountingReport.thaiBahtTotalText}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
 
-            {/* Section 2: Pivot Matrix (Category x Custodian) */}
-            <div className="space-y-2">
-              <h3 className="text-xs font-extrabold text-slate-900">
-                {thaiAccountingReport.isSingleCustodian
-                  ? "• 2. ตารางสรุปยอดค่าใช้จ่ายตามหมวดหมู่"
-                  : "• 2. ตารางสรุปยอดค่าใช้จ่าย (หมวดหมู่ค่าใช้จ่าย X ผู้รับผิดชอบ)"}
-              </h3>
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table
-                  className={`w-full text-left border-collapse ${
-                    thaiAccountingReport.custodians.length >= 6 ? "text-[11px]" : "text-xs"
-                  }`}
-                >
-                  <thead>
-                    <tr className="bg-slate-100 border-b border-slate-300 font-bold text-slate-800">
-                      <th className="py-2.5 px-3">หมวดหมู่</th>
-                      {!thaiAccountingReport.isSingleCustodian &&
-                        thaiAccountingReport.custodians.map((c, idx) => (
-                          <th key={c.holderId} className="py-2.5 px-2.5 text-right whitespace-nowrap">
-                            {idx + 1}. {c.shortName} (บาท)
-                          </th>
-                        ))}
-                      <th className="py-2.5 px-3 text-right bg-slate-200/70 whitespace-nowrap">
-                        {thaiAccountingReport.isSingleCustodian ? "รวม (บาท)" : "รวมทุกรายคน (บาท)"}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {thaiAccountingReport.pivotRows.length > 0 ? (
-                      thaiAccountingReport.pivotRows.map((r) => (
-                        <tr key={r.category} className="hover:bg-slate-50/70">
-                          <td className="py-2 px-3 font-medium text-slate-900">{r.category}</td>
+                        <tr className="bg-emerald-50/60 border-t border-emerald-200/70 font-bold">
+                          <td className="py-3 px-4 text-emerald-900">เงินสดคงเหลือสุทธิ (Current Balance)</td>
+                          {!thaiAccountingReport.isSingleCustodian &&
+                            thaiAccountingReport.custodians.map((c) => (
+                              <td
+                                key={c.holderId}
+                                className={`py-3 px-3 text-right font-mono whitespace-nowrap ${
+                                  c.currentBalance < 0 ? "text-rose-700" : "text-emerald-800"
+                                }`}
+                              >
+                                ฿{c.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            ))}
+                          <td
+                            className={`py-3 px-4 text-right font-mono font-extrabold bg-emerald-100/70 whitespace-nowrap ${
+                              netBalance < 0 ? "text-rose-700" : "text-emerald-900"
+                            }`}
+                          >
+                            ฿{netBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+
+                        <tr className="bg-indigo-50/80 border-t border-indigo-200 font-extrabold">
+                          <td className="py-3.5 px-4 text-indigo-950">
+                            ยอดที่บริษัทต้องเติมคืนให้เต็มงบ (Auto Top-Up to Budget)
+                          </td>
                           {!thaiAccountingReport.isSingleCustodian &&
                             thaiAccountingReport.custodians.map((c) => {
-                              const val = r.byHolder[c.holderId] || 0;
+                              const holderSumm = holderSummaries.find((h) => h.holderId === c.holderId);
+                              const cLimit = getHolderLimit(c.holderId, holderSumm?.isAccounting || false);
+                              const cTopup = Math.max(0, Math.round((cLimit - c.currentBalance) * 100) / 100);
                               return (
-                                <td
-                                  key={c.holderId}
-                                  className="py-2 px-2.5 text-right font-mono text-slate-700 whitespace-nowrap"
-                                >
-                                  {val > 0
-                                    ? `฿${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                    : "-"}
+                                <td key={c.holderId} className="py-3.5 px-3 text-right font-mono text-indigo-700 whitespace-nowrap">
+                                  ฿{cTopup.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                 </td>
                               );
                             })}
-                          <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 bg-slate-50 whitespace-nowrap">
-                            ฿{r.rowTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          <td className="py-3.5 px-4 text-right font-mono text-base text-indigo-900 bg-indigo-100/90 whitespace-nowrap">
+                            ฿{autoTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
                         </tr>
-                      ))
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={thaiAccountingReport.isSingleCustodian ? 2 : thaiAccountingReport.custodians.length + 2}
-                          className="py-5 text-center text-slate-400"
-                        >
-                          ไม่มีข้อมูลค่าใช้จ่าย
-                        </td>
-                      </tr>
-                    )}
-                    <tr className="bg-slate-50 border-t border-slate-300 font-bold text-slate-900">
-                      <td className="py-2.5 px-3">รวมจ่ายค่าใช้จ่ายและรอเบิกจ่าย (บาท):</td>
-                      {!thaiAccountingReport.isSingleCustodian &&
-                        thaiAccountingReport.custodians.map((c) => (
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Section 2: Detailed Itemized Expense Breakdown */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-base font-extrabold text-slate-900">
+                      2. Itemized Expense Details (รายละเอียดค่าใช้จ่ายและหลักฐานใบเสร็จ)
+                    </h3>
+                    <span className="text-sm font-semibold text-slate-500">
+                      {thaiAccountingReport.expenseItems.length} รายการ
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                    <table className="w-full text-sm text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                          <th className="py-3.5 px-3 text-center w-12">#</th>
+                          <th className="py-3.5 px-3.5 whitespace-nowrap">วันที่</th>
+                          {!thaiAccountingReport.isSingleCustodian && (
+                            <th className="py-3.5 px-3.5 whitespace-nowrap">ผู้เบิก</th>
+                          )}
+                          <th className="py-3.5 px-3.5">รายละเอียด &amp; หมวดหมู่</th>
+                          <th className="py-3.5 px-3.5">ร้านค้า / เลขที่บิล</th>
+                          <th className="py-3.5 px-3.5 text-center">หลักฐาน</th>
+                          <th className="py-3.5 px-3.5 text-center">สถานะ</th>
+                          <th className="py-3.5 px-4 text-right whitespace-nowrap">จำนวนเงิน</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {thaiAccountingReport.expenseItems.length > 0 ? (
+                          thaiAccountingReport.expenseItems.map((t, idx) => {
+                            const files = [...(t.receiptUrls || []), ...(t.slipUrls || [])];
+                            return (
+                              <tr key={t.id} className="hover:bg-slate-50/70">
+                                <td className="py-3 px-3 text-center text-slate-400 font-mono">{idx + 1}</td>
+                                <td className="py-3 px-3.5 whitespace-nowrap font-medium text-slate-700">
+                                  {format(new Date(t.transactionDate), "dd MMM yyyy")}
+                                </td>
+                                {!thaiAccountingReport.isSingleCustodian && (
+                                  <td className="py-3 px-3.5 font-semibold text-slate-900 whitespace-nowrap">
+                                    {(t.holderName || "").trim().split(/\s+/)[0] || t.holderName}
+                                  </td>
+                                )}
+                                <td className="py-3 px-3.5 max-w-[320px]">
+                                  <div className="font-semibold text-slate-900">{t.description || "–"}</div>
+                                  <span className="inline-block mt-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-xs font-medium">
+                                    {thaiAccountingReport.formatCategoryLabel(t)}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-3.5 text-slate-600">
+                                  <div>{t.vendorName || "–"}</div>
+                                  <div className="text-xs font-mono text-slate-400">{t.invoiceNo || t.txNumber || ""}</div>
+                                </td>
+                                <td className="py-3 px-3.5 text-center whitespace-nowrap">
+                                  {files.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewTx(t)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-indigo-50 border border-slate-200 text-slate-700 hover:text-indigo-700 text-xs font-semibold cursor-pointer"
+                                    >
+                                      <Paperclip size={12} /> {files.length}
+                                    </button>
+                                  ) : (
+                                    <span className="text-xs text-slate-300">–</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3.5 text-center whitespace-nowrap">
+                                  {t.status === "APPROVED" ? (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold">
+                                      <CheckCircle2 size={12} /> Approved
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-xs font-semibold">
+                                      <Clock size={12} /> Pending
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                                  ฿{Number(t.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        ) : (
+                          <tr>
+                            <td
+                              colSpan={thaiAccountingReport.isSingleCustodian ? 7 : 8}
+                              className="py-10 text-center text-slate-400"
+                            >
+                              ไม่มีรายการค่าใช้จ่ายในงวดที่เลือก
+                            </td>
+                          </tr>
+                        )}
+                        <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
                           <td
-                            key={c.holderId}
-                            className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap"
+                            colSpan={thaiAccountingReport.isSingleCustodian ? 6 : 7}
+                            className="py-3.5 px-4 text-right"
                           >
-                            ฿{c.periodExpense.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            รวมค่าใช้จ่ายทั้งหมด (Total Expenses):
                           </td>
-                        ))}
-                      <td className="py-2.5 px-3 text-right font-mono font-extrabold bg-slate-200/70 whitespace-nowrap">
-                        ฿{thaiAccountingReport.totalExpenseInPeriod.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                    <tr className="bg-emerald-50/90 border-t border-emerald-200 font-bold">
-                      <td className="py-2.5 px-3 text-emerald-900">เงินสดคงเหลือสุทธิ (บาท):</td>
-                      {!thaiAccountingReport.isSingleCustodian &&
-                        thaiAccountingReport.custodians.map((c) => (
-                          <td
-                            key={c.holderId}
-                            className={`py-2.5 px-2.5 text-right font-mono whitespace-nowrap ${
-                              c.currentBalance < 0 ? "text-rose-700" : "text-emerald-800"
-                            }`}
-                          >
-                            ฿{c.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          <td className="py-3.5 px-4 text-right font-mono font-extrabold text-base whitespace-nowrap">
+                            ฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
-                        ))}
-                      <td
-                        className={`py-2.5 px-3 text-right font-mono font-extrabold bg-emerald-100/90 whitespace-nowrap ${
-                          thaiAccountingReport.totalNetCashBalance < 0
-                            ? "text-rose-700"
-                            : "text-emerald-900"
-                        }`}
-                      >
-                        ฿{thaiAccountingReport.totalNetCashBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Section 3: Modern Executive Approval & Signature Block */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+                  {[
+                    { title: "ผู้จัดทำรายงาน", subtitle: "Prepared by" },
+                    { title: "ผู้ตรวจสอบบัญชี", subtitle: "Verified by Accounting" },
+                    { title: "ผู้อนุมัติเติมเงิน", subtitle: "Approved by Management" },
+                  ].map((sig) => (
+                    <div
+                      key={sig.title}
+                      className="border border-slate-200 bg-slate-50/50 rounded-2xl p-4 text-center space-y-2"
+                    >
+                      <div>
+                        <div className="text-sm font-bold text-slate-900">{sig.title}</div>
+                        <div className="text-xs text-slate-400">{sig.subtitle}</div>
+                      </div>
+                      <div className="border-b border-dashed border-slate-300 h-10 w-4/5 mx-auto" />
+                      <div className="text-xs text-slate-500">วันที่ ____ / ____ / ________</div>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
-
-            {/* Signature Footer Preview */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
-              {["ผู้จัดทำรายงาน", "ผู้ตรวจสอบบัญชี", "ผู้อนุมัติ"].map((roleTitle) => (
-                <div
-                  key={roleTitle}
-                  className="border border-dashed border-slate-300 rounded-xl p-3 text-center text-xs text-slate-700"
-                >
-                  <div className="font-semibold">{roleTitle}</div>
-                  <div className="border-b border-slate-400 h-7 w-4/5 mx-auto mb-1.5" />
-                  <div className="text-[11px] text-slate-500">วันที่ ____ / ____ / ________</div>
-                </div>
-              ))}
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ── TAB 4: FUEL & VEHICLE SUMMARY + GRAPHS (สรุปค่าน้ำมันตามทะเบียนรถ) ── */}
-      {activeViewTab === "fuel" && (
+      {canViewFuelTab && activeViewTab === "fuel" && (
         <div className="space-y-4">
           {/* Header & Mode Toggle */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -4396,511 +4616,1188 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         </div>
       )}
 
-      {/* ── TAB 1 (DEFAULT): STREAMLINED TRANSACTIONS LEDGER ─────────────────── */}
-      {activeViewTab === "ledger" && (
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-          {/* Active Wallet Context Banner */}
-          {canApproveOrTopUp && holderFilter !== "ALL" && (() => {
-            const activeHolder = holderSummaries.find((h) => h.holderId === holderFilter);
-            if (!activeHolder) return null;
-            const limit = getHolderLimit(activeHolder.holderId, activeHolder.isAccounting);
-            return (
-              <div className="px-4 py-2.5 bg-indigo-50/80 border-b border-indigo-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-bold text-[10.5px]">
-                    กำลังดูเฉพาะกระเป๋า
-                  </span>
-                  <strong className="text-indigo-950 font-extrabold text-sm">
-                    {activeHolder.holderName}
-                  </strong>
-                  <span className="text-indigo-700 font-medium">
-                    ({activeHolder.isAccounting ? "Accounting" : "Store"} • {getBranchDisplayName(activeHolder.branchId)})
-                  </span>
-                  <span className="text-slate-600">
-                    • คงเหลือ <strong className="font-mono text-emerald-700">฿{activeHolder.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong> / วงเงิน <strong className="font-mono">฿{limit.toLocaleString()}</strong>
-                  </span>
+      {/* ── TAB 1 (DEFAULT): TWO-COLUMN WALLETS SIDEBAR + TRANSACTIONS LEDGER ── */}
+      {activeViewTab === "ledger" && (() => {
+        const now = new Date();
+        const todayStr = format(now, "yyyy-MM-dd");
+        const thisMonthStart = format(new Date(now.getFullYear(), now.getMonth(), 1), "yyyy-MM-dd");
+        const thisMonthEnd = format(new Date(now.getFullYear(), now.getMonth() + 1, 0), "yyyy-MM-dd");
+        const lastMonthStart = format(new Date(now.getFullYear(), now.getMonth() - 1, 1), "yyyy-MM-dd");
+        const lastMonthEnd = format(new Date(now.getFullYear(), now.getMonth(), 0), "yyyy-MM-dd");
+
+        const dateLabel = (() => {
+          if (!dateFrom && !dateTo) return "All dates";
+          if (dateFrom === todayStr && dateTo === todayStr) return "Today";
+          if (dateFrom && dateTo) {
+            const fromD = new Date(dateFrom + "T00:00:00");
+            const toD = new Date(dateTo + "T00:00:00");
+            if (
+              !Number.isNaN(fromD.getTime()) &&
+              !Number.isNaN(toD.getTime()) &&
+              fromD.getDate() === 1 &&
+              fromD.getMonth() === toD.getMonth() &&
+              fromD.getFullYear() === toD.getFullYear()
+            ) {
+              const lastDayOfMonth = new Date(fromD.getFullYear(), fromD.getMonth() + 1, 0).getDate();
+              if (toD.getDate() === lastDayOfMonth) {
+                return format(fromD, "MMMM yyyy");
+              }
+            }
+          }
+          return `${dateFrom || "..."} – ${dateTo || "..."}`;
+        })();
+
+        const activeFilterCount =
+          (typeFilter !== "ALL" ? 1 : 0) +
+          (statusFilter !== "ALL" ? 1 : 0) +
+          (branchFilter !== "ALL" ? 1 : 0) +
+          (categoryFilter !== "ALL" ? 1 : 0);
+
+        const hasAnyFilter =
+          holderFilter !== "ALL" ||
+          branchFilter !== "ALL" ||
+          categoryFilter !== "ALL" ||
+          statusFilter !== "ALL" ||
+          typeFilter !== "ALL" ||
+          dateFrom !== "" ||
+          dateTo !== "" ||
+          searchQuery.trim() !== "";
+
+        const resetAllFilters = () => {
+          setHolderFilter("ALL");
+          setClaimsHolderFilter("ALL");
+          setBranchFilter("ALL");
+          setCategoryFilter("ALL");
+          setStatusFilter("ALL");
+          setTypeFilter("ALL");
+          setDateFrom("");
+          setDateTo("");
+          setSearchQuery("");
+        };
+
+        const activeHolder = holderFilter !== "ALL" ? holderSummaries.find((h) => h.holderId === holderFilter) : null;
+
+        return (
+          <div className="flex flex-col lg:flex-row lg:items-stretch gap-4 w-full min-w-0">
+            {/* ── LEFT SIDEBAR: WALLETS (เลือกกระเป๋าเงินสดย่อย) ── */}
+            {canApproveOrTopUp && holderSummaries.length > 0 && (() => {
+              const sidebarBudget = activeHolder
+                ? getHolderLimit(activeHolder.holderId, activeHolder.isAccounting)
+                : dashboardDetails.totalLimitAll;
+              const sidebarBalance = activeHolder
+                ? activeHolder.currentBalance
+                : dashboardDetails.totalWalletBalanceAll;
+              const sidebarTopupNeeded = Math.max(0, Math.round((sidebarBudget - sidebarBalance) * 100) / 100);
+              const sidebarRemainPct = sidebarBudget > 0 ? Math.min(100, Math.max(0, Math.round((sidebarBalance / sidebarBudget) * 100))) : 0;
+
+              return (
+                <aside className="w-full lg:w-[260px] xl:w-[285px] shrink-0 bg-white rounded-2xl border border-slate-200/80 shadow-2xs p-4 flex flex-col justify-between lg:min-h-[560px]">
+                  <div>
+                    <div className="mb-3.5 px-1 flex items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-lg font-extrabold text-slate-900 tracking-tight leading-tight">
+                          Wallets
+                        </h2>
+                        <p className="text-[13px] text-slate-400 mt-0.5">
+                          เลือกกระเป๋าเงินสดย่อย
+                        </p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-xs font-bold">
+                        {holderSummaries.length}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2">
+                      {/* All Wallets Row */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHolderFilter("ALL");
+                          setClaimsHolderFilter("ALL");
+                          setBranchFilter("ALL");
+                        }}
+                        className={`w-full px-3.5 py-3 rounded-xl text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+                          holderFilter === "ALL"
+                            ? "bg-indigo-600 text-white shadow-sm shadow-indigo-500/20"
+                            : "bg-slate-50/70 text-slate-700 hover:bg-indigo-50/60"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Wallet
+                            size={18}
+                            className={holderFilter === "ALL" ? "text-indigo-100 shrink-0" : "text-slate-400 shrink-0"}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[15px] font-bold truncate leading-tight">All wallets</div>
+                            <div className={`text-xs mt-0.5 ${holderFilter === "ALL" ? "text-indigo-100" : "text-slate-400"}`}>
+                              ทุกกระเป๋า ({holderSummaries.length} ใบ)
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* Individual Custodian Wallet Rows (Responsive Grid on Tablet/Mobile, Stack on Desktop) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-1.5 pt-1">
+                        {holderSummaries.map((h) => {
+                          const isSelected = holderFilter === h.holderId;
+                          const hLimit = getHolderLimit(h.holderId, h.isAccounting);
+                          const hFillPct = hLimit > 0 ? Math.min(100, Math.max(0, Math.round((h.currentBalance / hLimit) * 100))) : 0;
+                          return (
+                            <button
+                              key={h.holderId}
+                              type="button"
+                              onClick={() => {
+                                const nextHolder = isSelected ? "ALL" : h.holderId;
+                                setHolderFilter(nextHolder);
+                                setClaimsHolderFilter(nextHolder);
+                                setBranchFilter("ALL");
+                              }}
+                              className={`w-full px-3 py-3 text-left transition-all rounded-xl border cursor-pointer space-y-2 ${
+                                isSelected
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-sm shadow-indigo-500/20"
+                                  : "bg-white hover:bg-indigo-50/40 text-slate-800 border-slate-100 hover:border-indigo-200/70"
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-start gap-2.5 min-w-0">
+                                  <User
+                                    size={16}
+                                    className={`mt-0.5 shrink-0 ${isSelected ? "text-indigo-100" : "text-slate-400"}`}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-semibold leading-snug break-words">
+                                      {h.holderName}
+                                    </div>
+                                    <div className={`text-[11px] mt-0.5 ${isSelected ? "text-indigo-100" : "text-slate-400"}`}>
+                                      Budget ฿{hLimit.toLocaleString()}
+                                      {h.pendingCount > 0 && (
+                                        <span className={`ml-1.5 font-semibold ${isSelected ? "text-amber-200" : "text-amber-600"}`}>
+                                          • {h.pendingCount} pending
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-sm font-bold tabular-nums shrink-0 ${
+                                    isSelected
+                                      ? "text-white"
+                                      : h.currentBalance < 0
+                                        ? "text-rose-600"
+                                        : "text-slate-900"
+                                  }`}
+                                >
+                                  ฿{h.currentBalance.toLocaleString(undefined, {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </span>
+                              </div>
+                              <div className={`w-full h-1.5 rounded-full overflow-hidden ${isSelected ? "bg-white/20" : "bg-slate-100"}`}>
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    isSelected
+                                      ? "bg-white"
+                                      : hFillPct < 25
+                                        ? "bg-amber-500"
+                                        : "bg-indigo-500"
+                                  }`}
+                                  style={{ width: `${Math.max(hFillPct, h.currentBalance > 0 ? 5 : 0)}%` }}
+                                />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bottom Anchored Budget Summary & Quick Actions (Fills sidebar cleanly) */}
+                  <div className="mt-5 pt-4 border-t border-slate-100 space-y-3">
+                    <div className="p-3.5 rounded-xl bg-slate-50/90 border border-slate-200/70 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-600 truncate">
+                          {activeHolder ? activeHolder.holderName : "All Wallets Summary"}
+                        </span>
+                        {activeHolder && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenBudgetModal({
+                                holderId: activeHolder.holderId,
+                                holderName: activeHolder.holderName,
+                                currentLimit: sidebarBudget,
+                                currentBalance: activeHolder.currentBalance,
+                              })
+                            }
+                            className="text-xs font-bold text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            <Edit2 size={11} /> Budget
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="space-y-1 text-xs">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span>Budget limit</span>
+                          <span className="font-mono font-bold text-slate-800">฿{sidebarBudget.toLocaleString()}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span>Auto top-up needed</span>
+                          <span className="font-mono font-extrabold text-indigo-700">
+                            ฿{sidebarTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="w-full h-2 bg-slate-200/80 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-blue-500 transition-all"
+                          style={{ width: `${sidebarRemainPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveViewTab("report")}
+                        className="h-9 px-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white border border-indigo-200 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Report &amp; Top-up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenCreateModal(
+                            "TOPUP",
+                            activeHolder
+                              ? { id: activeHolder.holderId, name: activeHolder.holderName, branchId: activeHolder.branchId }
+                              : {
+                                  id: currentUser?.id || holderSummaries[0]?.holderId || "",
+                                  name: currentUser?.name || holderSummaries[0]?.holderName || "Custodian",
+                                  branchId: currentUser?.branchId || holderSummaries[0]?.branchId || "HQ",
+                                }
+                          )
+                        }
+                        className="h-9 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                      >
+                        <Plus size={13} /> Top up
+                      </button>
+                    </div>
+                  </div>
+                </aside>
+              );
+            })()}
+
+            {/* ── RIGHT MAIN PANEL: TRANSACTIONS TABLE ── */}
+            <div className="flex-1 min-w-0 w-full bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-visible">
+              {/* Top Header & Single-Row Toolbar */}
+              <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
+                      Transactions
+                    </h2>
+                    <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-xs font-bold tabular-nums">
+                      {filteredTransactions.length}
+                    </span>
+                  </div>
+                  <p className="text-[13px] text-slate-400 mt-0.5">
+                    รายการเดินบัญชี
+                  </p>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleOpenCreateModal(
-                        "EXPENSE",
-                        { id: activeHolder.holderId, name: activeHolder.holderName, branchId: activeHolder.branchId },
-                        "EXPENSE_DOC"
-                      )
-                    }
-                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-bold text-[11px] cursor-pointer"
-                  >
-                    + เบิกจ่ายในชื่อ {activeHolder.holderName}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHolderFilter("ALL");
-                      setBranchFilter("ALL");
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
-                  >
-                    แสดงทุกกระเป๋า (Show All Wallets)
-                  </button>
+
+                {/* Toolbar Controls: Month/Date Dropdown, Search, Filters, Export */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Date / Month Selector Popover */}
+                  <div className="relative" ref={dateMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setDateMenuOpen((prev) => !prev)}
+                      className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Calendar size={14} className="text-slate-400" />
+                      <span>{dateLabel}</span>
+                      <ChevronDown size={13} className={`text-slate-400 transition-transform ${dateMenuOpen ? "rotate-180" : ""}`} />
+                    </button>
+
+                    {dateMenuOpen && (
+                      <div className="absolute right-0 sm:left-0 mt-1.5 w-64 rounded-2xl bg-white border border-slate-200 shadow-lg p-3 z-50 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {[
+                            { label: "All dates", from: "", to: "" },
+                            { label: "Today", from: todayStr, to: todayStr },
+                            { label: "This month", from: thisMonthStart, to: thisMonthEnd },
+                            { label: "Last month", from: lastMonthStart, to: lastMonthEnd },
+                          ].map((preset) => {
+                            const active = dateFrom === preset.from && dateTo === preset.to;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => {
+                                  setDateFrom(preset.from);
+                                  setDateTo(preset.to);
+                                  setDateMenuOpen(false);
+                                }}
+                                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold text-left transition-colors cursor-pointer ${
+                                  active
+                                    ? "bg-indigo-600 text-white"
+                                    : "bg-slate-50 hover:bg-indigo-50/50 text-slate-700"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                          <span className="text-[11px] font-semibold text-slate-400 block">Custom range</span>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="date"
+                              value={dateFrom}
+                              onChange={(e) => setDateFrom(e.target.value)}
+                              className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
+                              title="From Date"
+                            />
+                            <span className="text-slate-400 text-xs">–</span>
+                            <Input
+                              type="date"
+                              value={dateTo}
+                              onChange={(e) => setDateTo(e.target.value)}
+                              className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
+                              title="To Date"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Search Input */}
+                  <div className="relative w-full sm:w-44 xl:w-52">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <Input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search description, vendor, ref..."
+                      className="h-9 pl-8.5 pr-7 text-xs rounded-xl border-slate-200 bg-white placeholder:text-slate-400"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery("")}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Filters Popover Button */}
+                  <div className="relative" ref={filterMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setFilterMenuOpen((prev) => !prev)}
+                      className={`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                        activeFilterCount > 0
+                          ? "border-indigo-600 bg-indigo-600 text-white"
+                          : "border-slate-200 bg-white hover:bg-indigo-50/40 hover:border-indigo-200 text-slate-700"
+                      }`}
+                    >
+                      <Filter size={13.5} className={activeFilterCount > 0 ? "text-slate-200" : "text-slate-500"} />
+                      <span>Filters</span>
+                      {activeFilterCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-white text-[10px] font-bold">
+                          {activeFilterCount}
+                        </span>
+                      )}
+                      <ChevronDown size={13} className={`transition-transform ${filterMenuOpen ? "rotate-180" : ""} ${activeFilterCount > 0 ? "text-slate-300" : "text-slate-400"}`} />
+                    </button>
+
+                    {filterMenuOpen && (
+                      <div className="absolute right-0 mt-1.5 w-72 rounded-2xl bg-white border border-slate-200 shadow-xl p-4 z-50 space-y-3.5 text-xs">
+                        <div>
+                          <label className="text-[11px] font-semibold text-slate-500 block mb-1.5">Transaction Type</label>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {[
+                              { id: "ALL", label: "All", count: filteredTransactions.length },
+                              { id: "EXPENSE", label: "Expenses", count: dashboardDetails.expenseTxCount },
+                              { id: "TOPUP", label: "Top-ups", count: dashboardDetails.topupTxCount },
+                              { id: "TRANSFER_OUT", label: "Transfers", count: dashboardDetails.transferTxCount },
+                            ].map((tab) => (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => setTypeFilter(tab.id)}
+                                className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                                  typeFilter === tab.id
+                                    ? "bg-indigo-600 text-white"
+                                    : "bg-slate-50 hover:bg-indigo-50/50 text-slate-700"
+                                }`}
+                              >
+                                <span>{tab.label}</span>
+                                <span className={`text-[10px] tabular-nums ${typeFilter === tab.id ? "text-slate-300" : "text-slate-400"}`}>
+                                  {tab.count}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] font-semibold text-slate-500 block mb-1">Status</label>
+                          <select
+                            value={statusFilter}
+                            onChange={(e) => setStatusFilter(e.target.value)}
+                            className="w-full h-9 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer"
+                          >
+                            <option value="ALL">All Status</option>
+                            <option value="PENDING">Pending ({kpiStats.pendingCount})</option>
+                            <option value="APPROVED">Approved</option>
+                            <option value="REJECTED">Rejected</option>
+                            <option value="VOID">Void</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] font-semibold text-slate-500 block mb-1">Category</label>
+                          <select
+                            value={categoryFilter}
+                            onChange={(e) => setCategoryFilter(e.target.value)}
+                            className="w-full h-9 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer"
+                          >
+                            <option value="ALL">All Categories</option>
+                            {categories.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {canApproveOrTopUp && (
+                          <div>
+                            <label className="text-[11px] font-semibold text-slate-500 block mb-1">Branch</label>
+                            <select
+                              value={branchFilter}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setBranchFilter(val);
+                                if (val !== "ALL" && holderFilter !== "ALL") {
+                                  const curH = holderSummaries.find((h) => h.holderId === holderFilter);
+                                  if (curH && (curH.branchId || "HQ") !== val) {
+                                    setHolderFilter("ALL");
+                                  }
+                                }
+                              }}
+                              className="w-full h-9 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer"
+                            >
+                              <option value="ALL">All Branches</option>
+                              <option value="HQ">Head Quarter</option>
+                              {shops.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTypeFilter("ALL");
+                              setStatusFilter("ALL");
+                              setCategoryFilter("ALL");
+                              setBranchFilter("ALL");
+                            }}
+                            className="text-xs font-semibold text-rose-600 hover:text-rose-700 cursor-pointer"
+                          >
+                            Reset filters
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFilterMenuOpen(false)}
+                            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Done
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Export Dropdown */}
+                  {canApproveOrTopUp && (
+                    <div className="relative shrink-0" ref={exportMenuRef}>
+                      <button
+                        type="button"
+                        onClick={() => setExportMenuOpen((prev) => !prev)}
+                        className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Download size={13.5} className="text-slate-500" />
+                        <span>Export</span>
+                        <ChevronDown size={13} className={`text-slate-400 transition-transform ${exportMenuOpen ? "rotate-180" : ""}`} />
+                      </button>
+
+                      {exportMenuOpen && (
+                        <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-white border border-slate-200 shadow-lg py-1.5 z-50 text-xs">
+                          <button
+                            type="button"
+                            onClick={handleExportCsv}
+                            className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
+                          >
+                            <FileText size={14} className="text-emerald-600 shrink-0" />
+                            <span>Export Excel (.csv)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleExportPdf}
+                            className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
+                          >
+                            <FileText size={14} className="text-rose-600 shrink-0" />
+                            <span>Print / PDF Report</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Active Wallet / Filter Context Strip (Only visible when a specific wallet or filter is active) */}
+              {(activeHolder || activeFilterCount > 0) && (
+                <div className="px-4 sm:px-5 py-2.5 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {activeHolder && (
+                      <>
+                        <span className="font-bold text-slate-900 text-sm">{activeHolder.holderName}</span>
+                        <span className="text-slate-400">•</span>
+                        <span className="text-slate-500 text-xs">
+                          {activeHolder.isAccounting ? "Accounting" : "Store"} ({getBranchDisplayName(activeHolder.branchId)})
+                        </span>
+                        <span className="text-slate-400">•</span>
+                        <span className="text-slate-600 text-xs">
+                          Budget <strong className="tabular-nums text-slate-900">฿{getHolderLimit(activeHolder.holderId, activeHolder.isAccounting).toLocaleString()}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenBudgetModal({
+                              holderId: activeHolder.holderId,
+                              holderName: activeHolder.holderName,
+                              currentLimit: getHolderLimit(activeHolder.holderId, activeHolder.isAccounting),
+                              currentBalance: activeHolder.currentBalance,
+                            })
+                          }
+                          className="px-2 py-0.5 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit2 size={11} /> Edit Budget
+                        </button>
+                      </>
+                    )}
+                    {typeFilter !== "ALL" && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 font-medium">
+                        Type: {typeFilter}
+                        <button type="button" onClick={() => setTypeFilter("ALL")} className="text-slate-400 hover:text-slate-700 cursor-pointer"><X size={11} /></button>
+                      </span>
+                    )}
+                    {statusFilter !== "ALL" && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-medium">
+                        Status: {statusFilter}
+                        <button type="button" onClick={() => setStatusFilter("ALL")} className="text-amber-500 hover:text-amber-800 cursor-pointer"><X size={11} /></button>
+                      </span>
+                    )}
+                    {categoryFilter !== "ALL" && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 font-medium">
+                        {categoryFilter}
+                        <button type="button" onClick={() => setCategoryFilter("ALL")} className="text-slate-400 hover:text-slate-700 cursor-pointer"><X size={11} /></button>
+                      </span>
+                    )}
+                    {branchFilter !== "ALL" && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 font-medium">
+                        {getBranchDisplayName(branchFilter)}
+                        <button type="button" onClick={() => setBranchFilter("ALL")} className="text-slate-400 hover:text-slate-700 cursor-pointer"><X size={11} /></button>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {activeHolder && canApproveOrTopUp && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenCreateModal("TOPUP", {
+                              id: activeHolder.holderId,
+                              name: activeHolder.holderName,
+                              branchId: activeHolder.branchId,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 text-emerald-700 border border-slate-200 font-semibold text-[11px] cursor-pointer"
+                        >
+                          + Top up
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHolderFilter(activeHolder.holderId);
+                            setClaimsHolderFilter(activeHolder.holderId);
+                            setActiveViewTab("report");
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white border border-indigo-200 font-semibold text-xs cursor-pointer"
+                        >
+                          Report &amp; Top-up
+                        </button>
+                      </>
+                    )}
+                    {hasAnyFilter && (
+                      <button
+                        type="button"
+                        onClick={resetAllFilters}
+                        className="px-2.5 py-1 rounded-lg text-rose-600 hover:bg-rose-50 font-semibold text-[11px] cursor-pointer"
+                      >
+                        Clear all
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Clean 6-Column Transactions Table */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50/70 border-b border-slate-100 text-xs font-bold text-slate-600">
+                      <th className="py-3.5 px-4 sm:px-5">Date / Ref</th>
+                      <th className="py-3.5 px-4">Description &amp; Custodian</th>
+                      <th className="py-3.5 px-4 text-center">Receipts</th>
+                      <th className="py-3.5 px-4 text-right">Amount</th>
+                      <th className="py-3.5 px-4 text-right">Balance</th>
+                      <th className="py-3.5 px-4 sm:px-5 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {isLoading ? (
+                      <tr>
+                        <td colSpan={6} className="py-16 text-center text-slate-400">
+                          <Loader2 size={22} className="animate-spin mx-auto mb-2 text-slate-400" />
+                          <span>Loading transactions...</span>
+                        </td>
+                      </tr>
+                    ) : filteredTransactions.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-14 text-center text-slate-500 space-y-2.5">
+                          <div className="font-semibold text-slate-700">
+                            No transactions found for the selected filters
+                          </div>
+                          <div className="text-xs text-slate-400">
+                            ไม่พบรายการเดินบัญชีตามตัวกรองที่เลือก
+                          </div>
+                          {hasAnyFilter && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={resetAllFilters}
+                                className="mt-1 px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm shadow-indigo-500/20 cursor-pointer"
+                              >
+                                Reset filters ({transactions.length} total)
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredTransactions.map((tx) => {
+                        const isCredit = tx.direction === "CREDIT";
+                        const isRejectedOrVoid = tx.status === "REJECTED" || tx.status === "VOID";
+                        const allFiles = [...(tx.receiptUrls || []), ...(tx.slipUrls || [])];
+
+                        return (
+                          <tr
+                            key={tx.id}
+                            className={`hover:bg-slate-50/70 transition-colors ${
+                              isRejectedOrVoid ? "opacity-55 bg-slate-50/30" : ""
+                            }`}
+                          >
+                            {/* 1. Date / Ref */}
+                            <td className="py-3.5 px-4 sm:px-5 whitespace-nowrap align-top">
+                              <div className="font-bold text-slate-900 text-sm">
+                                {format(new Date(tx.transactionDate), "dd MMM yyyy, HH:mm")}
+                              </div>
+                              <div className="text-xs font-mono text-slate-400 mt-0.5">
+                                {tx.txNumber || tx.id.slice(0, 8)}
+                              </div>
+                            </td>
+
+                            {/* 2. Description & Custodian */}
+                            <td className="py-3.5 px-4 max-w-[360px] align-top">
+                              <div className="font-bold text-slate-900 text-[14.5px] leading-snug break-words">
+                                {tx.description}
+                              </div>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                                <span
+                                  className={`text-xs font-medium px-2 py-0.5 rounded-md ${
+                                    tx.type === "TRANSFER_OUT" || tx.type === "TRANSFER_IN"
+                                      ? "bg-indigo-50 text-indigo-700"
+                                      : isCredit
+                                        ? "bg-emerald-50 text-emerald-700"
+                                        : "bg-slate-100 text-slate-600"
+                                  }`}
+                                >
+                                  {tx.category}
+                                </span>
+                                {tx.vendorName && (
+                                  <span className="text-[11px] text-slate-500">
+                                    • {tx.vendorName}
+                                  </span>
+                                )}
+                                {tx.invoiceNo && (
+                                  <span className="text-[10.5px] font-mono text-slate-400">
+                                    #{tx.invoiceNo}
+                                  </span>
+                                )}
+                                {tx.vehiclePlate && (
+                                  <span className="text-[10.5px] font-medium bg-amber-50 text-amber-800 px-1.5 py-0.5 rounded-md">
+                                    {tx.vehiclePlate}
+                                  </span>
+                                )}
+                                {tx.replenishmentReportId && (() => {
+                                  const linkedRep = replenishmentReports.find((r) => r.id === tx.replenishmentReportId);
+                                  if (!linkedRep) return null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenReviewReportModal(linkedRep)}
+                                      className="text-[10.5px] font-mono font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 px-1.5 py-0.5 rounded-md cursor-pointer"
+                                      title="Included in Replenishment Report — click to view"
+                                    >
+                                      {linkedRep.reportNumber}
+                                    </button>
+                                  );
+                                })()}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!canApproveOrTopUp) return;
+                                  setHolderFilter(holderFilter === tx.holderId ? "ALL" : tx.holderId);
+                                  setBranchFilter("ALL");
+                                }}
+                                className={`text-[11.5px] text-slate-400 mt-1 block text-left ${
+                                  canApproveOrTopUp ? "hover:text-slate-700 hover:underline cursor-pointer" : ""
+                                }`}
+                              >
+                                {tx.holderName}
+                              </button>
+                              {tx.rejectReason && (
+                                <div className="text-[11px] text-rose-600 mt-1">
+                                  Reason: {tx.rejectReason.replace(/\s*\[Task:\s*[^\]]+\]/gi, "")}
+                                </div>
+                              )}
+                            </td>
+
+                            {/* 3. Receipts */}
+                            <td className="py-3.5 px-4 text-center whitespace-nowrap align-middle">
+                              {allFiles.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewTx(tx)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200/80 text-slate-700 text-[11.5px] font-medium transition-colors cursor-pointer"
+                                >
+                                  <Paperclip size={12} className="text-slate-400" />
+                                  <span>{allFiles.length} file{allFiles.length > 1 ? "s" : ""}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewTx(tx)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-[11px] font-medium cursor-pointer"
+                                  title="Click to attach or paste receipt/slip via Ctrl+V"
+                                >
+                                  <Upload size={11} />
+                                  <span>Attach</span>
+                                </button>
+                              )}
+                            </td>
+
+                            {/* 4. Amount */}
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap align-middle">
+                              <span
+                                className={`font-bold text-[13.5px] tabular-nums ${
+                                  isRejectedOrVoid
+                                    ? "line-through text-slate-400"
+                                    : isCredit
+                                      ? "text-emerald-600"
+                                      : "text-rose-600"
+                                }`}
+                              >
+                                {isCredit ? "+" : "-"}฿
+                                {tx.amount.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </span>
+                            </td>
+
+                            {/* 5. Balance */}
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap align-middle">
+                              <span className="font-bold text-[13px] text-slate-900 tabular-nums">
+                                ฿{tx.balanceAfter.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            </td>
+
+                            {/* 6. Status & Clean Review Action */}
+                            <td className="py-3.5 px-4 sm:px-5 text-right whitespace-nowrap align-middle">
+                              <div className="inline-flex items-center justify-end gap-2.5">
+                                {tx.status === "APPROVED" ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-semibold">
+                                    <CheckCircle2 size={11.5} /> Approved
+                                  </span>
+                                ) : tx.status === "PENDING" ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[11px] font-semibold">
+                                    <Clock size={11.5} /> Pending
+                                  </span>
+                                ) : tx.status === "REJECTED" ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[11px] font-semibold">
+                                    <XCircle size={11.5} /> Rejected
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-semibold">
+                                    Void
+                                  </span>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => setReviewTargetTx(tx)}
+                                  className={`px-3 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                                    canApproveOrTopUp && tx.status === "PENDING"
+                                      ? "border-indigo-200 bg-indigo-50/70 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 text-indigo-700"
+                                      : "border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-slate-700"
+                                  }`}
+                                >
+                                  {canApproveOrTopUp && tx.status === "PENDING" ? "Review" : "View"}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── CLEAN TRANSACTION REVIEW / DETAIL MODAL ───────────────────────────── */}
+      <Dialog open={!!reviewTargetTx} onOpenChange={(open) => { if (!open) setReviewTargetTx(null); }}>
+        <DialogContent className="sm:max-w-lg bg-white rounded-2xl p-6">
+          {reviewTargetTx && (() => {
+            const tx = reviewTargetTx;
+            const isCredit = tx.direction === "CREDIT";
+            const allFiles = [...(tx.receiptUrls || []), ...(tx.slipUrls || [])];
+            return (
+              <div className="space-y-4">
+                <DialogHeader>
+                  <div className="flex items-center justify-between gap-2 pr-6">
+                    <div>
+                      <DialogTitle className="text-base font-extrabold text-slate-900">
+                        Transaction Details
+                      </DialogTitle>
+                      <DialogDescription className="text-xs font-mono text-slate-400 mt-0.5">
+                        {tx.txNumber || tx.id.slice(0, 8)} • {format(new Date(tx.transactionDate), "dd MMM yyyy, HH:mm")}
+                      </DialogDescription>
+                    </div>
+                    {tx.status === "APPROVED" ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold">
+                        <CheckCircle2 size={12} /> Approved
+                      </span>
+                    ) : tx.status === "PENDING" ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-xs font-semibold">
+                        <Clock size={12} /> Pending
+                      </span>
+                    ) : tx.status === "REJECTED" ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 text-xs font-semibold">
+                        <XCircle size={12} /> Rejected
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 text-xs font-semibold">
+                        Void
+                      </span>
+                    )}
+                  </div>
+                </DialogHeader>
+
+                {/* Amount & Summary Card */}
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70 space-y-2">
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-xs font-medium text-slate-500">Amount</span>
+                    <span className={`text-2xl font-extrabold tabular-nums ${isCredit ? "text-emerald-600" : "text-rose-600"}`}>
+                      {isCredit ? "+" : "-"}฿{tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-slate-200/70 grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <span className="text-slate-400 block">Custodian</span>
+                      <span className="font-semibold text-slate-800">{tx.holderName}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Branch</span>
+                      <span className="font-semibold text-slate-800">{getBranchDisplayName(tx.branchId)}</span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="text-slate-400 block">Description</span>
+                      <span className="font-semibold text-slate-900">{tx.description}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Category</span>
+                      <span className="font-medium text-slate-700">{tx.category}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Balance after</span>
+                      <span className="font-semibold tabular-nums text-slate-800">
+                        ฿{tx.balanceAfter.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                    {tx.vendorName && (
+                      <div>
+                        <span className="text-slate-400 block">Vendor</span>
+                        <span className="font-medium text-slate-700">{tx.vendorName}</span>
+                      </div>
+                    )}
+                    {tx.invoiceNo && (
+                      <div>
+                        <span className="text-slate-400 block">Invoice No.</span>
+                        <span className="font-mono text-slate-700">{tx.invoiceNo}</span>
+                      </div>
+                    )}
+                    {tx.vehiclePlate && (
+                      <div>
+                        <span className="text-slate-400 block">Vehicle Plate</span>
+                        <span className="font-medium text-slate-700">{tx.vehiclePlate}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Receipts / Attachments Preview Strip */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-700">Receipts &amp; Slips ({allFiles.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewTx(tx);
+                        setReviewTargetTx(null);
+                      }}
+                      className="text-indigo-600 hover:text-indigo-700 font-semibold cursor-pointer"
+                    >
+                      {allFiles.length > 0 ? "View / Manage files →" : "+ Attach files"}
+                    </button>
+                  </div>
+                  {allFiles.length > 0 ? (
+                    <div className="flex items-center gap-2 overflow-x-auto py-1">
+                      {allFiles.map((url, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            setPreviewTx(tx);
+                            setReviewTargetTx(null);
+                          }}
+                          className="w-16 h-16 rounded-xl border border-slate-200 bg-slate-50 overflow-hidden shrink-0 flex items-center justify-center hover:border-slate-400 transition-colors cursor-pointer"
+                        >
+                          {!isPdfOrDocUrl(url) ? (
+                            /* eslint-disable-next-line @next/next/no-img-element */
+                            <img src={url} alt={`Receipt ${idx + 1}`} className="w-full h-full object-cover" />
+                          ) : (
+                            <FileText size={20} className="text-indigo-600" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-400 italic py-2 px-3 rounded-xl bg-slate-50 border border-dashed border-slate-200">
+                      No receipts or slips attached yet.
+                    </div>
+                  )}
+                </div>
+
+                {/* Action Buttons */}
+                <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {!(tx.type === "EXPENSE" && tx.status === "APPROVED") && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          const target = tx;
+                          setReviewTargetTx(null);
+                          handleOpenEditModal(target);
+                        }}
+                        className="rounded-xl text-xs font-semibold gap-1.5 cursor-pointer"
+                      >
+                        <Edit2 size={13} /> Edit
+                      </Button>
+                    )}
+                    {canApproveOrTopUp && tx.status === "APPROVED" && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setRejectTargetTx(tx);
+                          setRejectActionType("VOID");
+                          setRejectReason("");
+                          setReviewTargetTx(null);
+                          setRejectModalOpen(true);
+                        }}
+                        className="rounded-xl text-xs font-semibold text-rose-600 border-rose-200 hover:bg-rose-50 gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 size={13} /> Void
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {canApproveOrTopUp && (tx.status === "PENDING" || tx.status === "APPROVED") && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isReviewing}
+                        onClick={() => {
+                          setRejectTargetTx(tx);
+                          setRejectActionType("REJECT");
+                          setRejectReason("");
+                          setReviewTargetTx(null);
+                          setRejectModalOpen(true);
+                        }}
+                        className="rounded-xl text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200 cursor-pointer"
+                      >
+                        Reject
+                      </Button>
+                    )}
+                    {canApproveOrTopUp && tx.status === "PENDING" && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isReviewing}
+                        onClick={async () => {
+                          await handleQuickApprove(tx);
+                          setReviewTargetTx(null);
+                        }}
+                        className="rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white px-4 cursor-pointer"
+                      >
+                        {isReviewing ? "Approving..." : "Approve"}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })()}
+        </DialogContent>
+      </Dialog>
 
-          {/* Clean Filter Bar */}
-          <div className="p-3.5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            {/* Left: Type Pills */}
-            <div className="flex items-center gap-1 flex-wrap">
-              {[
-                { id: "ALL", label: "All", count: filteredTransactions.length },
-                { id: "EXPENSE", label: "Expenses", count: dashboardDetails.expenseTxCount },
-                { id: "TOPUP", label: "Top-ups", count: dashboardDetails.topupTxCount },
-                { id: "TRANSFER_OUT", label: "Transfers", count: dashboardDetails.transferTxCount },
-              ].map((tab) => {
-                const active = typeFilter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setTypeFilter(tab.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
-                      active
-                        ? "bg-slate-900 text-white"
-                        : "bg-slate-100/80 text-slate-600 hover:bg-slate-200/70"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${
-                        active ? "bg-white/20 text-white" : "bg-white text-slate-500"
-                      }`}
-                    >
-                      {tab.count}
-                    </span>
-                  </button>
-                );
-              })}
+      {/* ── SET / EDIT WALLET BUDGET MODAL ────────────────────────────────────── */}
+      <Dialog open={!!budgetModalTarget} onOpenChange={(open) => { if (!open) setBudgetModalTarget(null); }}>
+        <DialogContent className="sm:max-w-md bg-white rounded-2xl p-6">
+          {budgetModalTarget && (() => {
+            const parsedBudget = Math.max(0, Number(budgetModalAmount) || 0);
+            const previewTopup = Math.max(0, Math.round((parsedBudget - budgetModalTarget.currentBalance) * 100) / 100);
+            return (
+              <div className="space-y-4">
+                <DialogHeader>
+                  <DialogTitle className="text-lg font-extrabold text-slate-900">
+                    Set Wallet Budget (ตั้งงบประมาณกระเป๋า)
+                  </DialogTitle>
+                  <DialogDescription className="text-sm text-slate-500">
+                    กำหนดวงเงินงบประมาณของ <strong className="text-slate-900">{budgetModalTarget.holderName}</strong> (สามารถปรับเปลี่ยนได้ตลอดเวลา)
+                  </DialogDescription>
+                </DialogHeader>
 
-              {(holderFilter !== "ALL" ||
-                branchFilter !== "ALL" ||
-                categoryFilter !== "ALL" ||
-                statusFilter !== "ALL" ||
-                typeFilter !== "ALL" ||
-                dateFrom !== "" ||
-                dateTo !== "" ||
-                searchQuery.trim() !== "") && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHolderFilter("ALL");
-                    setBranchFilter("ALL");
-                    setCategoryFilter("ALL");
-                    setStatusFilter("ALL");
-                    setTypeFilter("ALL");
-                    setDateFrom("");
-                    setDateTo("");
-                    setSearchQuery("");
-                  }}
-                  className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                >
-                  Reset All
-                </button>
-              )}
-            </div>
+                <div className="space-y-3">
+                  <div>
+                    <Label className="text-sm font-semibold text-slate-700">Budget Amount (บาท)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="100"
+                      value={budgetModalAmount}
+                      onChange={(e) => setBudgetModalAmount(e.target.value)}
+                      placeholder="e.g. 20000"
+                      className="mt-1.5 h-11 text-lg font-mono font-bold rounded-xl border-slate-200"
+                    />
+                  </div>
 
-            {/* Right: Search & Compact Dropdowns */}
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-56">
-                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <Input
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search description, vendor, bill..."
-                  className="h-8.5 pl-8 text-xs rounded-xl border-slate-200 bg-slate-50/50 focus:bg-white"
-                />
-              </div>
-
-              {canApproveOrTopUp && (
-                <>
-                  <select
-                    value={holderFilter}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setHolderFilter(val);
-                      if (val !== "ALL") setBranchFilter("ALL");
-                    }}
-                    className={`h-8.5 rounded-xl border px-2.5 text-xs font-semibold outline-none cursor-pointer ${
-                      holderFilter !== "ALL"
-                        ? "border-indigo-400 bg-indigo-50 text-indigo-900"
-                        : "border-slate-200 bg-white text-slate-700"
-                    }`}
-                  >
-                    <option value="ALL">All Wallets (ทุกกระเป๋า)</option>
-                    {holderSummaries.map((h) => (
-                      <option key={h.holderId} value={h.holderId}>
-                        {h.holderName} ({h.txCount} รายการ • ฿{h.currentBalance.toLocaleString()})
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={branchFilter}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setBranchFilter(val);
-                      if (val !== "ALL" && holderFilter !== "ALL") {
-                        const curH = holderSummaries.find((h) => h.holderId === holderFilter);
-                        if (curH && (curH.branchId || "HQ") !== val) {
-                          setHolderFilter("ALL");
-                        }
-                      }
-                    }}
-                    className="h-8.5 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer"
-                  >
-                    <option value="ALL">All Branches</option>
-                    <option value="HQ">Head Quarter</option>
-                    {shops.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </>
-              )}
-
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="h-8.5 max-w-[180px] rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer truncate"
-              >
-                <option value="ALL">All Categories</option>
-                {categories.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-8.5 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:border-slate-400 cursor-pointer"
-              >
-                <option value="ALL">All Status</option>
-                <option value="PENDING">Pending ({kpiStats.pendingCount})</option>
-                <option value="APPROVED">Approved</option>
-                <option value="REJECTED">Rejected</option>
-                <option value="VOID">Void</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Streamlined 7-Column Ledger Table */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-50/70 border-b border-slate-100 text-[11px] font-semibold text-slate-500">
-                  <th className="py-3 px-4">Date / Ref</th>
-                  <th className="py-3 px-4">Custodian</th>
-                  <th className="py-3 px-4">Details & Category</th>
-                  <th className="py-3 px-4 text-center">Receipts / Slips</th>
-                  <th className="py-3 px-4 text-right">Amount</th>
-                  <th className="py-3 px-4 text-right">Balance</th>
-                  <th className="py-3 px-4 text-right">Status & Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {isLoading ? (
-                  <tr>
-                    <td colSpan={7} className="py-16 text-center text-slate-400">
-                      <Loader2 size={22} className="animate-spin mx-auto mb-2 text-slate-400" />
-                      <span>Loading transactions...</span>
-                    </td>
-                  </tr>
-                ) : filteredTransactions.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="py-12 text-center text-slate-500 space-y-2.5">
-                      <div className="font-semibold text-slate-700">
-                        ไม่พบรายการเดินบัญชีตามตัวกรองที่เลือก (No transactions found for the selected filters)
-                      </div>
-                      {(holderFilter !== "ALL" || branchFilter !== "ALL" || categoryFilter !== "ALL" || statusFilter !== "ALL" || typeFilter !== "ALL" || dateFrom || dateTo || searchQuery.trim()) && (
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setHolderFilter("ALL");
-                              setBranchFilter("ALL");
-                              setCategoryFilter("ALL");
-                              setStatusFilter("ALL");
-                              setTypeFilter("ALL");
-                              setDateFrom("");
-                              setDateTo("");
-                              setSearchQuery("");
-                            }}
-                            className="mt-1 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
-                          >
-                            ล้างตัวกรองเพื่อดูรายการทั้งหมด ({transactions.length} รายการ)
-                          </button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ) : (
-                  filteredTransactions.map((tx) => {
-                    const isCredit = tx.direction === "CREDIT";
-                    const isRejectedOrVoid = tx.status === "REJECTED" || tx.status === "VOID";
-                    const branchName = getBranchDisplayName(tx.branchId);
-                    const allFiles = [...(tx.receiptUrls || []), ...(tx.slipUrls || [])];
-
-                    return (
-                      <tr
-                        key={tx.id}
-                        className={`hover:bg-slate-50/70 transition-colors ${
-                          isRejectedOrVoid ? "opacity-50 bg-slate-50/30" : ""
+                  {/* Quick Preset Chips */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {[5000, 10000, 15000, 20000, 30000, 50000].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setBudgetModalAmount(String(amt))}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                          parsedBudget === amt
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-slate-50 hover:bg-indigo-50 text-slate-700 border-slate-200"
                         }`}
                       >
-                        {/* 1. Date & Ref */}
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-semibold text-slate-800">
-                            {format(new Date(tx.transactionDate), "dd MMM yyyy, HH:mm")}
-                          </div>
-                          <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
-                            {tx.txNumber || tx.id.slice(0, 8)}
-                          </div>
-                        </td>
+                        ฿{amt.toLocaleString()}
+                      </button>
+                    ))}
+                  </div>
 
-                        {/* 2. Custodian & Branch */}
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!canApproveOrTopUp) return;
-                              setHolderFilter(holderFilter === tx.holderId ? "ALL" : tx.holderId);
-                              setBranchFilter("ALL");
-                            }}
-                            className={`text-left ${canApproveOrTopUp ? "hover:text-indigo-600 cursor-pointer" : ""}`}
-                            title={canApproveOrTopUp ? `คลิกเพื่อกรองดูเฉพาะกระเป๋าของ ${tx.holderName}` : undefined}
-                          >
-                            <div className="font-semibold text-slate-900 hover:underline">{tx.holderName}</div>
-                            <div className="text-[11px] text-slate-400">{branchName}</div>
-                          </button>
-                        </td>
+                  {/* Live Auto Top-Up Preview */}
+                  <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200/80 space-y-1.5 text-sm">
+                    <div className="flex items-center justify-between text-slate-600">
+                      <span>Current Balance (ยอดคงเหลือปัจจุบัน)</span>
+                      <span className="font-mono font-bold text-slate-900">
+                        ฿{budgetModalTarget.currentBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-indigo-900 font-bold pt-1 border-t border-indigo-200/60">
+                      <span>Auto Top-Up Needed (ยอดที่ต้องเติมคืน)</span>
+                      <span className="font-mono text-base text-indigo-700">
+                        ฿{previewTopup.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  </div>
+                </div>
 
-                        {/* 3. Details & Category */}
-                        <td className="py-3 px-4 max-w-[340px]">
-                          <div className="font-semibold text-slate-900 break-words">
-                            {tx.description}
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-wrap mt-1">
-                            <span
-                              className={`text-[10px] font-semibold px-1.5 py-0.2 rounded ${
-                                tx.type === "TRANSFER_OUT" || tx.type === "TRANSFER_IN"
-                                  ? "bg-indigo-50 text-indigo-700"
-                                  : isCredit
-                                    ? "bg-emerald-50 text-emerald-700"
-                                    : "bg-slate-100 text-slate-600"
-                              }`}
-                            >
-                              {tx.category}
-                            </span>
-                            {tx.vendorName && (
-                              <span className="text-[10.5px] text-slate-500">
-                                • {tx.vendorName}
-                              </span>
-                            )}
-                            {tx.invoiceNo && (
-                              <span className="text-[10.5px] font-mono text-slate-400">
-                                #{tx.invoiceNo}
-                              </span>
-                            )}
-                            {tx.vehiclePlate && (
-                              <span className="text-[10px] font-semibold bg-amber-50 text-amber-800 px-1.5 py-0.2 rounded">
-                                🚗 {tx.vehiclePlate}
-                              </span>
-                            )}
-                            {tx.replenishmentReportId && (() => {
-                              const linkedRep = replenishmentReports.find((r) => r.id === tx.replenishmentReportId);
-                              if (!linkedRep) return null;
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenReviewReportModal(linkedRep)}
-                                  className="text-[10px] font-mono font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/80 px-1.5 py-0.2 rounded cursor-pointer"
-                                  title="Included in Replenishment Report — click to view"
-                                >
-                                  📋 {linkedRep.reportNumber}
-                                </button>
-                              );
-                            })()}
-                          </div>
-                          {tx.rejectReason && (
-                            <div className="text-[10.5px] text-rose-600 mt-1">
-                              Reason: {tx.rejectReason.replace(/\s*\[Task:\s*[^\]]+\]/gi, "")}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* 4. Attachments (with inline thumbnail preview) */}
-                        <td className="py-3 px-4 text-center whitespace-nowrap">
-                          {allFiles.length > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewTx(tx)}
-                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200/80 text-slate-700 text-[11px] font-semibold transition-colors cursor-pointer"
-                            >
-                              {!isPdfOrDocUrl(allFiles[0]) ? (
-                                /* eslint-disable-next-line @next/next/no-img-element */
-                                <img
-                                  src={allFiles[0]}
-                                  alt="Attachment"
-                                  className="w-6 h-6 rounded object-cover border border-slate-200"
-                                />
-                              ) : (
-                                <FileText size={13} className="text-indigo-600" />
-                              )}
-                              <span>{allFiles.length} file{allFiles.length > 1 ? "s" : ""}</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewTx(tx)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-[11px] font-medium cursor-pointer"
-                              title="Click to attach or paste receipt/slip via Ctrl+V"
-                            >
-                              <Upload size={11} />
-                              <span>+ Attach</span>
-                            </button>
-                          )}
-                        </td>
-
-                        {/* 5. Amount */}
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <span
-                            className={`font-mono font-bold text-sm ${
-                              isRejectedOrVoid
-                                ? "line-through text-slate-400"
-                                : isCredit
-                                  ? "text-emerald-600"
-                                  : "text-rose-600"
-                            }`}
-                          >
-                            {isCredit ? "+" : "-"}฿
-                            {tx.amount.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
-                          </span>
-                        </td>
-
-                        {/* 6. Balance */}
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="font-mono font-semibold text-slate-800">
-                            ฿{tx.balanceAfter.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                          </div>
-                        </td>
-
-                        {/* 7. Status & Actions */}
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-2">
-                            {tx.status === "APPROVED" ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10.5px] font-semibold">
-                                <CheckCircle2 size={11} /> Approved
-                              </span>
-                            ) : tx.status === "PENDING" ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10.5px] font-semibold">
-                                <Clock size={11} /> Pending
-                              </span>
-                            ) : tx.status === "REJECTED" ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[10.5px] font-semibold">
-                                <XCircle size={11} /> Rejected
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10.5px] font-semibold">
-                                Void
-                              </span>
-                            )}
-
-                            {canApproveOrTopUp && tx.status === "PENDING" && (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={isReviewing}
-                                  onClick={() => handleQuickApprove(tx)}
-                                  className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-semibold cursor-pointer"
-                                >
-                                  Approve
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isReviewing}
-                                  onClick={() => {
-                                    setRejectTargetTx(tx);
-                                    setRejectActionType("REJECT");
-                                    setRejectReason("");
-                                    setRejectModalOpen(true);
-                                  }}
-                                  className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10.5px] font-semibold cursor-pointer"
-                                >
-                                  Reject
-                                </button>
-                              </div>
-                            )}
-
-                            {!(tx.type === "EXPENSE" && tx.status === "APPROVED") && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditModal(tx)}
-                                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
-                                title="Edit transaction"
-                              >
-                                <Edit2 size={13} />
-                              </button>
-                            )}
-
-                            {canApproveOrTopUp && tx.status === "APPROVED" && (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={isReviewing}
-                                  onClick={() => {
-                                    setRejectTargetTx(tx);
-                                    setRejectActionType("REJECT");
-                                    setRejectReason("");
-                                    setRejectModalOpen(true);
-                                  }}
-                                  className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10.5px] font-semibold cursor-pointer"
-                                  title="Reject retroactively & refund to wallet (ปฏิเสธย้อนหลังและคืนเงินเข้า Wallet)"
-                                >
-                                  Reject
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setRejectTargetTx(tx);
-                                    setRejectActionType("VOID");
-                                    setRejectReason("");
-                                    setRejectModalOpen(true);
-                                  }}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                                  title="Void transaction"
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+                <DialogFooter className="gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setBudgetModalTarget(null)}
+                    className="rounded-xl text-sm font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={isSavingBudgetModal}
+                    onClick={handleSaveWalletBudget}
+                    className="rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white px-5 cursor-pointer"
+                  >
+                    {isSavingBudgetModal ? "Saving..." : "Save Budget"}
+                  </Button>
+                </DialogFooter>
+              </div>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
 
       {/* ── CREATE / EDIT TRANSACTION MODAL ───────────────────────── */}
       <Dialog open={txModalOpen} onOpenChange={setTxModalOpen}>
@@ -6750,12 +7647,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </Button>
                   <Button
                     type="button"
+                    variant="outline"
+                    onClick={() => handleExportPdf()}
+                    className="h-9 px-3.5 text-xs font-semibold border-slate-200 text-slate-700 hover:bg-slate-50 rounded-xl gap-1.5 cursor-pointer"
+                  >
+                    <FileText size={13} className="text-indigo-600" />
+                    Preview PDF
+                  </Button>
+                  <Button
+                    type="button"
                     disabled={isSubmittingReport || selectedTxs.length === 0}
                     onClick={handleConfirmSubmitReport}
-                    className="h-9 px-4 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl cursor-pointer"
+                    className="h-9 px-4 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-1.5 cursor-pointer"
                   >
-                    {isSubmittingReport && <Loader2 size={13} className="animate-spin mr-1.5" />}
-                    Submit Report for Approval (ส่งสรุปเบิกให้บัญชีอนุมัติ)
+                    {isSubmittingReport && <Loader2 size={13} className="animate-spin mr-1" />}
+                    Submit &amp; Print Approval PDF (ส่งอนุมัติและพิมพ์ PDF)
                   </Button>
                 </DialogFooter>
               </div>
