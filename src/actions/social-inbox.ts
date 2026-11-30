@@ -29,7 +29,11 @@ import {
   LineMessageObject,
   LineContactRecord,
 } from '@/lib/line';
-import { getStoredLineOaSettings } from '@/lib/line-internal';
+import {
+  getStoredLineOaSettings,
+  getLineContactsFromDb,
+  getLineContactsFromLiveDbOrSetting,
+} from '@/lib/line-internal';
 import {
   markGmailEmailsAsReadBySender,
   resolveGmailCredentials,
@@ -663,47 +667,40 @@ export async function getSocialInboxDataAction() {
     }
     const allCustomers = Array.from(customerMapById.values());
 
-    // Pull synced LINE OA contacts (merge local + live DB contacts read-only)
-    const [lineContactsRow, liveLineContactsRow, liveSocialMsgsRow] = await Promise.all([
-      prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-      roLiveDb
-        ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-        : Promise.resolve(null),
+    // Pull synced LINE OA contacts (merge local LineContact table + live DB contacts read-only)
+    const [localLineContacts, liveLineContacts, liveSocialMsgsRow] = await Promise.all([
+      getLineContactsFromDb(),
+      getLineContactsFromLiveDbOrSetting(roLiveDb),
       roLiveDb
         ? roLiveDb.setting.findUnique({ where: { key: SOCIAL_MESSAGES_KEY } }).catch(() => null)
         : Promise.resolve(null),
     ]);
 
     const mergedContactsMap = new Map<string, LineContactRecord>();
-    const ingestContactsJson = (raw?: string | null) => {
-      if (!raw) return;
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed as LineContactRecord[]) {
-            if (!item?.userId) continue;
-            const prev = mergedContactsMap.get(item.userId);
-            if (!prev) {
-              mergedContactsMap.set(item.userId, item);
-            } else {
-              mergedContactsMap.set(item.userId, {
-                ...prev,
-                ...item,
-                lastMessageText: item.lastMessageText || prev.lastMessageText,
-                lastInteractionAt:
-                  item.lastInteractionAt && prev.lastInteractionAt
-                    ? new Date(item.lastInteractionAt) > new Date(prev.lastInteractionAt)
-                      ? item.lastInteractionAt
-                      : prev.lastInteractionAt
-                    : item.lastInteractionAt || prev.lastInteractionAt,
-              });
-            }
-          }
+    const ingestContactsList = (parsed?: LineContactRecord[] | null) => {
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (!item?.userId) continue;
+        const prev = mergedContactsMap.get(item.userId);
+        if (!prev) {
+          mergedContactsMap.set(item.userId, item);
+        } else {
+          mergedContactsMap.set(item.userId, {
+            ...prev,
+            ...item,
+            lastMessageText: item.lastMessageText || prev.lastMessageText,
+            lastInteractionAt:
+              item.lastInteractionAt && prev.lastInteractionAt
+                ? new Date(item.lastInteractionAt) > new Date(prev.lastInteractionAt)
+                  ? item.lastInteractionAt
+                  : prev.lastInteractionAt
+                : item.lastInteractionAt || prev.lastInteractionAt,
+          });
         }
-      } catch {}
+      }
     };
-    ingestContactsJson(lineContactsRow?.value);
-    ingestContactsJson(liveLineContactsRow?.value);
+    ingestContactsList(localLineContacts);
+    ingestContactsList(liveLineContacts);
     const lineContacts = Array.from(mergedContactsMap.values());
 
     let didMutate = false;
@@ -1455,45 +1452,32 @@ export async function createWhatsAppChatAction(input: {
       let externalError: string | undefined;
 
       const waCreds = resolveWhatsAppCloudCredentials(config.whatsapp);
-      const preferCloudApi = config.whatsapp.mode === 'cloud_api' && waCreds.isConfigured;
+      const waQr = await getWhatsAppQrStatusAsync(true);
+      let qrUncertain = false;
 
-      // Priority 1: If Meta WhatsApp Business Cloud API is active and configured, dispatch via Official Graph API
-      if (preferCloudApi) {
-        const cloudSend = await sendWhatsAppCloudApiMessage({
-          phoneNumberId: waCreds.phoneNumberId,
-          accessToken: waCreds.accessToken,
-          toPhoneE164: e164Phone,
-          customerName: conversation.customerName || conversation.contactName,
+      // Priority 1: Direct WhatsApp QR Link (Linked Devices) so outbound messages also appear on WhatsApp Web & Mobile App!
+      if (waQr.status === 'connected' || waQr.status === 'connecting') {
+        const qrSendRes = await sendDirectWhatsAppQrMessage({
+          phone: e164Phone,
+          countryCode,
           text: msgText,
         });
-        if (cloudSend.delivered) {
-          deliveryMethod = 'whatsapp_cloud_api';
+        if (qrSendRes.ok) {
+          deliveryMethod = 'whatsapp_gateway_api';
           status = 'delivered';
-          externalMessageId = cloudSend.externalMessageId;
+          externalError = undefined;
         } else {
-          externalError = cloudSend.error;
-        }
-      }
-
-      // Priority 2: If Direct WhatsApp QR Link (Linked Devices) is connected and message not yet delivered, send directly!
-      if (status !== 'delivered') {
-        const waQr = await getWhatsAppQrStatusAsync();
-        if (waQr.status === 'connected' || waQr.status === 'connecting') {
-          const qrSendRes = await sendDirectWhatsAppQrMessage({
-            phone: e164Phone,
-            countryCode,
-            text: msgText,
-          });
-          if (qrSendRes.ok) {
+          externalError = qrSendRes.error;
+          if (qrSendRes.uncertain) {
+            // QR holder may already have delivered it — never resend via Cloud API (duplicate risk)
+            qrUncertain = true;
             deliveryMethod = 'whatsapp_gateway_api';
-            status = 'delivered';
-            externalError = undefined;
           }
         }
       }
 
-      // Priority 3: Fallback to Cloud API if configured even if mode was not explicitly set to cloud_api
-      if (status !== 'delivered' && !preferCloudApi && waCreds.isConfigured) {
+      // Priority 2: Automatic fallback to Official Meta WhatsApp Business Cloud API if QR is unlinked or failed
+      if (status !== 'delivered' && !qrUncertain && waCreds.isConfigured) {
         const cloudSend = await sendWhatsAppCloudApiMessage({
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
@@ -1506,6 +1490,8 @@ export async function createWhatsAppChatAction(input: {
           status = 'delivered';
           externalMessageId = cloudSend.externalMessageId;
           externalError = undefined;
+        } else {
+          externalError = cloudSend.error;
         }
       }
 
@@ -1774,28 +1760,24 @@ export async function sendSocialMessageAction(input: {
         : text;
 
     const waCreds = resolveWhatsAppCloudCredentials(config.whatsapp);
-    // Always check QR Linked Device status even when Cloud API is active so Dual-Sync
-    // (Cloud API + Linked WhatsApp QR Bridge) works seamlessly without disabling QR!
+    // Always check QR Linked Device status so Dual-Sync keeps Omni Chat & WhatsApp Web 100% synced in both directions!
     const waQr =
       conv.channel === 'whatsapp'
         ? await getWhatsAppQrStatusAsync(true)
         : { status: 'disconnected' as const };
-    const useWaCloudApi =
-      conv.channel === 'whatsapp' &&
-      waCreds.isConfigured &&
-      (config.whatsapp.mode === 'cloud_api' ||
-        !(waQr.status === 'connected' || waQr.status === 'connecting'));
-
     const hasQrLinked =
       conv.channel === 'whatsapp' &&
-      !useWaCloudApi &&
       (waQr.status === 'connected' || waQr.status === 'connecting');
+    const useWaCloudApi =
+      conv.channel === 'whatsapp' &&
+      !hasQrLinked &&
+      waCreds.isConfigured;
 
-    // Resolve public HTTPS URLs for any image, video & file attachments when needed by external HTTP APIs
+    // Resolve public HTTPS URLs for any image, video & file attachments when needed by external HTTP APIs (including Cloud API fallback)
     const resolvedImageUrls: string[] = [];
     const resolvedVideoAttachments: Array<{ url: string; previewUrl?: string; name?: string }> = [];
     const resolvedFileAttachments: Array<{ url: string; name?: string }> = [];
-    if ((!hasQrLinked || useWaCloudApi) && attachments.length > 0) {
+    if ((conv.channel !== 'whatsapp' || waCreds.isConfigured || !hasQrLinked) && attachments.length > 0) {
       for (const att of attachments) {
         if (att.type === 'image' && att.url) {
           const httpsUrl = await resolvePublicHttpsImageUrl(att.url);
@@ -1830,7 +1812,6 @@ export async function sendSocialMessageAction(input: {
     let whatsappUrl: string | undefined;
     let whatsappWebUrl: string | undefined;
     let whatsappProtocolUrl: string | undefined;
-    let pendingWaQrPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
     // 1. Real LINE OA API Delivery (@thatlaundryshop & @050ehvzb)
     if (conv.channel === 'line') {
@@ -1898,8 +1879,34 @@ export async function sendSocialMessageAction(input: {
       whatsappWebUrl = buildWhatsAppWebUrl(targetPhone, waBody, cc);
       whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetPhone, waBody, cc);
 
-      // Mode A: Official Meta WhatsApp Business Cloud API (Priority when cloud_api is selected or configured)
-      if (useWaCloudApi) {
+      // Priority 1: Built-in Direct WhatsApp QR Link (Linked Devices — 100% synced onto WhatsApp Web & Mobile App!)
+      let waQrSendUncertain = false;
+      if (hasQrLinked) {
+        const qrRes = await sendDirectWhatsAppQrMessage({
+          phone: targetPhone,
+          countryCode: cc,
+          text: outboundTextWithQuote,
+          attachments,
+        });
+        if (qrRes.ok) {
+          deliveryMethod = 'whatsapp_gateway_api';
+          status = 'delivered';
+          externalError = undefined;
+        } else {
+          deliveryMethod = 'whatsapp_gateway_api';
+          externalError = qrRes.error || 'WhatsApp QR send failed';
+          if (qrRes.uncertain) {
+            // QR holder claimed it and may already have delivered it — never resend via Cloud API (duplicate risk)
+            waQrSendUncertain = true;
+          } else if (!waCreds.isConfigured) {
+            // No Cloud API to fall back to: surface the failure instead of leaving the bubble as "sent"
+            status = 'failed';
+          }
+        }
+      }
+
+      // Priority 2: Official Meta WhatsApp Business Cloud API (Primary when QR is unlinked, or instant automatic fallback if QR send failed)
+      if (status !== 'delivered' && !waQrSendUncertain && waCreds.isConfigured) {
         deliveryMethod = 'whatsapp_cloud_api';
         const targetReplyMsg = input.replyTo?.messageId
           ? await prisma.socialMessage.findUnique({
@@ -1926,54 +1933,18 @@ export async function sendSocialMessageAction(input: {
         if (cloudSend.delivered) {
           status = 'delivered';
           externalMessageId = cloudSend.externalMessageId;
-          if (cloudSend.error) {
-            externalError = cloudSend.error;
-          }
+          externalError = cloudSend.error || undefined;
         } else {
-          externalError = cloudSend.error;
-        }
-      }
-
-      // Mode 0: Built-in Direct WhatsApp QR Link (Linked Devices — 100% Free & 2-Way Sync)
-      if (
-        status !== 'delivered' &&
-        (hasQrLinked || (waQr.status === 'connected' || waQr.status === 'connecting'))
-      ) {
-        deliveryMethod = 'whatsapp_gateway_api';
-        status = 'delivered';
-        externalError = undefined;
-        // Launch WhatsApp socket send concurrently with DB save below for minimum latency
-        pendingWaQrPromise = sendDirectWhatsAppQrMessage({
-          phone: targetPhone,
-          countryCode: cc,
-          text: outboundTextWithQuote,
-          attachments,
-        });
-      }
-
-      // Fallback to Cloud API if QR was attempted first and Cloud API is available
-      if (status !== 'delivered' && !useWaCloudApi && waCreds.isConfigured) {
-        deliveryMethod = 'whatsapp_cloud_api';
-        const cloudSend = await sendWhatsAppCloudApiMessage({
-          phoneNumberId: waCreds.phoneNumberId,
-          accessToken: waCreds.accessToken,
-          toPhoneE164: e164,
-          text: outboundTextWithQuote,
-          resolvedImageUrls,
-          videoAttachments: resolvedVideoAttachments,
-          fileAttachments: resolvedFileAttachments,
-        });
-        if (cloudSend.delivered) {
-          status = 'delivered';
-          externalMessageId = cloudSend.externalMessageId;
-        } else {
+          // Both QR (if attempted) and Cloud API failed — mark failed so staff see the red retry state
           externalError = cloudSend.error;
           deliveryMethod = 'whatsapp_web_bridge';
+          status = 'failed';
         }
       }
       // Mode B: Custom WhatsApp QR / REST Gateway API (WAHA / Evolution / Baileys / UltraMsg)
       else if (
         status !== 'delivered' &&
+        !waQrSendUncertain &&
         config.whatsapp.mode === 'gateway_api' &&
         config.whatsapp.gatewayUrl?.trim() &&
         isSafeExternalHttpUrl(config.whatsapp.gatewayUrl)
@@ -2188,27 +2159,11 @@ export async function sendSocialMessageAction(input: {
       updatedAt: nowIso,
     };
 
-    let committed = await insertSocialMessageAndTouchConversation({
+    const committed = await insertSocialMessageAndTouchConversation({
       message: newMsg,
       conversation: updatedConv,
       incrementUnread: false,
     });
-
-    if (pendingWaQrPromise) {
-      const qrRes = await pendingWaQrPromise;
-      if (!qrRes.ok) {
-        await prisma.socialMessage.update({
-          where: { id: committed.message.id },
-          data: { status: 'failed', externalError: qrRes.error || 'WhatsApp QR send failed' },
-        });
-        const v = await bumpSocialStoreVersion();
-        committed = {
-          ...committed,
-          message: { ...committed.message, status: 'failed', externalError: qrRes.error },
-          version: v,
-        };
-      }
-    }
 
     try {
       const { publishOrderEvent } = await import('@/lib/realtime-bus');
@@ -2929,19 +2884,15 @@ async function pollLiveChannelUpdatesInternal(opts?: {
       invalidateSocialStoreCache();
     }
 
-    // Sync any newly arrived LINE OA webhook messages from lineOaContacts (throttled every 12s)
+    // Sync any newly arrived LINE OA webhook messages from LineContact (throttled every 12s)
     if (shouldRunExternalPoll) try {
       const roLiveDb = getReadOnlyLiveLineDb();
-      const [localLineRow, liveLineRow] = await Promise.all([
-        prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-        roLiveDb
-          ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-          : Promise.resolve(null),
+      const [localRecentContacts, liveRecentContacts] = await Promise.all([
+        getLineContactsFromDb(30),
+        getLineContactsFromLiveDbOrSetting(roLiveDb, 30),
       ]);
 
-      for (const raw of [localLineRow?.value, liveLineRow?.value]) {
-        if (!raw) continue;
-        const contacts: LineContactRecord[] = JSON.parse(raw);
+      for (const contacts of [localRecentContacts, liveRecentContacts]) {
         if (!Array.isArray(contacts)) continue;
         for (const lc of contacts.slice(0, 30)) {
           if (!lc?.userId || !lc.lastMessageText || lc.lastMessageText === '[Followed LINE OA]') {
@@ -3354,8 +3305,8 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
     };
 
     const [
-      localLineRow,
-      liveLineRow,
+      localLineContacts,
+      liveLineContacts,
       localFollowMsgs,
       liveFollowMsgs,
       localCustomers,
@@ -3363,10 +3314,8 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
       localJobs,
       liveJobs,
     ] = await Promise.all([
-      prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-      roLiveDb
-        ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-        : Promise.resolve(null),
+      getLineContactsFromDb(),
+      getLineContactsFromLiveDbOrSetting(roLiveDb),
       prisma.socialMessage.findMany({
         where: {
           channel: 'line',
@@ -3526,28 +3475,24 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
     }
 
     const contactByUid = new Map<string, LineContactRecord>();
-    for (const raw of [liveLineRow?.value, localLineRow?.value]) {
-      if (!raw) continue;
-      try {
-        const parsed: LineContactRecord[] = JSON.parse(raw);
-        if (!Array.isArray(parsed)) continue;
-        for (const c of parsed) {
-          if (!c?.userId) continue;
-          const existing = contactByUid.get(c.userId);
-          if (!existing) {
-            contactByUid.set(c.userId, c);
-          } else {
-            contactByUid.set(c.userId, {
-              ...existing,
-              ...c,
-              followedAt: c.followedAt || existing.followedAt,
-              linkedCustomerId: c.linkedCustomerId || existing.linkedCustomerId,
-              linkedCustomerName: c.linkedCustomerName || existing.linkedCustomerName,
-              linkedCustomerPhone: c.linkedCustomerPhone || existing.linkedCustomerPhone,
-            });
-          }
+    for (const parsed of [liveLineContacts, localLineContacts]) {
+      if (!Array.isArray(parsed)) continue;
+      for (const c of parsed) {
+        if (!c?.userId) continue;
+        const existing = contactByUid.get(c.userId);
+        if (!existing) {
+          contactByUid.set(c.userId, c);
+        } else {
+          contactByUid.set(c.userId, {
+            ...existing,
+            ...c,
+            followedAt: c.followedAt || existing.followedAt,
+            linkedCustomerId: c.linkedCustomerId || existing.linkedCustomerId,
+            linkedCustomerName: c.linkedCustomerName || existing.linkedCustomerName,
+            linkedCustomerPhone: c.linkedCustomerPhone || existing.linkedCustomerPhone,
+          });
         }
-      } catch {}
+      }
     }
 
     const allContacts = Array.from(contactByUid.values());

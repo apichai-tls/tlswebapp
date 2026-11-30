@@ -1,6 +1,8 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { Client as PgClient } from 'pg';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import { prisma } from '@/lib/prisma';
@@ -21,17 +23,33 @@ export interface WhatsAppQrState {
   updatedAt: string;
 }
 
+interface SocketLeaseRecord {
+  instanceId: string;
+  updatedAtMs: number;
+  phone: string | null;
+}
+
 interface GlobalWhatsAppSingleton {
+  instanceId: string;
   sock: any | null;
   state: WhatsAppQrState;
   startingPromise: Promise<WhatsAppQrState> | null;
   sentMessageIds: Set<string>;
   lastInboundKeys: Map<string, any>;
   lidToPhoneMap: Map<string, string>;
+  backfilledChatJids: Map<string, number>;
+  connectedAtMs: number;
   autoStartChecked: boolean;
   replacedByAnotherInstance: boolean;
   resolvedAuthDir: string | null;
   backupTimer: ReturnType<typeof setTimeout> | null;
+  leaseHeartbeatTimer: ReturnType<typeof setInterval> | null;
+  watchdogTimer: ReturnType<typeof setInterval> | null;
+  relayPgClient: PgClient | null;
+  relayKeepaliveTimer: ReturnType<typeof setInterval> | null;
+  relayConnectingPromise: Promise<void> | null;
+  pendingRelayWaiters: Map<string, (res: { ok: boolean; error?: string }) => void>;
+  cachedLease: (SocketLeaseRecord & { checkedAtMs: number }) | null;
   cachedWaVersion: [number, number, number] | null;
   cachedCredsMeta: {
     hasCreds: boolean;
@@ -42,6 +60,9 @@ interface GlobalWhatsAppSingleton {
 }
 
 const DB_AUTH_BACKUP_KEY = 'whatsapp_baileys_auth_backup';
+const DB_SOCKET_LEASE_KEY = 'whatsapp_qr_socket_lease';
+const PG_QR_RELAY_CHANNEL = 'tls_wa_qr_relay';
+const SOCKET_LEASE_TTL_MS = 65_000;
 
 const globalForWa = globalThis as unknown as {
   __tlsWhatsAppQrSingleton?: GlobalWhatsAppSingleton;
@@ -50,6 +71,7 @@ const globalForWa = globalThis as unknown as {
 function getSingleton(): GlobalWhatsAppSingleton {
   if (!globalForWa.__tlsWhatsAppQrSingleton) {
     globalForWa.__tlsWhatsAppQrSingleton = {
+      instanceId: crypto.randomUUID(),
       sock: null,
       state: {
         status: 'disconnected',
@@ -63,18 +85,149 @@ function getSingleton(): GlobalWhatsAppSingleton {
       sentMessageIds: new Set<string>(),
       lastInboundKeys: new Map<string, any>(),
       lidToPhoneMap: new Map<string, string>(),
+      backfilledChatJids: new Map<string, number>(),
+      connectedAtMs: 0,
       autoStartChecked: false,
       replacedByAnotherInstance: false,
       resolvedAuthDir: null,
       backupTimer: null,
+      leaseHeartbeatTimer: null,
+      watchdogTimer: null,
+      relayPgClient: null,
+      relayKeepaliveTimer: null,
+      relayConnectingPromise: null,
+      pendingRelayWaiters: new Map(),
+      cachedLease: null,
       cachedWaVersion: null,
       cachedCredsMeta: null,
     };
   }
-  if (!globalForWa.__tlsWhatsAppQrSingleton.lidToPhoneMap) {
-    globalForWa.__tlsWhatsAppQrSingleton.lidToPhoneMap = new Map<string, string>();
+  const inst = globalForWa.__tlsWhatsAppQrSingleton;
+  if (!inst.instanceId) inst.instanceId = crypto.randomUUID();
+  if (!inst.lidToPhoneMap) inst.lidToPhoneMap = new Map<string, string>();
+  if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
+  if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
+  return inst;
+}
+
+async function readSocketLeaseFromDb(maxAgeMs = 8000): Promise<SocketLeaseRecord | null> {
+  const s = getSingleton();
+  if (s.cachedLease && maxAgeMs > 0 && Date.now() - s.cachedLease.checkedAtMs < maxAgeMs) {
+    return s.cachedLease;
   }
-  return globalForWa.__tlsWhatsAppQrSingleton;
+  try {
+    const row = await prisma.setting.findUnique({ where: { key: DB_SOCKET_LEASE_KEY } });
+    if (!row?.value) {
+      s.cachedLease = null;
+      return null;
+    }
+    const parsed = JSON.parse(row.value) as Partial<SocketLeaseRecord>;
+    const lease: SocketLeaseRecord = {
+      instanceId: String(parsed?.instanceId || ''),
+      updatedAtMs: Number(parsed?.updatedAtMs) || 0,
+      phone: parsed?.phone ? String(parsed.phone) : null,
+    };
+    s.cachedLease = { ...lease, checkedAtMs: Date.now() };
+    return lease;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSocketLeaseToDb(phone: string | null): Promise<void> {
+  const s = getSingleton();
+  const nowMs = Date.now();
+  const payload: SocketLeaseRecord = {
+    instanceId: s.instanceId,
+    updatedAtMs: nowMs,
+    phone,
+  };
+  s.cachedLease = { ...payload, checkedAtMs: nowMs };
+  try {
+    await prisma.setting.upsert({
+      where: { key: DB_SOCKET_LEASE_KEY },
+      update: { value: JSON.stringify(payload) },
+      create: { key: DB_SOCKET_LEASE_KEY, value: JSON.stringify(payload) },
+    });
+  } catch {}
+}
+
+async function releaseSocketLeaseInDb(): Promise<void> {
+  const s = getSingleton();
+  try {
+    const existing = await readSocketLeaseFromDb(0);
+    if (existing && existing.instanceId === s.instanceId) {
+      const cleared: SocketLeaseRecord = { instanceId: s.instanceId, updatedAtMs: 0, phone: null };
+      s.cachedLease = { ...cleared, checkedAtMs: Date.now() };
+      await prisma.setting.upsert({
+        where: { key: DB_SOCKET_LEASE_KEY },
+        update: { value: JSON.stringify(cleared) },
+        create: { key: DB_SOCKET_LEASE_KEY, value: JSON.stringify(cleared) },
+      });
+    }
+  } catch {}
+}
+
+function isAnotherInstanceActivelyHoldingLease(lease: SocketLeaseRecord | null): boolean {
+  if (!lease || !lease.instanceId || lease.updatedAtMs <= 0) return false;
+  const s = getSingleton();
+  if (lease.instanceId === s.instanceId) return false;
+  return Date.now() - lease.updatedAtMs < SOCKET_LEASE_TTL_MS;
+}
+
+function stopLeaseHeartbeat(): void {
+  const s = getSingleton();
+  if (s.leaseHeartbeatTimer) {
+    clearInterval(s.leaseHeartbeatTimer);
+    s.leaseHeartbeatTimer = null;
+  }
+}
+
+function startLeaseHeartbeat(): void {
+  const s = getSingleton();
+  stopLeaseHeartbeat();
+  const t = setInterval(() => {
+    if (s.sock && s.state.status === 'connected' && !isLiveMessagingDisabled()) {
+      void writeSocketLeaseToDb(s.state.connectedPhone);
+    } else {
+      stopLeaseHeartbeat();
+    }
+  }, 25_000);
+  (t as any)?.unref?.();
+  s.leaseHeartbeatTimer = t;
+}
+
+function ensureQrWatchdogStarted(): void {
+  if (isLiveMessagingDisabled()) return;
+  const s = getSingleton();
+  if (s.watchdogTimer) return;
+  const t = setInterval(async () => {
+    if (isLiveMessagingDisabled()) return;
+    try {
+      if (s.sock && s.state.status === 'connected') {
+        await writeSocketLeaseToDb(s.state.connectedPhone);
+        // Holder must be listening for relay requests; retry if the initial LISTEN connect failed
+        ensureRelayPgListenerStarted().catch(() => {});
+        return;
+      }
+      if (s.startingPromise) return;
+      const meta = await readSavedCredsMetadata();
+      if (!meta.hasCreds) return;
+      const lease = await readSocketLeaseFromDb(0);
+      if (isAnotherInstanceActivelyHoldingLease(lease)) {
+        s.replacedByAnotherInstance = true;
+        return;
+      }
+      // No active socket holder across any Cloud Run instance — reclaim & reconnect.
+      // Only overwrite local auth files from the DB backup when ANOTHER instance held the socket last;
+      // otherwise this instance's own disk files are newer than the (up to 45s stale) DB backup.
+      const lastHolderWasOther = Boolean(lease?.instanceId && lease.instanceId !== s.instanceId);
+      s.replacedByAnotherInstance = false;
+      await startWhatsAppQrConnection(false, lastHolderWasOther);
+    } catch {}
+  }, 30_000);
+  (t as any)?.unref?.();
+  s.watchdogTimer = t;
 }
 
 /**
@@ -337,12 +490,18 @@ export function getWhatsAppQrStatus(): WhatsAppQrState {
     };
   }
   const s = getSingleton();
-  // Auto-resume saved session on server boot if creds exist on disk or in DB
+  ensureQrWatchdogStarted();
+  // Auto-resume saved session on server boot if creds exist on disk or in DB (unless another instance holds an active lease)
   if (!s.autoStartChecked) {
     s.autoStartChecked = true;
     if (s.state.status === 'disconnected' && !s.replacedByAnotherInstance) {
       (async () => {
         try {
+          const lease = await readSocketLeaseFromDb(5000);
+          if (isAnotherInstanceActivelyHoldingLease(lease)) {
+            s.replacedByAnotherInstance = true;
+            return;
+          }
           const authDir = await resolveWritableAuthDir();
           const hasCreds = await restoreAuthDirFromDbIfNeeded(authDir);
           if (hasCreds && s.state.status === 'disconnected' && !s.replacedByAnotherInstance) {
@@ -417,6 +576,7 @@ export async function getWhatsAppQrStatusAsync(allowAutoStart = false): Promise<
     };
   }
   const s = getSingleton();
+  ensureQrWatchdogStarted();
   if (s.state.status === 'connected' && s.sock) {
     return { ...s.state };
   }
@@ -426,22 +586,32 @@ export async function getWhatsAppQrStatusAsync(allowAutoStart = false): Promise<
 
   const meta = await readSavedCredsMetadata();
   if (meta.hasCreds) {
-    if (
-      allowAutoStart &&
-      !s.autoStartChecked &&
-      !s.replacedByAnotherInstance &&
-      s.state.status === 'disconnected' &&
-      !s.startingPromise
-    ) {
+    const lease = await readSocketLeaseFromDb(5000);
+    if (isAnotherInstanceActivelyHoldingLease(lease)) {
+      s.replacedByAnotherInstance = true;
+      return {
+        status: 'connected',
+        qrDataUrl: null,
+        connectedPhone: lease?.phone || s.state.connectedPhone || meta.connectedPhone,
+        connectedName: s.state.connectedName || meta.connectedName || 'That Laundry Shop',
+        lastError: null,
+        updatedAt: new Date(lease!.updatedAtMs).toISOString(),
+      };
+    }
+
+    // No other instance is actively holding the WhatsApp QR socket — auto-recover immediately!
+    if (allowAutoStart && !s.startingPromise) {
       s.autoStartChecked = true;
-      startWhatsAppQrConnection(false).catch(() => {});
+      s.replacedByAnotherInstance = false;
+      const lastHolderWasOther = Boolean(lease?.instanceId && lease.instanceId !== s.instanceId);
+      startWhatsAppQrConnection(false, lastHolderWasOther).catch(() => {});
     }
     return {
-      status: 'connected',
+      status: s.startingPromise || allowAutoStart ? 'connecting' : 'disconnected',
       qrDataUrl: null,
       connectedPhone: s.state.connectedPhone || meta.connectedPhone,
       connectedName: s.state.connectedName || meta.connectedName || 'That Laundry Shop',
-      lastError: null,
+      lastError: s.state.lastError,
       updatedAt: s.state.updatedAt || new Date().toISOString(),
     };
   }
@@ -532,10 +702,12 @@ export async function startWhatsAppQrConnection(
         printQRInTerminal: false,
         browser: ['That Laundry Shop POS', 'Chrome', '122.0.0'],
         syncFullHistory: false,
+        shouldSyncHistoryMessage: () => true,
         markOnlineOnConnect: false,
       });
 
       s.sock = sock;
+      ensureQrWatchdogStarted();
 
       sock.ev.on('creds.update', async () => {
         await saveCreds();
@@ -575,6 +747,8 @@ export async function startWhatsAppQrConnection(
           const displayName = sock.user?.name || sock.user?.verifiedName || 'That Laundry Shop';
 
           s.replacedByAnotherInstance = false;
+          s.connectedAtMs = Date.now();
+          s.backfilledChatJids.clear();
           s.cachedCredsMeta = {
             hasCreds: true,
             connectedPhone: displayPhone,
@@ -589,6 +763,9 @@ export async function startWhatsAppQrConnection(
             lastError: null,
             updatedAt: new Date().toISOString(),
           };
+          await writeSocketLeaseToDb(displayPhone);
+          startLeaseHeartbeat();
+          ensureRelayPgListenerStarted().catch(() => {});
           scheduleBackupAuthDirToDb(authDir, 2000);
           console.log(`[WhatsApp QR Bridge] Connected as ${displayName} (${displayPhone})`);
         }
@@ -600,9 +777,11 @@ export async function startWhatsAppQrConnection(
           const loggedOut = statusCode === (DisconnectReason?.loggedOut ?? 401);
           const connectionReplaced = statusCode === (DisconnectReason?.connectionReplaced ?? 440);
 
+          stopLeaseHeartbeat();
           s.sock = null;
           if (loggedOut) {
             s.replacedByAnotherInstance = false;
+            await releaseSocketLeaseInDb();
             await clearAuthFromDiskAndDb();
             s.state = {
               status: 'disconnected',
@@ -614,7 +793,7 @@ export async function startWhatsAppQrConnection(
             };
           } else if (connectionReplaced) {
             // Another Cloud Run instance took over the WhatsApp socket — do NOT ping-pong in a 2.5s loop!
-            // Keep status as 'connected' and only reconnect on-demand if this instance must send an outbound message.
+            // Watchdog monitors DB_SOCKET_LEASE_KEY every 30s and automatically reclaims if that instance scales down.
             s.replacedByAnotherInstance = true;
             s.state = {
               ...s.state,
@@ -624,6 +803,7 @@ export async function startWhatsAppQrConnection(
               updatedAt: new Date().toISOString(),
             };
           } else {
+            await releaseSocketLeaseInDb();
             s.state = {
               ...s.state,
               status: 'connecting',
@@ -632,6 +812,7 @@ export async function startWhatsAppQrConnection(
             };
             setTimeout(() => {
               if (!s.replacedByAnotherInstance) {
+                // Same-instance reconnect after a network blip: keep this instance's newer on-disk Signal sessions.
                 startWhatsAppQrConnection(false).catch(() => {});
               }
             }, 2500);
@@ -672,53 +853,6 @@ export async function startWhatsAppQrConnection(
           return;
         }
 
-        let phoneDigits = await resolvePhoneDigitsAsync(
-          sock,
-          remoteJid,
-          m.key.remoteJidAlt,
-          [m.key.senderPn, m.key.participantAlt, m.key.participant]
-        );
-        if (!phoneDigits || phoneDigits.length < 6) return;
-
-        // Prevent unresolved WhatsApp @lid (14-15 digit internal Linked Identity like 70046772645922)
-        // from ever creating ghost duplicate threads alongside the customer's real phone number!
-        if (remoteJid.endsWith('@lid')) {
-          const rawLidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
-          if (rawLidDigits && phoneDigits === rawLidDigits) {
-            const pushName = String(m.pushName || '').trim();
-            let resolvedFromDb = '';
-            if (pushName.length >= 3) {
-              try {
-                const nameMatches = await prisma.socialConversation.findMany({
-                  where: {
-                    channel: 'whatsapp',
-                    contactName: { equals: pushName, mode: 'insensitive' },
-                  },
-                  select: { externalContactId: true },
-                  take: 3,
-                });
-                const realPhoneMatches = nameMatches
-                  .map((r) => String(r.externalContactId || '').replace(/\D/g, ''))
-                  .filter((d) => d.length >= 7 && d.length <= 13);
-                if (realPhoneMatches.length === 1) {
-                  resolvedFromDb = realPhoneMatches[0];
-                }
-              } catch {}
-            }
-
-            if (resolvedFromDb) {
-              phoneDigits = resolvedFromDb;
-              rememberLidMapping(remoteJid, resolvedFromDb);
-            } else if (rawLidDigits.length >= 14) {
-              // Skip creating a ghost +7004... thread; Meta Cloud API delivers the real phone number
-              console.warn(
-                `[WhatsApp QR Bridge] Skipping unresolved @lid (${rawLidDigits}) to prevent ghost duplicate thread.`
-              );
-              return;
-            }
-          }
-        }
-
         const inner = unwrapWhatsAppMessageContent(m.message);
         if (!inner) return;
 
@@ -733,6 +867,107 @@ export async function startWhatsAppQrConnection(
             inner?.templateButtonReplyMessage?.selectedDisplayText ||
             ''
         ).trim();
+
+        const createdAtIso = extractWhatsAppMessageTimestampIso(m);
+        const createdAtMs = new Date(createdAtIso).getTime();
+
+        let phoneDigits = await resolvePhoneDigitsAsync(
+          sock,
+          remoteJid,
+          m.key.remoteJidAlt,
+          [m.key.senderPn, m.key.participantAlt, m.key.participant]
+        );
+        if (!phoneDigits || phoneDigits.length < 6) return;
+
+        // Prevent unresolved WhatsApp @lid (14-15 digit internal Linked Identity like 70046772645922)
+        // from ever creating ghost duplicate threads alongside the customer's real phone number!
+        if (remoteJid.endsWith('@lid')) {
+          const rawLidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+          if (rawLidDigits && phoneDigits === rawLidDigits) {
+            let resolvedFromDb = '';
+            // Only the text-correlation match is confident enough to remember for later messages from this LID.
+            let isHighConfidenceMatch = false;
+
+            // 1. Inbound text + timestamp (±90s) correlation with the Meta Cloud API copy.
+            //    Require a non-trivial text AND exactly one matching conversation, so common replies
+            //    like "ok" / "thank you" from different customers can never be cross-attributed.
+            if (!m.key.fromMe && textBody && textBody.length >= 6 && Number.isFinite(createdAtMs)) {
+              try {
+                const cloudMatches = await prisma.socialMessage.findMany({
+                  where: {
+                    channel: 'whatsapp',
+                    direction: 'inbound',
+                    text: { equals: textBody },
+                    createdAt: {
+                      gte: new Date(createdAtMs - 90_000),
+                      lte: new Date(createdAtMs + 90_000),
+                    },
+                  },
+                  select: { conversationId: true },
+                  take: 5,
+                });
+                const distinctConvIds = Array.from(
+                  new Set(cloudMatches.map((r) => r.conversationId).filter(Boolean))
+                );
+                if (distinctConvIds.length === 1) {
+                  const convRow = await prisma.socialConversation.findUnique({
+                    where: { id: distinctConvIds[0] },
+                    select: { externalContactId: true },
+                  });
+                  const candDigits = String(convRow?.externalContactId || '').replace(/\D/g, '');
+                  if (candDigits.length >= 7 && candDigits.length <= 15 && candDigits !== rawLidDigits) {
+                    resolvedFromDb = candDigits;
+                    isHighConfidenceMatch = true;
+                  }
+                }
+              } catch {}
+            }
+
+            // 2. Contact name lookup: only conversations active within the last 15 minutes, and only
+            //    when exactly one matches (duplicate names like 2x "Anthony" must not be guessed).
+            const pushNameLookup = String(m.pushName || '').trim();
+            if (!resolvedFromDb && !m.key.fromMe && pushNameLookup.length >= 3) {
+              try {
+                const nameMatches = await prisma.socialConversation.findMany({
+                  where: {
+                    channel: 'whatsapp',
+                    contactName: { equals: pushNameLookup, mode: 'insensitive' },
+                    lastMessageAt: { gte: new Date(Date.now() - 15 * 60 * 1000) },
+                  },
+                  orderBy: { lastMessageAt: 'desc' },
+                  select: { externalContactId: true },
+                  take: 5,
+                });
+                const realPhoneMatches = Array.from(
+                  new Set(
+                    nameMatches
+                      .map((r) => String(r.externalContactId || '').replace(/\D/g, ''))
+                      .filter((d) => d.length >= 7 && d.length <= 13 && d !== rawLidDigits)
+                  )
+                );
+                if (realPhoneMatches.length === 1) {
+                  resolvedFromDb = realPhoneMatches[0];
+                }
+              } catch {}
+            }
+
+            if (resolvedFromDb) {
+              phoneDigits = resolvedFromDb;
+              // NEVER write heuristic guesses into Baileys' own lid-mapping store: Baileys uses it to
+              // route OUTBOUND encryption (PN -> LID), so a wrong pair could deliver messages to the wrong person.
+              // Only keep high-confidence matches in our in-memory map for this process.
+              if (isHighConfidenceMatch) {
+                rememberLidMapping(remoteJid, resolvedFromDb);
+              }
+            } else if (rawLidDigits.length >= 14) {
+              // Skip creating a ghost +7004... thread; Meta Cloud API delivers the real phone number
+              console.warn(
+                `[WhatsApp QR Bridge] Skipping unresolved @lid (${rawLidDigits}) to prevent ghost duplicate thread.`
+              );
+              return;
+            }
+          }
+        }
 
         // Preserve non-text message types (voice notes, locations, documents, contacts, stickers)
         if (!textBody) {
@@ -872,7 +1107,6 @@ export async function startWhatsAppQrConnection(
         const fromMe = Boolean(m.key.fromMe);
         const displayPhone = formatDisplayPhone(phoneDigits, '66');
         const pushName = !fromMe && m.pushName ? String(m.pushName).trim() : '';
-        const createdAtIso = extractWhatsAppMessageTimestampIso(m);
 
         const {
           recordInboundSocialMessageInternal,
@@ -906,11 +1140,35 @@ export async function startWhatsAppQrConnection(
             contactPhone: displayPhone,
             text: textBody || '📷 [Sent a photo via WhatsApp]',
             imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
+            attachments: attachments.length > 0 ? attachments : undefined,
             senderName: 'Admin (WhatsApp App)',
             messageId: msgId ? `msg_wa_echo_${msgId}` : undefined,
             createdAt: createdAtIso,
             isHistorySync: opts.isHistorySync,
           });
+        }
+
+        // On-demand gap backfill: the first time an active chat emits a live message on this socket
+        // (e.g. after reconnect), pull the preceding 15 messages from the primary device so any
+        // WA Web replies sent during a disconnect window are recovered into Omnichannel Hub!
+        if (
+          !opts.isHistorySync &&
+          m.key?.id &&
+          m.key?.remoteJid &&
+          typeof sock?.fetchMessageHistory === 'function'
+        ) {
+          const prevBackfill = s.backfilledChatJids.get(remoteJid) || 0;
+          if (Date.now() - prevBackfill > 15 * 60 * 1000) {
+            s.backfilledChatJids.set(remoteJid, Date.now());
+            if (s.backfilledChatJids.size > 500) {
+              const firstKey = s.backfilledChatJids.keys().next().value;
+              if (firstKey) s.backfilledChatJids.delete(firstKey);
+            }
+            // WAProto.HistorySyncOnDemandRequest.oldestMsgTimestampMs expects epoch milliseconds
+            const anchorMs =
+              Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now();
+            sock.fetchMessageHistory(15, m.key, anchorMs).catch(() => {});
+          }
         }
       };
 
@@ -937,6 +1195,14 @@ export async function startWhatsAppQrConnection(
               continue;
             }
             rememberLidMapping(jid, ch?.pnJid || ch?.lidJid);
+            if (Array.isArray(ch?.messages) && ch.messages.length > 0) {
+              for (const rawItem of ch.messages.slice(-10)) {
+                const msgObj = rawItem?.message?.key ? rawItem.message : rawItem;
+                if (msgObj?.key && msgObj?.message) {
+                  await ingestWhatsAppMessage(msgObj, { isHistorySync: true });
+                }
+              }
+            }
             // Note: In Baileys, unreadCount === -1 means explicitly "Marked as Unread", so only treat === 0 as cleared!
             const cleared =
               ch?.unreadCount === 0 ||
@@ -1044,7 +1310,7 @@ export async function startWhatsAppQrConnection(
                   new Date(extractWhatsAppMessageTimestampIso(a)).getTime() -
                   new Date(extractWhatsAppMessageTimestampIso(b)).getTime()
               )
-              .slice(-400);
+              .slice(-800);
             for (const m of recentMsgs) {
               await ingestWhatsAppMessage(m, { isHistorySync: true });
             }
@@ -1113,6 +1379,9 @@ export async function disconnectWhatsAppQrSession(clearFiles = true): Promise<Wh
     };
   }
   const s = getSingleton();
+  stopLeaseHeartbeat();
+  cleanupRelayPgClient();
+  await releaseSocketLeaseInDb();
   if (s.sock) {
     try {
       await s.sock.logout?.();
@@ -1136,10 +1405,260 @@ export async function disconnectWhatsAppQrSession(clearFiles = true): Promise<Wh
   return { ...s.state };
 }
 
+function cleanupRelayPgClient(): void {
+  const s = getSingleton();
+  if (s.relayKeepaliveTimer) {
+    clearInterval(s.relayKeepaliveTimer);
+    s.relayKeepaliveTimer = null;
+  }
+  const c = s.relayPgClient;
+  s.relayPgClient = null;
+  if (c) {
+    c.removeAllListeners();
+    c.end().catch(() => {});
+  }
+}
+
+async function ensureRelayPgListenerStarted(): Promise<void> {
+  if (isLiveMessagingDisabled()) return;
+  const s = getSingleton();
+  if (s.relayPgClient) return;
+  if (s.relayConnectingPromise) return s.relayConnectingPromise;
+
+  const connStr = process.env.DIRECT_URL || process.env.DATABASE_URL || '';
+  if (!connStr) return;
+
+  s.relayConnectingPromise = (async () => {
+    try {
+      const isLocalOrSocket =
+        connStr.includes('localhost') ||
+        connStr.includes('127.0.0.1') ||
+        connStr.includes('/cloudsql/');
+      const client = new PgClient({
+        connectionString: connStr,
+        ssl: isLocalOrSocket ? false : { rejectUnauthorized: false },
+        keepAlive: true,
+        connectionTimeoutMillis: 8000,
+      });
+
+      client.on('notification', async (msg) => {
+        if (msg.channel !== PG_QR_RELAY_CHANNEL || !msg.payload) return;
+        try {
+          const parsed = JSON.parse(msg.payload);
+          if (!parsed || typeof parsed !== 'object') return;
+
+          if (parsed.kind === 'ack' && parsed.requestId) {
+            const waiter = s.pendingRelayWaiters.get(String(parsed.requestId));
+            if (waiter) {
+              s.pendingRelayWaiters.delete(String(parsed.requestId));
+              waiter({ ok: Boolean(parsed.ok), error: parsed.error || undefined });
+            }
+            return;
+          }
+
+          if (parsed.kind === 'mark_read' && parsed.phone) {
+            if (s.sock && s.state.status === 'connected') {
+              const digits = String(parsed.phone).replace(/\D/g, '');
+              const lastKey = s.lastInboundKeys.get(digits);
+              if (lastKey && typeof s.sock.readMessages === 'function') {
+                await s.sock.readMessages([lastKey]).catch(() => {});
+                s.lastInboundKeys.delete(digits);
+              }
+            }
+            return;
+          }
+
+          if (parsed.kind === 'req' && parsed.requestId) {
+            if (!s.sock || s.state.status !== 'connected') return;
+            if (parsed.targetInstanceId && parsed.targetInstanceId !== s.instanceId) return;
+
+            const reqId = String(parsed.requestId);
+            const reqKey = `wa_qr_relay_req_${reqId}`;
+            const resKey = `wa_qr_relay_res_${reqId}`;
+            const row = await prisma.setting.findUnique({ where: { key: reqKey } });
+            if (!row?.value) return;
+
+            // Atomic claim: exactly one side deletes the request row — this holder (=> MUST send)
+            // or the requester on timeout (=> cancelled, requester may safely fall back to Cloud API).
+            // Prevents the customer receiving the same message twice (QR late + Cloud fallback).
+            const claim = await prisma.setting.deleteMany({ where: { key: reqKey } });
+            if (claim.count !== 1) return;
+
+            const sendParams = JSON.parse(row.value);
+            const sendRes = await executeLocalWhatsAppQrSend(sendParams);
+            const resJson = JSON.stringify(sendRes);
+
+            await prisma.setting.upsert({
+              where: { key: resKey },
+              update: { value: resJson },
+              create: { key: resKey, value: resJson },
+            });
+            const ackPayload = JSON.stringify({
+              kind: 'ack',
+              requestId: reqId,
+              ok: sendRes.ok,
+              error: sendRes.error,
+            });
+            await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${ackPayload})`.catch(
+              () => {}
+            );
+          }
+        } catch (err) {
+          console.warn('[WhatsApp QR Relay] Notification handler error:', err);
+        }
+      });
+
+      client.on('error', () => {
+        cleanupRelayPgClient();
+        if (s.sock && s.state.status === 'connected') {
+          setTimeout(() => ensureRelayPgListenerStarted().catch(() => {}), 2500);
+        }
+      });
+
+      client.on('end', () => {
+        cleanupRelayPgClient();
+        if (s.sock && s.state.status === 'connected') {
+          setTimeout(() => ensureRelayPgListenerStarted().catch(() => {}), 2500);
+        }
+      });
+
+      await client.connect();
+      await client.query(`LISTEN ${PG_QR_RELAY_CHANNEL}`);
+      s.relayPgClient = client;
+
+      const kt = setInterval(() => {
+        if (s.relayPgClient) {
+          s.relayPgClient.query('SELECT 1').catch(() => {
+            cleanupRelayPgClient();
+            if (s.sock && s.state.status === 'connected') {
+              setTimeout(() => ensureRelayPgListenerStarted().catch(() => {}), 2000);
+            }
+          });
+        }
+      }, 25_000);
+      (kt as any)?.unref?.();
+      s.relayKeepaliveTimer = kt;
+    } catch {
+      cleanupRelayPgClient();
+    } finally {
+      s.relayConnectingPromise = null;
+    }
+  })();
+
+  return s.relayConnectingPromise;
+}
+
+export interface WhatsAppQrSendResult {
+  ok: boolean;
+  error?: string;
+  /**
+   * The live QR holder accepted (claimed) the message but no result arrived in time.
+   * It may already be delivered — callers MUST NOT fall back to Cloud API (would duplicate the message).
+   */
+  uncertain?: boolean;
+}
+
+async function relayWhatsAppQrSendToActiveInstance(
+  params: {
+    phone: string;
+    countryCode?: string;
+    text?: string;
+    attachments?: SocialMessageAttachment[];
+  },
+  targetInstanceId: string,
+  timeoutMs = 4500
+): Promise<WhatsAppQrSendResult> {
+  const s = getSingleton();
+  const requestId = crypto.randomUUID();
+  const reqKey = `wa_qr_relay_req_${requestId}`;
+  const resKey = `wa_qr_relay_res_${requestId}`;
+  let requestCreated = false;
+
+  // Wait for the holder's result via PG ack (fast) or DB poll (fallback). Resolves null on timeout.
+  const waitForResult = (waitMs: number) =>
+    new Promise<WhatsAppQrSendResult | null>((resolve) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (res: WhatsAppQrSendResult | null) => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer) clearInterval(pollTimer);
+        if (killTimer) clearTimeout(killTimer);
+        s.pendingRelayWaiters.delete(requestId);
+        resolve(res);
+      };
+      s.pendingRelayWaiters.set(requestId, (res) => finish(res));
+      pollTimer = setInterval(async () => {
+        try {
+          const resRow = await prisma.setting.findUnique({ where: { key: resKey } });
+          if (resRow?.value) finish(JSON.parse(resRow.value));
+        } catch {}
+      }, 250);
+      killTimer = setTimeout(() => finish(null), waitMs);
+    });
+
+  try {
+    ensureRelayPgListenerStarted().catch(() => {});
+
+    await prisma.setting.create({
+      data: { key: reqKey, value: JSON.stringify(params) },
+    });
+    requestCreated = true;
+
+    const notifyPayload = JSON.stringify({ kind: 'req', requestId, targetInstanceId });
+    await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${notifyPayload})`;
+
+    const first = await waitForResult(timeoutMs);
+    if (first) return first;
+
+    // Timed out: try to cancel. If we delete the request row, the holder never claimed it,
+    // so it will never send — safe for the caller to fall back to Cloud API.
+    const cancel = await prisma.setting.deleteMany({ where: { key: reqKey } });
+    if (cancel.count === 1) {
+      return { ok: false, error: 'WhatsApp QR relay timed out (not sent)' };
+    }
+
+    // The holder already claimed the message and is sending it (e.g. large attachment upload).
+    const late = await waitForResult(15_000);
+    if (late) return late;
+    return {
+      ok: false,
+      uncertain: true,
+      error: 'ส่งผ่าน WhatsApp QR แล้ว แต่ยังไม่ได้รับผลยืนยัน (ไม่ส่งซ้ำทาง Cloud API เพื่อกันลูกค้าได้ข้อความซ้ำ)',
+    };
+  } catch (err: any) {
+    // If we never created the request, or we can still delete it, the holder never claimed it
+    // => safe for the caller to fall back. Otherwise the holder may be sending it right now.
+    if (!requestCreated) {
+      return { ok: false, error: err?.message || 'WhatsApp QR relay failed' };
+    }
+    const cancel = await prisma.setting
+      .deleteMany({ where: { key: reqKey } })
+      .catch(() => ({ count: 0 }));
+    return {
+      ok: false,
+      uncertain: cancel.count === 1 ? undefined : true,
+      error: err?.message || 'WhatsApp QR relay failed',
+    };
+  } finally {
+    s.pendingRelayWaiters.delete(requestId);
+    await prisma.setting
+      .deleteMany({ where: { key: { in: [reqKey, resKey] } } })
+      .catch(() => {});
+  }
+}
+
 async function ensureWhatsAppQrReadyForSend(timeoutMs = 12000): Promise<boolean> {
   const s = getSingleton();
   if (s.state.status === 'connected' && s.sock) {
     return true;
+  }
+
+  // Never steal a healthy QR socket from another Cloud Run instance!
+  const lease = await readSocketLeaseFromDb(2000);
+  if (isAnotherInstanceActivelyHoldingLease(lease)) {
+    return false;
   }
 
   const meta = await readSavedCredsMetadata();
@@ -1147,10 +1666,10 @@ async function ensureWhatsAppQrReadyForSend(timeoutMs = 12000): Promise<boolean>
     return false;
   }
 
-  const wasReplaced = s.replacedByAnotherInstance;
+  const lastHolderWasOther = Boolean(lease?.instanceId && lease.instanceId !== s.instanceId);
   s.replacedByAnotherInstance = false;
   if (!s.startingPromise && (!s.sock || s.state.status !== 'connected')) {
-    startWhatsAppQrConnection(false, wasReplaced).catch(() => {});
+    startWhatsAppQrConnection(false, lastHolderWasOther).catch(() => {});
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -1164,19 +1683,15 @@ async function ensureWhatsAppQrReadyForSend(timeoutMs = 12000): Promise<boolean>
   return Boolean(s.state.status === 'connected' && s.sock);
 }
 
-export async function sendDirectWhatsAppQrMessage(params: {
+async function executeLocalWhatsAppQrSend(params: {
   phone: string;
   countryCode?: string;
   text?: string;
   attachments?: SocialMessageAttachment[];
 }): Promise<{ ok: boolean; error?: string }> {
-  if (isLiveMessagingDisabled()) {
-    return { ok: false, error: getLiveMessagingDisabledReason('WhatsApp') };
-  }
   const s = getSingleton();
-  const ready = await ensureWhatsAppQrReadyForSend(12000);
-  if (!ready || !s.sock) {
-    return { ok: false, error: 'WhatsApp QR session is not connected' };
+  if (!s.sock || s.state.status !== 'connected') {
+    return { ok: false, error: 'WhatsApp QR session is not connected on this instance' };
   }
 
   try {
@@ -1188,6 +1703,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
     const text = (params.text || '').trim();
     const imageAtts = (params.attachments || []).filter((a) => a.type === 'image' && a.url);
     const videoAtts = (params.attachments || []).filter((a) => a.type === 'video' && a.url);
+    const fileAtts = (params.attachments || []).filter((a) => a.type === 'file' && a.url);
 
     const loadAttachmentBuffer = async (urlStr: string): Promise<Buffer | null> => {
       if (urlStr.startsWith('data:')) {
@@ -1208,7 +1724,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
       return null;
     };
 
-    if (imageAtts.length > 0 || videoAtts.length > 0) {
+    if (imageAtts.length > 0 || videoAtts.length > 0 || fileAtts.length > 0) {
       let captionSent = false;
       let sentMediaCount = 0;
       for (let i = 0; i < imageAtts.length; i++) {
@@ -1244,6 +1760,33 @@ export async function sendDirectWhatsAppQrMessage(params: {
           }
         }
       }
+      for (let i = 0; i < fileAtts.length; i++) {
+        const att = fileAtts[i];
+        const docBuffer = await loadAttachmentBuffer((att.url || '').trim());
+        if (docBuffer) {
+          const caption = !captionSent && text ? text : undefined;
+          if (caption) captionSent = true;
+          const fileName = att.name || 'document.pdf';
+          const lowerName = fileName.toLowerCase();
+          const mimetype = lowerName.endsWith('.pdf')
+            ? 'application/pdf'
+            : lowerName.endsWith('.xlsx')
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : lowerName.endsWith('.csv')
+            ? 'text/csv'
+            : 'application/octet-stream';
+          const sent = await s.sock.sendMessage(jid, {
+            document: docBuffer,
+            mimetype,
+            fileName,
+            ...(caption ? { caption } : {}),
+          });
+          sentMediaCount++;
+          if (sent?.key?.id) {
+            s.sentMessageIds.add(String(sent.key.id));
+          }
+        }
+      }
       if (!captionSent && text) {
         const sent = await s.sock.sendMessage(jid, { text });
         if (sent?.key?.id) s.sentMessageIds.add(String(sent.key.id));
@@ -1251,7 +1794,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
       if (sentMediaCount === 0) {
         return {
           ok: false,
-          error: 'Failed to load or send image/video attachment via WhatsApp QR',
+          error: 'Failed to load or send attachment via WhatsApp QR',
         };
       }
       return { ok: true };
@@ -1272,6 +1815,36 @@ export async function sendDirectWhatsAppQrMessage(params: {
   }
 }
 
+export async function sendDirectWhatsAppQrMessage(params: {
+  phone: string;
+  countryCode?: string;
+  text?: string;
+  attachments?: SocialMessageAttachment[];
+}): Promise<WhatsAppQrSendResult> {
+  if (isLiveMessagingDisabled()) {
+    return { ok: false, error: getLiveMessagingDisabledReason('WhatsApp') };
+  }
+  const s = getSingleton();
+
+  // 1. Fast path: this Cloud Run instance holds the open WhatsApp QR socket
+  if (s.state.status === 'connected' && s.sock) {
+    return executeLocalWhatsAppQrSend(params);
+  }
+
+  // 2. Multi-instance non-stealing path: relay via PG LISTEN/NOTIFY to whichever instance holds the live socket!
+  const lease = await readSocketLeaseFromDb(2000);
+  if (isAnotherInstanceActivelyHoldingLease(lease)) {
+    return relayWhatsAppQrSendToActiveInstance(params, lease!.instanceId, 4500);
+  }
+
+  // 3. No active holder anywhere: reclaim socket locally and send
+  const ready = await ensureWhatsAppQrReadyForSend(12000);
+  if (!ready || !s.sock) {
+    return { ok: false, error: 'WhatsApp QR session is not connected' };
+  }
+  return executeLocalWhatsAppQrSend(params);
+}
+
 /**
  * 2-way read sync: when staff read a WhatsApp chat in our Omnichannel Hub,
  * send the read receipt back to the linked WhatsApp device so both stay in sync.
@@ -1279,15 +1852,27 @@ export async function sendDirectWhatsAppQrMessage(params: {
 export async function markWhatsAppChatReadOnDevice(phoneOrExtId?: string | null): Promise<void> {
   if (isLiveMessagingDisabled()) return;
   try {
-    const s = getSingleton();
-    if (!s.sock || s.state.status !== 'connected' || !phoneOrExtId) return;
+    if (!phoneOrExtId) return;
     const digits = String(phoneOrExtId).replace(/\D/g, '');
     if (digits.length < 7) return;
 
-    const lastKey = s.lastInboundKeys.get(digits);
-    if (lastKey && typeof s.sock.readMessages === 'function') {
-      await s.sock.readMessages([lastKey]);
-      s.lastInboundKeys.delete(digits);
+    const s = getSingleton();
+    if (s.sock && s.state.status === 'connected') {
+      const lastKey = s.lastInboundKeys.get(digits);
+      if (lastKey && typeof s.sock.readMessages === 'function') {
+        await s.sock.readMessages([lastKey]);
+        s.lastInboundKeys.delete(digits);
+      }
+      return;
+    }
+
+    // If another Cloud Run instance holds the live QR socket, forward the read-receipt signal to it
+    const lease = await readSocketLeaseFromDb(5000);
+    if (isAnotherInstanceActivelyHoldingLease(lease)) {
+      const payload = JSON.stringify({ kind: 'mark_read', phone: digits });
+      await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${payload})`.catch(
+        () => {}
+      );
     }
   } catch (err) {
     // Non-fatal: never block UI if read-receipt push fails

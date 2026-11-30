@@ -593,6 +593,13 @@ export async function createTopUpOnlinePaymentAction(
           updatedAt: new Date(),
         },
       });
+      await publishOrderEvent({
+        type: 'customer.updated',
+        customerId: params.customerId,
+        updatedAt: new Date(),
+        action: 'topup_pending',
+        actorName: authUser.name || authUser.email || 'Staff',
+      }).catch(() => {});
     } catch (dbErr) {
       console.error('[Beam TopUp] Failed to save pending transaction intent:', dbErr);
     }
@@ -710,5 +717,270 @@ export async function checkTopUpPaymentStatusAction(
   } catch (err: any) {
     console.error('[Beam TopUp] checkTopUpPaymentStatusAction error:', err);
     return { success: false, isPaid: false, error: err.message };
+  }
+}
+
+export interface AllJobsTopUpItem {
+  id: string;
+  receiptNo: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  customerMemberId: string;
+  currentWalletBalance: number;
+  paidAmount: number;
+  bonusAmount: number;
+  totalCredit: number;
+  packageName: string;
+  paymentChannel: string;
+  isBeam: boolean;
+  isWise: boolean;
+  status: 'PENDING' | 'COMPLETED' | 'CANCELLED';
+  paymentLinkId: string | null;
+  paymentUrl: string | null;
+  slipImageUrl: string | null;
+  branchId: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Fetch all Top-Up records (both pending/cancelled Beam Payment Links and completed Top-Ups across all channels)
+ * for the All Jobs Top-Up tab.
+ */
+export async function getAllJobsTopUpListAction(params?: { limit?: number }): Promise<{
+  success: boolean;
+  items: AllJobsTopUpItem[];
+  pendingBeamCount: number;
+  error?: string;
+}> {
+  try {
+    const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    const limit = Math.min(Math.max(Number(params?.limit) || 300, 1), 1000);
+
+    const rows = await prisma.transaction.findMany({
+      where: {
+        type: { in: ['TOPUP', 'BEAM_TOPUP_PENDING'] },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      include: {
+        Customer: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            memberId: true,
+            creditBalance: true,
+            branchId: true,
+          },
+        },
+      },
+    });
+
+    const allowedSet =
+      authUser.allowedBranchIds === 'ALL'
+        ? null
+        : new Set(authUser.allowedBranchIds);
+
+    const items: AllJobsTopUpItem[] = [];
+    let pendingBeamCount = 0;
+
+    for (const row of rows) {
+      // Skip BEAM_TOPUP_PENDING intent once COMPLETED because processTopUpAction already created a TOPUP row
+      if (row.type === 'BEAM_TOPUP_PENDING' && row.status === 'COMPLETED') {
+        continue;
+      }
+
+      let meta: Record<string, any> = {};
+      if (row.description) {
+        try {
+          const parsed = JSON.parse(row.description);
+          if (parsed && typeof parsed === 'object') meta = parsed;
+        } catch {}
+      }
+
+      const effectiveBranchId: string | null =
+        meta.branchId || row.Customer?.branchId || null;
+
+      if (allowedSet && effectiveBranchId && !allowedSet.has(effectiveBranchId)) {
+        continue;
+      }
+
+      const rawChannel =
+        row.type === 'BEAM_TOPUP_PENDING'
+          ? 'BEAM Gateway'
+          : String(meta.paymentChannel || 'Transfer');
+      const isBeam =
+        row.type === 'BEAM_TOPUP_PENDING' || /beam/i.test(rawChannel);
+      const isWise = /wise/i.test(rawChannel);
+
+      const normalizedStatus: 'PENDING' | 'COMPLETED' | 'CANCELLED' =
+        row.status === 'PENDING'
+          ? 'PENDING'
+          : row.status === 'CANCELLED'
+            ? 'CANCELLED'
+            : 'COMPLETED';
+
+      if (normalizedStatus === 'PENDING') {
+        pendingBeamCount += 1;
+      }
+
+      const paidAmount = Number(meta.paidAmount ?? row.amount) || 0;
+      const bonusAmount = Number(meta.bonusAmount) || 0;
+      const totalCredit =
+        Number(meta.totalCredit) || Math.round((paidAmount + bonusAmount) * 100) / 100;
+
+      items.push({
+        id: row.id,
+        receiptNo: row.id,
+        customerId: row.memberId,
+        customerName: row.Customer?.name || 'Customer',
+        customerPhone: row.Customer?.phone || '',
+        customerMemberId: row.Customer?.memberId || '',
+        currentWalletBalance: Number(row.Customer?.creditBalance) || 0,
+        paidAmount,
+        bonusAmount,
+        totalCredit,
+        packageName: String(meta.packageName || 'TOPUP'),
+        paymentChannel: rawChannel,
+        isBeam,
+        isWise,
+        status: normalizedStatus,
+        paymentLinkId: meta.paymentLinkId ? String(meta.paymentLinkId) : null,
+        paymentUrl: meta.paymentUrl ? String(meta.paymentUrl) : null,
+        slipImageUrl: meta.slipImageUrl ? String(meta.slipImageUrl) : null,
+        branchId: effectiveBranchId,
+        createdBy: String(meta.createdBy || meta.actorName || 'Staff'),
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      });
+    }
+
+    return {
+      success: true,
+      items,
+      pendingBeamCount,
+    };
+  } catch (err: any) {
+    console.error('[AllJobs TopUp] getAllJobsTopUpListAction error:', err);
+    return {
+      success: false,
+      items: [],
+      pendingBeamCount: 0,
+      error: err?.message || 'Failed to load top-up transactions',
+    };
+  }
+}
+
+/**
+ * Cancel a pending Beam Top-Up payment link so it stops appearing as awaiting payment.
+ */
+export async function cancelPendingBeamTopUpAction(transactionId: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  try {
+    await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ['rider'],
+    });
+
+    const tx = await prisma.transaction.findUnique({
+      where: { id: transactionId },
+    });
+
+    if (!tx || tx.type !== 'BEAM_TOPUP_PENDING') {
+      return { success: false, error: 'ไม่พบรายการ Beam Top-Up ที่รอชำระ' };
+    }
+    if (tx.status !== 'PENDING') {
+      return { success: false, error: `รายการนี้อยู่ในสถานะ ${tx.status} แล้ว` };
+    }
+
+    let meta: Record<string, any> = {};
+    try {
+      meta = JSON.parse(tx.description || '{}');
+    } catch {}
+
+    if (meta.paymentLinkId) {
+      await disableBeamPaymentLink(String(meta.paymentLinkId)).catch(() => {});
+    }
+
+    await prisma.transaction.update({
+      where: { id: tx.id },
+      data: {
+        status: 'CANCELLED',
+        updatedAt: new Date(),
+      },
+    });
+
+    await publishOrderEvent({
+      type: 'customer.updated',
+      customerId: tx.memberId,
+      updatedAt: new Date(),
+      action: 'topup_cancelled',
+      actorName: 'Staff',
+    }).catch(() => {});
+
+    return { success: true };
+  } catch (err: any) {
+    console.error('[AllJobs TopUp] cancelPendingBeamTopUpAction error:', err);
+    return {
+      success: false,
+      error: err?.message || 'Failed to cancel pending Beam top-up',
+    };
+  }
+}
+
+/**
+ * Lightweight COUNT(*) query for the All Jobs Top-Up tab Pending badge.
+ */
+export async function getPendingTopUpCountAction(): Promise<{
+  success: boolean;
+  count: number;
+}> {
+  try {
+    const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+
+    if (authUser.allowedBranchIds === 'ALL') {
+      const count = await prisma.transaction.count({
+        where: {
+          type: { in: ['TOPUP', 'BEAM_TOPUP_PENDING'] },
+          status: 'PENDING',
+        },
+      });
+      return { success: true, count };
+    }
+
+    const allowedSet = new Set(authUser.allowedBranchIds);
+    const pendingRows = await prisma.transaction.findMany({
+      where: {
+        type: { in: ['TOPUP', 'BEAM_TOPUP_PENDING'] },
+        status: 'PENDING',
+      },
+      select: {
+        description: true,
+        Customer: { select: { branchId: true } },
+      },
+    });
+
+    let count = 0;
+    for (const row of pendingRows) {
+      let branchId: string | null = row.Customer?.branchId || null;
+      if (row.description) {
+        try {
+          const parsed = JSON.parse(row.description);
+          if (parsed?.branchId) branchId = parsed.branchId;
+        } catch {}
+      }
+      if (!branchId || allowedSet.has(branchId)) {
+        count += 1;
+      }
+    }
+
+    return { success: true, count };
+  } catch {
+    return { success: false, count: 0 };
   }
 }
