@@ -680,7 +680,25 @@ export default function RiderPage() {
   const capturedPhotosRef = useRef<Record<string, CapturedPhotoEntry[]>>({});
   const photoSeqRef = useRef<Record<string, number>>({});
   const [isNativeApp, setIsNativeApp] = useState(false);
+  const [nativeAppVersion, setNativeAppVersion] = useState<string | null>(null);
   const [showOnlinePopup, setShowOnlinePopup] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const addCapturedPhotoRef = useRef<
+    ((captureKey: string, rawInput: File | Blob, fileBaseName: string) => Promise<void>) | null
+  >(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(typeof navigator !== "undefined" ? navigator.onLine !== false : true);
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
 
   useEffect(() => {
     capturedPhotosRef.current = capturedPhotos;
@@ -722,6 +740,95 @@ export default function RiderPage() {
   const [riderNoteInput, setRiderNoteInput] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [previewChatImage, setPreviewChatImage] = useState<string | null>(null);
+
+  const selectedJobRef = useRef<RiderTask | null>(null);
+  const showOnlinePopupRef = useRef(false);
+  const activeTabRef = useRef("myjobs");
+  const lastBackPressRef = useRef(0);
+  selectedJobRef.current = selectedJob;
+  showOnlinePopupRef.current = showOnlinePopup;
+  activeTabRef.current = activeTab;
+
+  // Backward-compatible @capacitor/app listeners (only active when native APK includes App plugin)
+  useEffect(() => {
+    let isDisposed = false;
+    const handles: Array<{ remove: () => Promise<void> }> = [];
+
+    (async () => {
+      try {
+        const { Capacitor } = await import("@capacitor/core");
+        if (!Capacitor.isNativePlatform() || !Capacitor.isPluginAvailable("App")) return;
+
+        const { App } = await import("@capacitor/app");
+        if (isDisposed) return;
+
+        try {
+          const info = await App.getInfo();
+          if (!isDisposed && info?.version) {
+            setNativeAppVersion(info.version);
+          }
+        } catch {}
+
+        const stateHandle = await App.addListener("appStateChange", ({ isActive }) => {
+          if (isActive) {
+            api.reconcileDelta().catch(() => {});
+          }
+        });
+        handles.push(stateHandle);
+
+        const backHandle = await App.addListener("backButton", () => {
+          if (selectedJobRef.current) {
+            setSelectedJob(null);
+            return;
+          }
+          if (showOnlinePopupRef.current) {
+            setShowOnlinePopup(false);
+            return;
+          }
+          if (activeTabRef.current !== "myjobs") {
+            setActiveTab("myjobs");
+            return;
+          }
+          const now = Date.now();
+          if (now - lastBackPressRef.current < 2000) {
+            App.minimizeApp().catch(() => {});
+          } else {
+            lastBackPressRef.current = now;
+            toast("กดย้อนกลับอีกครั้งเพื่อพับแอป");
+          }
+        });
+        handles.push(backHandle);
+
+        const restoredHandle = await App.addListener("appRestoredResult", async (event: any) => {
+          if (event?.pluginId !== "Camera" || !event?.success || !event?.data) return;
+          let pendingTaskId: string | null = null;
+          try {
+            pendingTaskId = sessionStorage.getItem("rider_pending_camera_task_id");
+            sessionStorage.removeItem("rider_pending_camera_task_id");
+          } catch {}
+          if (!pendingTaskId) return;
+
+          const rawBlob = await readNativePhotoAsBlob(event.data);
+          if (!rawBlob || !addCapturedPhotoRef.current) return;
+
+          await addCapturedPhotoRef.current(pendingTaskId, rawBlob, `${pendingTaskId}-proof`);
+          toast.success("กู้คืนรูปถ่ายเรียบร้อย ✅");
+        });
+        handles.push(restoredHandle);
+
+        if (isDisposed) {
+          handles.forEach((h) => h.remove().catch(() => {}));
+        }
+      } catch (err) {
+        console.warn("[CapacitorApp] Optional native App listeners skipped:", err);
+      }
+    })();
+
+    return () => {
+      isDisposed = true;
+      handles.forEach((h) => h.remove().catch(() => {}));
+    };
+  }, []);
 
   // Sync selectedJob with background database updates (real-time chat/notes sync)
   useEffect(() => {
@@ -1054,7 +1161,7 @@ export default function RiderPage() {
       if (currentRiderId && Date.now() - lastActiveTime.current < 60000) {
         fetch('/api/rider-location', {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
           body: JSON.stringify({ riderId: currentRiderId, heartbeat: true }),
         }).catch(() => {});
       }
@@ -1157,23 +1264,26 @@ export default function RiderPage() {
       if (isNative) {
         try {
           const { CapacitorHttp } = await import('@capacitor/core');
-          await CapacitorHttp.patch({
+          const res = await CapacitorHttp.patch({
             url: `${window.location.origin}/api/rider-location`,
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
             data: { riderId, lat, lng },
           });
+          if (res.status >= 400) {
+            throw new Error(`HTTP ${res.status}`);
+          }
         } catch (err) {
           console.error('[BackgroundGPS] Native PATCH error, falling back to fetch:', err);
           fetch('/api/rider-location', {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
             body: JSON.stringify({ riderId, lat, lng }),
           }).catch(e => console.error('[BackgroundGPS] Fetch fallback error:', e));
         }
       } else {
         fetch('/api/rider-location', {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
           body: JSON.stringify({ riderId, lat, lng }),
         }).catch(err => console.error('[GPS] Failed to persist location:', err));
       }
@@ -1923,6 +2033,7 @@ export default function RiderPage() {
       return updated;
     });
   }
+  addCapturedPhotoRef.current = addCapturedPhotoAndPreUpload;
 
   async function finalizePhotoUploads(
     captureKey: string,
@@ -2260,14 +2371,55 @@ export default function RiderPage() {
     }
   }
 
+  /**
+   * Decodes a Capacitor Camera photo result (`webPath` or `path`) into a Blob
+   * for both direct camera returns and `appRestoredResult` recovery.
+   */
+  async function readNativePhotoAsBlob(photo: { webPath?: string; path?: string }): Promise<Blob | null> {
+    if (!photo?.path && !photo?.webPath) return null;
+
+    if (photo.webPath) {
+      try {
+        const webRes = await fetch(photo.webPath);
+        if (webRes.ok) {
+          return await webRes.blob();
+        }
+      } catch {
+        // Fall back to Filesystem read below
+      }
+    }
+
+    if (photo.path) {
+      const { Filesystem } = await import('@capacitor/filesystem');
+      const fileData = await Filesystem.readFile({ path: photo.path });
+      const base64 = typeof fileData.data === 'string' ? fileData.data : '';
+      if (base64) {
+        const binaryStr = atob(base64);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) {
+          bytes[i] = binaryStr.charCodeAt(i);
+        }
+        return new Blob([bytes], { type: 'image/jpeg' });
+      }
+    }
+
+    return null;
+  }
+
   async function takePhotoNative(taskId: string) {
     try {
+      try {
+        sessionStorage.setItem('rider_pending_camera_task_id', taskId);
+      } catch {}
+
       // Dynamically import Capacitor plugins to avoid SSR issues
       const { Camera, CameraResultType, CameraSource } = await import('@capacitor/camera');
 
       // Use Uri resultType — this is the ONLY mode where saveToGallery actually works on Android
       const photo = await Camera.getPhoto({
         quality: 88,
+        width: 1600,
+        height: 1600,
         allowEditing: false,
         resultType: CameraResultType.Uri,
         source: CameraSource.Camera,
@@ -2276,37 +2428,7 @@ export default function RiderPage() {
         presentationStyle: 'fullscreen',
       });
 
-      if (!photo.path && !photo.webPath) return;
-
-      let rawBlob: Blob | null = null;
-
-      // 1. Fast path: stream via webPath directly into Blob without allocating multi-MB Base64 strings
-      if (photo.webPath) {
-        try {
-          const webRes = await fetch(photo.webPath);
-          if (webRes.ok) {
-            rawBlob = await webRes.blob();
-          }
-        } catch {
-          rawBlob = null;
-        }
-      }
-
-      // 2. Fallback: read via Capacitor Filesystem plugin when webPath is inaccessible on remote server.url
-      if (!rawBlob && photo.path) {
-        const { Filesystem } = await import('@capacitor/filesystem');
-        const fileData = await Filesystem.readFile({ path: photo.path });
-        const base64 = typeof fileData.data === 'string' ? fileData.data : '';
-        if (base64) {
-          const binaryStr = atob(base64);
-          const bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
-          rawBlob = new Blob([bytes], { type: 'image/jpeg' });
-        }
-      }
-
+      const rawBlob = await readNativePhotoAsBlob(photo);
       if (!rawBlob) return;
 
       await addCapturedPhotoAndPreUpload(taskId, rawBlob, `${taskId}-proof`);
@@ -2315,6 +2437,10 @@ export default function RiderPage() {
       if (err?.message?.includes('cancelled') || err?.message?.includes('cancel') || err?.message?.includes('User cancelled')) return;
       console.error('[Camera] Native capture failed:', err);
       toast.error('Could not open camera. Please try again.');
+    } finally {
+      try {
+        sessionStorage.removeItem('rider_pending_camera_task_id');
+      } catch {}
     }
   }
 
@@ -2490,6 +2616,11 @@ export default function RiderPage() {
                         <MapPin size={9} className="animate-pulse" /> GPS
                       </span>
                     )}
+                    {nativeAppVersion && (
+                      <span className="text-[9.5px] font-bold text-slate-400 bg-slate-100/80 border border-slate-200/60 px-1.5 py-0.2 rounded-md whitespace-nowrap">
+                        v{nativeAppVersion}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2525,6 +2656,12 @@ export default function RiderPage() {
               </div>
             </div>
           </header>
+
+          {!isOnline && (
+            <div className="bg-rose-600 text-white text-xs font-bold px-4 py-2 text-center shadow-sm">
+              ⚠️ ไม่มีสัญญาณอินเทอร์เน็ต — กรุณาหาจุดที่มีสัญญาณก่อนกดปิดงาน (Offline)
+            </div>
+          )}
 
           {/* ============ Pull to Refresh Indicator ============ */}
           <div 

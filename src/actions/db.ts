@@ -1888,6 +1888,18 @@ export async function addJobAction(data: any) {
     const prefix = isTestDb ? `T${year}` : year;
     const needsSequentialId = !data.id || String(data.id).startsWith('JOB-');
 
+    let autoLinkedCustomer: any = null;
+    let autoCreatedCustomer = false;
+    let parsedContactMeta: {
+      contactChannel: string | null;
+      customerLineId: string | null;
+      customerWhatsappId: string | null;
+    } = {
+      contactChannel: null,
+      customerLineId: null,
+      customerWhatsappId: null,
+    };
+
     const createdJob = await prisma.$transaction(async (tx) => {
       let jobId = data.id;
       if (needsSequentialId) {
@@ -1962,16 +1974,6 @@ export async function addJobAction(data: any) {
           ? (String(resolvedRemark).includes('Proforma:') ? resolvedRemark : `${proformaRemark} | ${resolvedRemark}`)
           : proformaRemark;
       }
-
-      await validateWinterBeddingPromoForJob(tx, {
-        items: Array.isArray(data.items) ? data.items : null,
-        customerId: data.customerId,
-        customerPhone: data.customerPhone,
-        customerName: data.customerName,
-        paymentChannel: data.paymentChannel,
-        isPaid: Boolean(data.isPaid),
-        isShopPaid: Boolean(data.isShopPaid),
-      });
 
       const createBeamSettlement = (data.isPaid || data.isShopPaid)
         ? resolveBeamSettlementDate(new Date(), data.paymentChannel)
@@ -2061,6 +2063,188 @@ export async function addJobAction(data: any) {
       const fallbackScheduledAt =
         data.scheduledAt || data.pickupScheduledAt || data.deliveryScheduledAt || new Date();
 
+      if (resolvedCreateAdminNotesJson) {
+        try {
+          const parsedNotesMeta =
+            typeof resolvedCreateAdminNotesJson === 'string'
+              ? JSON.parse(resolvedCreateAdminNotesJson)
+              : resolvedCreateAdminNotesJson;
+          if (parsedNotesMeta && typeof parsedNotesMeta === 'object' && !Array.isArray(parsedNotesMeta)) {
+            parsedContactMeta = {
+              contactChannel: parsedNotesMeta.contactChannel ? String(parsedNotesMeta.contactChannel).trim() : null,
+              customerLineId: parsedNotesMeta.customerLineId ? String(parsedNotesMeta.customerLineId).trim() : null,
+              customerWhatsappId: parsedNotesMeta.customerWhatsappId
+                ? String(parsedNotesMeta.customerWhatsappId).trim()
+                : null,
+            };
+          }
+        } catch {}
+      }
+
+      let resolvedCustomerId: string | null =
+        typeof data.customerId === 'string' && data.customerId.trim() ? data.customerId.trim() : null;
+
+      if (!resolvedCustomerId) {
+        const rawName = typeof data.customerName === 'string' ? data.customerName.trim() : '';
+        const rawPhone = typeof data.customerPhone === 'string' ? data.customerPhone.trim() : '';
+        const phoneDigits = rawPhone.replace(/\D/g, '');
+        const waDigits = String(parsedContactMeta.customerWhatsappId || '').replace(/\D/g, '');
+        const cleanLineId = String(parsedContactMeta.customerLineId || '').trim();
+
+        const hasRealPhone = phoneDigits.length >= 7;
+        const hasRealWa = waDigits.length >= 7;
+        const hasRealLine = cleanLineId.length >= 5 && !/^-+$/.test(cleanLineId);
+        const isGenericName =
+          !rawName || /^(walk[\s-]*in|guest|customer|general|cash|test|-+|n\/a)$/i.test(rawName);
+
+        if (hasRealPhone || hasRealWa || hasRealLine) {
+          const orConds: any[] = [];
+          if (hasRealPhone) {
+            const tail = phoneDigits.slice(-7);
+            orConds.push({ phone: { contains: tail } });
+            orConds.push({ secondaryPhone: { contains: tail } });
+            orConds.push({ whatsappId: { contains: tail } });
+          }
+          if (hasRealWa) {
+            const waTail = waDigits.slice(-7);
+            orConds.push({ whatsappId: { contains: waTail } });
+            orConds.push({ phone: { contains: waTail } });
+            orConds.push({ secondaryPhone: { contains: waTail } });
+          }
+          if (hasRealLine) {
+            orConds.push({ lineId: cleanLineId });
+          }
+
+          if (orConds.length > 0) {
+            const candidates = await tx.customer.findMany({
+              where: { OR: orConds },
+              take: 30,
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+                secondaryPhone: true,
+                memberId: true,
+                creditBalance: true,
+                lineId: true,
+                whatsappId: true,
+                isWhatsapp: true,
+                branchId: true,
+              },
+            });
+
+            let matched = hasRealLine
+              ? candidates.find((c) => c.lineId && c.lineId.trim() === cleanLineId) || null
+              : null;
+
+            if (!matched && (hasRealPhone || hasRealWa)) {
+              const dupMatch = findDuplicateCustomerByPhone({
+                phone: hasRealPhone ? rawPhone : `+${waDigits}`,
+                customers: candidates,
+              });
+              if (dupMatch) {
+                matched = candidates.find((c) => c.id === dupMatch.customer.id) || null;
+              }
+            }
+
+            if (!matched && hasRealWa) {
+              matched =
+                candidates.find((c) => {
+                  const candWaDigits = String(c.whatsappId || '').replace(/\D/g, '');
+                  if (!candWaDigits) return false;
+                  if (candWaDigits === waDigits) return true;
+                  return (
+                    candWaDigits.length >= 9 &&
+                    waDigits.length >= 9 &&
+                    candWaDigits.slice(-9) === waDigits.slice(-9)
+                  );
+                }) || null;
+            }
+
+            if (matched) {
+              resolvedCustomerId = matched.id;
+              autoLinkedCustomer = matched;
+            }
+          }
+
+          if (!resolvedCustomerId && !isGenericName) {
+            const roomMatch = fallbackLocation.match(/\s*\(Room\s+([^)]+)\)\s*$/i);
+            const extractedRoomNo = roomMatch ? roomMatch[1].trim() : null;
+            const baseAddress = fallbackLocation.replace(/\s*\(Room\s+[^)]+\)\s*$/i, '').trim();
+            const defaultAddress = !isWalkInPosCreate && baseAddress ? baseAddress : null;
+            const secondaryAddress = extractedRoomNo ? `Room ${extractedRoomNo}` : null;
+            const resolvedWhatsappId = hasRealWa
+              ? waDigits
+              : parsedContactMeta.contactChannel === 'whatsapp' && hasRealPhone
+                ? phoneDigits
+                : null;
+
+            const createdCust = await tx.customer.create({
+              data: {
+                name: rawName.toUpperCase(),
+                phone: hasRealPhone ? rawPhone : hasRealWa ? `+${waDigits}` : '--',
+                defaultAddress,
+                defaultLat: hasValidCoords && !isWalkInPosCreate ? targetLat : 0,
+                defaultLng: hasValidCoords && !isWalkInPosCreate ? targetLng : 0,
+                roomNo: extractedRoomNo,
+                secondaryAddress,
+                priceListId: 'regular',
+                tier: 'standard',
+                creditBalance: 0,
+                isMember: false,
+                isVIP: false,
+                isCorporate: false,
+                isNew: true,
+                isWhatsapp: Boolean(parsedContactMeta.contactChannel === 'whatsapp' || hasRealWa),
+                whatsappId: resolvedWhatsappId,
+                lineId: hasRealLine ? cleanLineId : null,
+                brand: data.brand || 'that_laundry_shop',
+                branchId: resolvedBranchId || null,
+                gender: 'Rather not say',
+                vatType: 'default',
+                sourceSystem: 'web_booking',
+              },
+            });
+
+            resolvedCustomerId = createdCust.id;
+            autoLinkedCustomer = createdCust;
+            autoCreatedCustomer = true;
+
+            try {
+              await tx.activityLog.create({
+                data: {
+                  entityId: createdCust.id,
+                  entityType: 'customer',
+                  action: 'create',
+                  details: JSON.stringify({
+                    name: createdCust.name,
+                    phone: createdCust.phone,
+                    brand: createdCust.brand,
+                    branchId: createdCust.branchId,
+                    sourceSystem: createdCust.sourceSystem,
+                    autoCreatedFromJobId: jobId,
+                  }),
+                  userId: data.actorId || null,
+                  userName: data.actorName || null,
+                },
+              });
+            } catch (logErr: any) {
+              console.error('Failed to write ActivityLog on auto customer create:', logErr?.message);
+            }
+          }
+        }
+      }
+
+      await validateWinterBeddingPromoForJob(tx, {
+        items: Array.isArray(data.items) ? data.items : null,
+        customerId: resolvedCustomerId,
+        customerPhone: data.customerPhone,
+        customerName: data.customerName,
+        paymentChannel: data.paymentChannel,
+        isPaid: Boolean(data.isPaid),
+        isShopPaid: Boolean(data.isShopPaid),
+      });
+
       const isCreateNoCharge = Boolean(
         data.paymentChannel === 'Rewash / No Charge' ||
         data.paymentChannel === 'Pre-paid / Split Delivery' ||
@@ -2094,7 +2278,7 @@ export async function addJobAction(data: any) {
         data: {
           id: jobId,
           type: data.type === 'both' ? 'full_service' : (data.type || 'full_service'),
-          customerId: data.customerId,
+          customerId: resolvedCustomerId,
           customerName: data.customerName,
           customerPhone: data.customerPhone,
           pickupLocation: fallbackLocation,
@@ -2238,6 +2422,135 @@ export async function addJobAction(data: any) {
       }
     }
 
+    if (autoCreatedCustomer && autoLinkedCustomer) {
+      try {
+        primeCustomerCache(autoLinkedCustomer);
+        invalidateDbCache('customers');
+      } catch {}
+      await publishOrderEvent({
+        type: 'customer.updated',
+        customerId: autoLinkedCustomer.id,
+        customer: autoLinkedCustomer,
+        action: 'create',
+        actorId: data.actorId,
+        actorName: data.actorName,
+      });
+    }
+
+    if (createdJob.customerId) {
+      try {
+        const waDigits = String(parsedContactMeta.customerWhatsappId || '').replace(/\D/g, '');
+        const phoneDigits = String(createdJob.customerPhone || '').replace(/\D/g, '');
+        const cleanLineId = String(parsedContactMeta.customerLineId || '').trim();
+        const hasValidWa = waDigits.length >= 7;
+        const hasValidPhone = phoneDigits.length >= 7;
+        const hasValidLine = cleanLineId.length >= 5 && !/^-+$/.test(cleanLineId);
+
+        if (hasValidWa || hasValidPhone || hasValidLine) {
+          const extIdSet = new Set<string>();
+          const addDigitVariants = (digits: string) => {
+            if (digits.length < 7) return;
+            extIdSet.add(digits);
+            if (digits.startsWith('0') && digits.length >= 9) {
+              extIdSet.add(`66${digits.slice(1)}`);
+            } else if (digits.startsWith('66') && digits.length >= 10) {
+              extIdSet.add(`0${digits.slice(2)}`);
+            }
+          };
+          if (hasValidLine) extIdSet.add(cleanLineId);
+          if (hasValidWa) addDigitVariants(waDigits);
+          if (hasValidPhone) addDigitVariants(phoneDigits);
+
+          const convOrConds: any[] = [];
+          if (extIdSet.size > 0) {
+            convOrConds.push({ externalContactId: { in: Array.from(extIdSet) } });
+          }
+          if (hasValidPhone) {
+            convOrConds.push({ contactPhone: { contains: phoneDigits.slice(-7) } });
+          }
+          if (hasValidWa) {
+            convOrConds.push({ contactPhone: { contains: waDigits.slice(-7) } });
+          }
+
+          const unlinkedConvs =
+            convOrConds.length > 0
+              ? await prisma.socialConversation.findMany({
+                  where: { customerId: null, OR: convOrConds },
+                  take: 10,
+                  select: {
+                    id: true,
+                    externalContactId: true,
+                    contactPhone: true,
+                    branchId: true,
+                  },
+                })
+              : [];
+
+          const targetNormPhone = hasValidPhone
+            ? normalizePhone(createdJob.customerPhone)
+            : hasValidWa
+              ? normalizePhone(waDigits)
+              : '';
+
+          const matchedConvs = unlinkedConvs.filter((conv) => {
+            const convExt = String(conv.externalContactId || '').trim();
+            if (convExt && (extIdSet.has(convExt) || extIdSet.has(convExt.replace(/\D/g, '')))) {
+              return true;
+            }
+            const convPhoneNorm = normalizePhone(conv.contactPhone);
+            if (targetNormPhone && convPhoneNorm && convPhoneNorm === targetNormPhone) {
+              return true;
+            }
+            const convPhoneDigits = String(conv.contactPhone || '').replace(/\D/g, '');
+            if (convPhoneDigits.length >= 9) {
+              if (hasValidPhone && phoneDigits.length >= 9 && convPhoneDigits.slice(-9) === phoneDigits.slice(-9)) {
+                return true;
+              }
+              if (hasValidWa && waDigits.length >= 9 && convPhoneDigits.slice(-9) === waDigits.slice(-9)) {
+                return true;
+              }
+            }
+            return false;
+          });
+
+          if (matchedConvs.length > 0) {
+            const linkCust =
+              autoLinkedCustomer ||
+              (await prisma.customer.findUnique({
+                where: { id: createdJob.customerId },
+                select: { id: true, name: true, memberId: true, creditBalance: true },
+              }));
+
+            if (linkCust?.id) {
+              let linkedCount = 0;
+              for (const conv of matchedConvs) {
+                await prisma.socialConversation.update({
+                  where: { id: conv.id },
+                  data: {
+                    customerId: linkCust.id,
+                    customerName: linkCust.name,
+                    customerMemberId: linkCust.memberId || null,
+                    customerWalletBalance: Number(linkCust.creditBalance) || 0,
+                    branchId: conv.branchId || createdJob.branchId || null,
+                  },
+                });
+                linkedCount++;
+              }
+              if (linkedCount > 0) {
+                const { invalidateSocialStoreCache, bumpSocialStoreVersion } = await import(
+                  '@/lib/social-inbox-internal'
+                );
+                invalidateSocialStoreCache();
+                await bumpSocialStoreVersion();
+              }
+            }
+          }
+        }
+      } catch (convErr: any) {
+        console.warn('[addJobAction] Auto-link SocialConversation skipped:', convErr?.message);
+      }
+    }
+
     await publishOrderEvent({
       type: 'job.created',
       job: createdJob,
@@ -2250,7 +2563,13 @@ export async function addJobAction(data: any) {
         triggerAutoAssignLiveBackground()
       )
     );
-    return { ...createdJob, issuedCoupons };
+    return {
+      ...createdJob,
+      issuedCoupons,
+      ...(autoCreatedCustomer && autoLinkedCustomer
+        ? { autoCreatedCustomer: sanitizeCustomerRecord(autoLinkedCustomer) }
+        : {}),
+    };
   };
 
   if (clientRequestId) {
@@ -3392,6 +3711,15 @@ async function updateJobActionInternal(id: string, updates: any) {
     );
   }
   if (updates.riderId !== undefined) data.riderId = updates.riderId;
+  const isRiderLegStatusUpdate = Boolean(
+    updates.legs &&
+      (updates.pickupProofImageUrl !== undefined ||
+        updates.deliveryProofImageUrl !== undefined ||
+        updates.proofImageUrl !== undefined ||
+        updates.legs?.deliveryOutbound?.status === 'in_transit' ||
+        updates.legs?.deliveryOutbound?.status === 'completed' ||
+        updates.legs?.pickupOutbound?.status === 'completed')
+  );
   if (updates.legs) {
     if (
       existingJob?.legsJson &&
@@ -3442,9 +3770,46 @@ async function updateJobActionInternal(id: string, updates: any) {
       } catch {
         data.legsJson = JSON.stringify(updates.legs);
       }
+    } else if (existingJob?.legsJson && isRiderLegStatusUpdate) {
+      try {
+        const mergedLegs = JSON.parse(existingJob.legsJson);
+        const legKeys = ['pickupOutbound', 'pickupInbound', 'deliveryOutbound', 'deliveryInbound'] as const;
+        for (const k of legKeys) {
+          const incomingLeg = (updates.legs as any)?.[k];
+          if (!incomingLeg) continue;
+          if (mergedLegs[k]) {
+            if (incomingLeg.status) mergedLegs[k].status = incomingLeg.status;
+            if (incomingLeg.completedAt) mergedLegs[k].completedAt = incomingLeg.completedAt;
+          } else {
+            mergedLegs[k] = incomingLeg;
+          }
+        }
+        data.legsJson = JSON.stringify(mergedLegs);
+      } catch {
+        data.legsJson = JSON.stringify(updates.legs);
+      }
     } else {
       data.legsJson = JSON.stringify(updates.legs);
     }
+  } else if (updates.status === 'completed' && existingJob?.legsJson) {
+    try {
+      const parsedLegs = JSON.parse(existingJob.legsJson);
+      let didChangeLeg = false;
+      const nowIso = new Date().toISOString();
+      if (parsedLegs.deliveryOutbound && parsedLegs.deliveryOutbound.status !== 'completed') {
+        parsedLegs.deliveryOutbound.status = 'completed';
+        parsedLegs.deliveryOutbound.completedAt = parsedLegs.deliveryOutbound.completedAt || nowIso;
+        didChangeLeg = true;
+      }
+      if (parsedLegs.deliveryInbound && parsedLegs.deliveryInbound.status !== 'completed') {
+        parsedLegs.deliveryInbound.status = 'completed';
+        parsedLegs.deliveryInbound.completedAt = parsedLegs.deliveryInbound.completedAt || nowIso;
+        didChangeLeg = true;
+      }
+      if (didChangeLeg) {
+        data.legsJson = JSON.stringify(parsedLegs);
+      }
+    } catch {}
   }
   if (updates.pickupRiderId !== undefined) data.pickupRiderId = updates.pickupRiderId;
   if (updates.pickupScheduledAt !== undefined) data.pickupScheduledAt = updates.pickupScheduledAt;
@@ -3846,7 +4211,8 @@ async function updateJobActionInternal(id: string, updates: any) {
       const incomingConflictFields = new Set<string>(Object.keys(changes));
       if (
         incomingConflictFields.has('legsJson') &&
-        (updates.pickupRiderId !== undefined ||
+        (isRiderLegStatusUpdate ||
+          updates.pickupRiderId !== undefined ||
           updates.deliveryRiderId !== undefined ||
           updates.pickupScheduledAt !== undefined ||
           updates.deliveryScheduledAt !== undefined)
@@ -4203,6 +4569,8 @@ async function updateJobActionInternal(id: string, updates: any) {
     effectiveChanges.subStatus ||
     effectiveChanges.isPaid ||
     effectiveChanges.isShopPaid ||
+    effectiveChanges.paymentChannel ||
+    effectiveChanges.paymentMethod ||
     effectiveChanges.pickupScheduledAt ||
     effectiveChanges.deliveryScheduledAt ||
     effectiveChanges.pickupRiderId ||

@@ -566,8 +566,12 @@ export const jobStore = {
   },
 
   async addJob(details: Parameters<typeof api.addJob>[0]) {
+    const prevCustomerCount = api.sync.getCustomers().length;
     const newJob = await api.addJob(details);
     emitJobChange();
+    if (api.sync.getCustomers().length !== prevCustomerCount) {
+      emitCustomerChange();
+    }
     return newJob;
   },
 

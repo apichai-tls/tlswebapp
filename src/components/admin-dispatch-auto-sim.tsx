@@ -96,6 +96,15 @@ export interface SimAssignmentRecord {
   isPreStaged?: boolean;
 }
 
+function isCashCodJob(
+  job?: { paymentChannel?: string | null; paymentMethod?: string | null } | null
+): boolean {
+  if (!job) return false;
+  const ch = (job.paymentChannel || "").trim().toLowerCase();
+  const pm = (job.paymentMethod || "").trim().toLowerCase();
+  return ch === "cash / cod" || ch.includes("cod") || pm === "cash";
+}
+
 interface SimSettings {
   maxRadiusKm: number;
   maxActiveStops: number;
@@ -612,7 +621,7 @@ export function AdminDispatchAutoSim({
                 j.subStatus === "ready" ||
                 j.status === "delivery" ||
                 String(j.status) === "washed",
-              isCsoPaid: j.isPaid !== false,
+              isCsoPaid: j.isPaid !== false || isCashCodJob(j),
               scheduledAtIso: sched.toISOString(),
               targetLocation: j.deliveryAddress || j.dropoffLocation || j.pickupLocation || "-",
               targetCoords: validD,
@@ -913,7 +922,7 @@ export function AdminDispatchAutoSim({
             realJob.status === "delivery" ||
             String(realJob.status) === "washed" ||
             legDoneNow;
-          const livePaid = realJob.isPaid !== false;
+          const livePaid = realJob.isPaid !== false || isCashCodJob(realJob);
           if (Boolean(nextTask.isReady) !== liveReady || Boolean(nextTask.isCsoPaid) !== livePaid) {
             nextTask = { ...nextTask, isReady: liveReady, isCsoPaid: livePaid };
             changed = true;
@@ -2972,23 +2981,28 @@ export function AdminDispatchAutoSim({
                             </option>
                           ))}
                         </select>
-                        {task.legType === "delivery" && (
-                          <button
-                            type="button"
-                            disabled={isRiderRole}
-                            onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
-                            className={`px-1.5 py-0.5 rounded font-bold border ${
-                              isRiderRole ? "cursor-default" : "cursor-pointer"
-                            } ${
-                              task.isCsoPaid
-                                ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
-                                : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
-                            }`}
-                            title={isRiderRole ? undefined : "Toggle CSO Paid status (สลับสถานะชำระเงิน)"}
-                          >
-                            {task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
-                          </button>
-                        )}
+                        {task.legType === "delivery" && (() => {
+                          const isCodExempt = task.isCsoPaid && task.job?.isPaid === false && isCashCodJob(task.job);
+                          return (
+                            <button
+                              type="button"
+                              disabled={isRiderRole}
+                              onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
+                              className={`px-1.5 py-0.5 rounded font-bold border ${
+                                isRiderRole ? "cursor-default" : "cursor-pointer"
+                              } ${
+                                isCodExempt
+                                  ? `bg-amber-50 text-amber-800 border-amber-300 ${!isRiderRole ? "hover:bg-amber-100" : ""}`
+                                  : task.isCsoPaid
+                                    ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                                    : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
+                              }`}
+                              title={isRiderRole ? undefined : isCodExempt ? "Cash / COD — ไม่ต้องรอ CSO Paid สามารถจัดส่งได้ทันที" : "Toggle CSO Paid status (สลับสถานะชำระเงิน)"}
+                            >
+                              {isCodExempt ? "💵 Cash / COD" : task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           disabled={isRiderRole}
@@ -3489,23 +3503,28 @@ export function AdminDispatchAutoSim({
                                     {format(task.scheduledAt, "HH:mm")}
                                   </span>
                                   <div className="flex items-center gap-1 flex-wrap justify-end">
-                                    {task.legType === "delivery" && (
-                                      <button
-                                        type="button"
-                                        disabled={isRiderRole}
-                                        onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
-                                        className={`px-1.5 py-0.5 rounded font-bold border ${
-                                          isRiderRole ? "cursor-default" : "cursor-pointer"
-                                        } ${
-                                          task.isCsoPaid
-                                            ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
-                                            : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
-                                        }`}
-                                        title={isRiderRole ? undefined : "Toggle CSO Paid status (ต้อง Paid ก่อนถึงจะส่งได้)"}
-                                      >
-                                        {task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
-                                      </button>
-                                    )}
+                                    {task.legType === "delivery" && (() => {
+                                      const isCodExempt = task.isCsoPaid && task.job?.isPaid === false && isCashCodJob(task.job);
+                                      return (
+                                        <button
+                                          type="button"
+                                          disabled={isRiderRole}
+                                          onClick={() => !isRiderRole && toggleTaskCsoPaid(task.taskId)}
+                                          className={`px-1.5 py-0.5 rounded font-bold border ${
+                                            isRiderRole ? "cursor-default" : "cursor-pointer"
+                                          } ${
+                                            isCodExempt
+                                              ? `bg-amber-50 text-amber-800 border-amber-300 ${!isRiderRole ? "hover:bg-amber-100" : ""}`
+                                              : task.isCsoPaid
+                                                ? `bg-emerald-50 text-emerald-700 border-emerald-200 ${!isRiderRole ? "hover:bg-emerald-100" : ""}`
+                                                : `bg-rose-50 text-rose-700 border-rose-300 ${!isRiderRole ? "hover:bg-rose-100" : ""}`
+                                          }`}
+                                          title={isRiderRole ? undefined : isCodExempt ? "Cash / COD — ไม่ต้องรอ CSO Paid สามารถจัดส่งได้ทันที" : "Toggle CSO Paid status (ต้อง Paid ก่อนถึงจะส่งได้)"}
+                                        >
+                                          {isCodExempt ? "💵 Cash / COD" : task.isCsoPaid ? "✓ CSO Paid" : "💳 Unpaid (รอจ่าย)"}
+                                        </button>
+                                      );
+                                    })()}
                                     <button
                                       type="button"
                                       disabled={isRiderRole}

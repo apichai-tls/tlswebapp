@@ -220,53 +220,79 @@ export async function compressRiderImage(
 }
 
 /**
- * Uploads a single photo directly to GCS via signed URL with automatic fallback to /api/upload-local.
+ * Fetches a URL with an AbortController timeout so slow/dead elevator connections fail fast
+ * instead of hanging indefinitely.
  */
-export async function uploadRiderPhotoWithFallback(params: {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new Error(`การเชื่อมต่อหมดเวลา (${Math.round(timeoutMs / 1000)}s) กรุณาตรวจสอบสัญญาณเน็ต`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function uploadSinglePhotoAttempt(params: {
   file: File;
   jobId: string;
   subType: string;
-}): Promise<{ url: string; uploadMs: number; viaFallback: boolean }> {
+}): Promise<{ url: string; viaFallback: boolean }> {
   const { file, jobId, subType } = params;
-  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   const actualContentType = file.type || "image/jpeg";
 
   try {
-    const response = await fetch("/api/upload-url", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getClientAuthHeaders(),
+    const response = await fetchWithTimeout(
+      "/api/upload-url",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getClientAuthHeaders(),
+        },
+        body: JSON.stringify({
+          entityType: "job",
+          entityId: jobId,
+          subType,
+          contentType: actualContentType,
+        }),
       },
-      body: JSON.stringify({
-        entityType: "job",
-        entityId: jobId,
-        subType,
-        contentType: actualContentType,
-      }),
-    });
+      12000
+    );
 
     if (!response.ok) {
       throw new Error(`Upload auth HTTP ${response.status}`);
     }
 
     const { uploadUrl, publicUrl, filePath } = await response.json();
-    const uploadResponse = await fetch(uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": actualContentType },
-      body: file,
-    });
+    const uploadResponse = await fetchWithTimeout(
+      uploadUrl,
+      {
+        method: "PUT",
+        headers: { "Content-Type": actualContentType },
+        body: file,
+      },
+      20000
+    );
 
     if (!uploadResponse.ok) {
       throw new Error(`GCS PUT HTTP ${uploadResponse.status}`);
     }
 
-    const elapsed = Math.round(
-      (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt
-    );
     return {
       url: publicUrl || filePath,
-      uploadMs: elapsed,
       viaFallback: false,
     };
   } catch (gcsErr: any) {
@@ -280,25 +306,70 @@ export async function uploadRiderPhotoWithFallback(params: {
     localFormData.append("entityId", jobId);
     localFormData.append("subType", subType);
 
-    const fallbackRes = await fetch("/api/upload-local", {
-      method: "POST",
-      headers: { ...getClientAuthHeaders() },
-      body: localFormData,
-    });
+    const fallbackRes = await fetchWithTimeout(
+      "/api/upload-local",
+      {
+        method: "POST",
+        headers: { ...getClientAuthHeaders() },
+        body: localFormData,
+      },
+      20000
+    );
     if (!fallbackRes.ok) {
       const errData = await fallbackRes.json().catch(() => ({}));
-      throw new Error(errData.error || "Upload fallback failed");
+      throw new Error(errData.error || `Upload fallback HTTP ${fallbackRes.status}`);
     }
     const fallbackData = await fallbackRes.json();
-    const elapsed = Math.round(
-      (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt
-    );
     return {
       url: fallbackData.publicUrl,
-      uploadMs: elapsed,
       viaFallback: true,
     };
   }
+}
+
+/**
+ * Uploads a single photo directly to GCS via signed URL with automatic fallback to /api/upload-local,
+ * strict per-request timeouts, offline check, and 1 automatic retry for transient mobile network drops.
+ */
+export async function uploadRiderPhotoWithFallback(params: {
+  file: File;
+  jobId: string;
+  subType: string;
+}): Promise<{ url: string; uploadMs: number; viaFallback: boolean }> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    throw new Error(
+      "ไม่มีสัญญาณอินเทอร์เน็ต กรุณาตรวจสอบสัญญาณแล้วลองใหม่อีกครั้ง (No internet connection)"
+    );
+  }
+
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const result = await uploadSinglePhotoAttempt(params);
+      const elapsed = Math.round(
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt
+      );
+      return {
+        url: result.url,
+        uploadMs: elapsed,
+        viaFallback: result.viaFallback,
+      };
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) {
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("อัปโหลดรูปไม่สำเร็จ กรุณาตรวจสอบสัญญาณอินเทอร์เน็ต");
 }
 
 export function revokePhotoEntries(entries?: CapturedPhotoEntry[] | null) {

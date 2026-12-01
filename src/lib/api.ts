@@ -1771,6 +1771,19 @@ export const api = {
       25000
     );
 
+    const autoCust = (savedJobInDb as any)?.autoCreatedCustomer;
+    if (autoCust && autoCust.id) {
+      const hydratedCust = hydrateCustomerDatesInPlace({ ...autoCust }) as Customer;
+      const existingCustIdx = db.customers.findIndex((c) => c.id === hydratedCust.id);
+      if (existingCustIdx >= 0) {
+        const nextCusts = [...db.customers];
+        nextCusts[existingCustIdx] = hydratedCust;
+        db.customers = nextCusts;
+      } else {
+        db.customers = [hydratedCust, ...db.customers];
+      }
+    }
+
     const finalJob = normalizeServerJob(savedJobInDb, { ...newJob, id: savedJobInDb.id });
     (finalJob as any)._saveStatus = 'saved';
 

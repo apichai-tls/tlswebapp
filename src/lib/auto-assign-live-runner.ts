@@ -103,6 +103,15 @@ export function getBangkokDateKey(d: Date = new Date()): string {
   return `${y}-${m}-${day}`;
 }
 
+function isCashCodJob(
+  job?: { paymentChannel?: string | null; paymentMethod?: string | null } | null
+): boolean {
+  if (!job) return false;
+  const ch = (job.paymentChannel || "").trim().toLowerCase();
+  const pm = (job.paymentMethod || "").trim().toLowerCase();
+  return ch === "cash / cod" || ch.includes("cod") || pm === "cash";
+}
+
 function getBangkokHourFloat(d: Date = new Date()): number {
   const bkk = new Date(d.getTime() + BANGKOK_OFFSET_MS);
   return bkk.getUTCHours() + bkk.getUTCMinutes() / 60;
@@ -359,6 +368,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             dropoffLat: true,
             dropoffLng: true,
             isPaid: true,
+            paymentChannel: true,
+            paymentMethod: true,
             isStuck: true,
             remark: true,
             adminNotesJson: true,
@@ -426,6 +437,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             deliveryRiderId: true,
             isStuck: true,
             isPaid: true,
+            paymentChannel: true,
+            paymentMethod: true,
             completedAt: true,
             updatedAt: true,
             adminNotesJson: true,
@@ -505,7 +518,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
                 legType: "delivery",
                 handoverMode: extractTaskHandoverMode({ job: j, legType: "delivery" }),
                 isReady: isReady || legDone,
-                isCsoPaid: j.isPaid !== false,
+                isCsoPaid: j.isPaid !== false || isCashCodJob(j),
                 scheduledAtIso: sched.toISOString(),
                 targetLocation: j.dropoffLocation || j.pickupLocation || "-",
                 targetCoords: validD,
@@ -598,7 +611,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             realJob.status === "delivery" ||
             realJob.status === "washed" ||
             legDone;
-          const livePaid = realJob.isPaid !== false;
+          const livePaid = realJob.isPaid !== false || isCashCodJob(realJob);
           if (Boolean(t.isReady) !== liveReady) {
             t.isReady = liveReady;
             changed = true;
