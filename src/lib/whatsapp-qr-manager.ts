@@ -52,6 +52,8 @@ interface GlobalWhatsAppSingleton {
   pendingRelayWaiters: Map<string, (res: { ok: boolean; error?: string }) => void>;
   cachedLease: (SocketLeaseRecord & { checkedAtMs: number }) | null;
   cachedWaVersion: [number, number, number] | null;
+  cachedWaVersionAtMs: number;
+  consecutiveCloseFailures: number;
   cachedCredsMeta: {
     hasCreds: boolean;
     connectedPhone: string | null;
@@ -62,8 +64,11 @@ interface GlobalWhatsAppSingleton {
 
 const DB_AUTH_BACKUP_KEY = 'whatsapp_baileys_auth_backup';
 const DB_SOCKET_LEASE_KEY = 'whatsapp_qr_socket_lease';
+const DB_PENDING_QR_KEY = 'whatsapp_qr_pending_qr';
 const PG_QR_RELAY_CHANNEL = 'tls_wa_qr_relay';
 const SOCKET_LEASE_TTL_MS = 65_000;
+const PENDING_QR_TTL_MS = 65_000;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 const globalForWa = globalThis as unknown as {
   __tlsWhatsAppQrSingleton?: GlobalWhatsAppSingleton;
@@ -101,6 +106,8 @@ function getSingleton(): GlobalWhatsAppSingleton {
       pendingRelayWaiters: new Map(),
       cachedLease: null,
       cachedWaVersion: null,
+      cachedWaVersionAtMs: 0,
+      consecutiveCloseFailures: 0,
       cachedCredsMeta: null,
     };
   }
@@ -110,7 +117,43 @@ function getSingleton(): GlobalWhatsAppSingleton {
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
   if (inst.sigtermRegistered === undefined) inst.sigtermRegistered = false;
+  if (inst.cachedWaVersionAtMs === undefined) inst.cachedWaVersionAtMs = 0;
+  if (inst.consecutiveCloseFailures === undefined) inst.consecutiveCloseFailures = 0;
   return inst;
+}
+
+async function writePendingQrToDb(qrDataUrl: string): Promise<void> {
+  const s = getSingleton();
+  const payload = JSON.stringify({
+    qrDataUrl,
+    updatedAtMs: Date.now(),
+    instanceId: s.instanceId,
+  });
+  await prisma.setting.upsert({
+    where: { key: DB_PENDING_QR_KEY },
+    update: { value: payload },
+    create: { key: DB_PENDING_QR_KEY, value: payload },
+  });
+}
+
+async function clearPendingQrInDb(): Promise<void> {
+  await prisma.setting.deleteMany({ where: { key: DB_PENDING_QR_KEY } }).catch(() => {});
+}
+
+async function readPendingQrFromDb(): Promise<{ qrDataUrl: string; updatedAtMs: number } | null> {
+  try {
+    const row = await prisma.setting.findUnique({ where: { key: DB_PENDING_QR_KEY } });
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value);
+    if (!parsed?.qrDataUrl || !parsed?.updatedAtMs) return null;
+    if (Date.now() - Number(parsed.updatedAtMs) >= PENDING_QR_TTL_MS) return null;
+    return {
+      qrDataUrl: String(parsed.qrDataUrl),
+      updatedAtMs: Number(parsed.updatedAtMs),
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function readSocketLeaseFromDb(maxAgeMs = 8000): Promise<SocketLeaseRecord | null> {
@@ -662,6 +705,18 @@ export async function getWhatsAppQrStatusAsync(allowAutoStart = false): Promise<
     };
   }
 
+  const pendingQr = await readPendingQrFromDb();
+  if (pendingQr?.qrDataUrl) {
+    return {
+      status: 'qr_ready',
+      qrDataUrl: pendingQr.qrDataUrl,
+      connectedPhone: null,
+      connectedName: null,
+      lastError: null,
+      updatedAt: new Date(pendingQr.updatedAtMs).toISOString(),
+    };
+  }
+
   return { ...s.state };
 }
 
@@ -699,6 +754,8 @@ export async function startWhatsAppQrConnection(
       const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
       const useMultiFileAuthState =
         baileys.useMultiFileAuthState || baileys.default?.useMultiFileAuthState;
+      const fetchLatestWaWebVersion =
+        baileys.fetchLatestWaWebVersion || baileys.default?.fetchLatestWaWebVersion;
       const fetchLatestBaileysVersion =
         baileys.fetchLatestBaileysVersion || baileys.default?.fetchLatestBaileysVersion;
       const DisconnectReason = baileys.DisconnectReason || baileys.default?.DisconnectReason || {};
@@ -712,16 +769,35 @@ export async function startWhatsAppQrConnection(
 
       const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
 
+      if (s.cachedWaVersion && Date.now() - s.cachedWaVersionAtMs > WA_VERSION_CACHE_TTL_MS) {
+        s.cachedWaVersion = null;
+        s.cachedWaVersionAtMs = 0;
+      }
+
       let version: [number, number, number] | undefined = s.cachedWaVersion || undefined;
+      if (!version && typeof fetchLatestWaWebVersion === 'function') {
+        try {
+          const wRes = await Promise.race([
+            fetchLatestWaWebVersion({}),
+            new Promise<null>((r) => setTimeout(() => r(null), 4000)),
+          ]);
+          if (wRes?.version) {
+            version = wRes.version;
+            s.cachedWaVersion = wRes.version;
+            s.cachedWaVersionAtMs = Date.now();
+          }
+        } catch {}
+      }
       if (!version && typeof fetchLatestBaileysVersion === 'function') {
         try {
           const vRes = await Promise.race([
             fetchLatestBaileysVersion(),
-            new Promise<null>((r) => setTimeout(() => r(null), 1200)),
+            new Promise<null>((r) => setTimeout(() => r(null), 2500)),
           ]);
           if (vRes?.version) {
             version = vRes.version;
             s.cachedWaVersion = vRes.version;
+            s.cachedWaVersionAtMs = Date.now();
           }
         } catch {}
       }
@@ -773,6 +849,7 @@ export async function startWhatsAppQrConnection(
                 light: '#ffffff',
               },
             });
+            s.consecutiveCloseFailures = 0;
             s.state = {
               status: 'qr_ready',
               qrDataUrl: dataUrl,
@@ -781,6 +858,7 @@ export async function startWhatsAppQrConnection(
               lastError: null,
               updatedAt: new Date().toISOString(),
             };
+            writePendingQrToDb(dataUrl).catch(() => {});
           } catch (qrErr: any) {
             s.state.lastError = qrErr?.message || 'Failed to generate QR image';
           }
@@ -792,6 +870,8 @@ export async function startWhatsAppQrConnection(
           const displayPhone = phoneDigits ? `+${phoneDigits}` : meId;
           const displayName = sock.user?.name || sock.user?.verifiedName || 'That Laundry Shop';
 
+          s.consecutiveCloseFailures = 0;
+          clearPendingQrInDb().catch(() => {});
           s.replacedByAnotherInstance = false;
           s.connectedAtMs = Date.now();
           s.backfilledChatJids.clear();
@@ -840,6 +920,7 @@ export async function startWhatsAppQrConnection(
             } else {
               s.replacedByAnotherInstance = false;
               await releaseSocketLeaseInDb();
+              await clearPendingQrInDb();
               await clearAuthFromDiskAndDb();
               s.state = {
                 status: 'disconnected',
@@ -863,18 +944,35 @@ export async function startWhatsAppQrConnection(
             };
           } else {
             await releaseSocketLeaseInDb();
-            s.state = {
-              ...s.state,
-              status: 'connecting',
-              qrDataUrl: null,
-              updatedAt: new Date().toISOString(),
-            };
-            setTimeout(() => {
-              if (!s.replacedByAnotherInstance) {
-                // Same-instance reconnect after a network blip: keep this instance's newer on-disk Signal sessions.
-                startWhatsAppQrConnection(false).catch(() => {});
-              }
-            }, 2500);
+            if (statusCode === 405) {
+              s.cachedWaVersion = null;
+              s.cachedWaVersionAtMs = 0;
+            }
+            s.consecutiveCloseFailures = (s.consecutiveCloseFailures || 0) + 1;
+            if (s.consecutiveCloseFailures >= 3) {
+              await clearPendingQrInDb();
+              s.state = {
+                status: 'disconnected',
+                qrDataUrl: null,
+                connectedPhone: null,
+                connectedName: null,
+                lastError: `WhatsApp connection failed (code ${statusCode || 'unknown'}). Please click Generate QR Code to retry.`,
+                updatedAt: new Date().toISOString(),
+              };
+            } else {
+              s.state = {
+                ...s.state,
+                status: 'connecting',
+                qrDataUrl: null,
+                updatedAt: new Date().toISOString(),
+              };
+              setTimeout(() => {
+                if (!s.replacedByAnotherInstance) {
+                  // Same-instance reconnect after a network blip: keep this instance's newer on-disk Signal sessions.
+                  startWhatsAppQrConnection(false).catch(() => {});
+                }
+              }, 2500);
+            }
           }
         }
       });
@@ -1439,12 +1537,19 @@ export async function disconnectWhatsAppQrSession(clearFiles = true): Promise<Wh
     };
   }
   const s = getSingleton();
+  s.consecutiveCloseFailures = 0;
   stopLeaseHeartbeat();
   cleanupRelayPgClient();
   await releaseSocketLeaseInDb();
+  await clearPendingQrInDb();
   if (s.sock) {
     try {
-      await s.sock.logout?.();
+      if (typeof s.sock.logout === 'function') {
+        await Promise.race([
+          s.sock.logout(),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
     } catch {}
     try {
       s.sock.end?.(undefined);

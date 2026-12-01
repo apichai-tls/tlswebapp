@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useState, useEffect, useCallback } from "react";
+import { Suspense, useState, useEffect, useCallback, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion } from "framer-motion";
 import { useAuth } from "@/providers/auth-provider";
@@ -110,6 +110,9 @@ function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const logoutReason = searchParams.get("reason");
+  const hasRedirectedRef = useRef(false);
+  const isCheckingLinkRef = useRef(false);
+  const linkCompletedRef = useRef(false);
 
   const persistRememberedCredentials = useCallback(
     (emailVal: string, pwdVal: string, shouldRemember: boolean) => {
@@ -132,6 +135,9 @@ function LoginForm() {
 
   const redirectAuthenticatedUser = useCallback(
     (targetUser: { role: string; permissions?: string[] }) => {
+      if (hasRedirectedRef.current) return;
+      hasRedirectedRef.current = true;
+
       const rawRedirect = searchParams.get("redirect");
       const safeRedirect =
         rawRedirect &&
@@ -146,29 +152,35 @@ function LoginForm() {
       const canRiderAccessAdmin =
         perms.includes("auto-assign-live") || perms.includes("auto-assign-manage");
 
+      let targetPath: string;
       if (safeRedirect) {
-        if (isRider && safeRedirect.startsWith("/admin") && !canRiderAccessAdmin) {
-          window.location.href = "/rider";
-          return;
-        }
-        window.location.href = safeRedirect;
+        targetPath =
+          isRider && safeRedirect.startsWith("/admin") && !canRiderAccessAdmin
+            ? "/rider"
+            : safeRedirect;
       } else {
-        import("@capacitor/core")
-          .then(({ Capacitor }) => {
-            if (Capacitor.isNativePlatform() && targetUser.role !== "rider") {
+        targetPath = isRider ? "/rider" : "/admin";
+      }
+
+      import("@capacitor/core")
+        .then(({ Capacitor }) => {
+          if (Capacitor.isNativePlatform()) {
+            if (!safeRedirect && !isRider) {
               const preferredApkRoute =
                 typeof window !== "undefined"
                   ? localStorage.getItem("tls_apk_default_route") || "/billing"
                   : "/billing";
-              router.push(preferredApkRoute);
+              router.replace(preferredApkRoute);
             } else {
-              window.location.href = targetUser.role === "rider" ? "/rider" : "/admin";
+              router.replace(targetPath);
             }
-          })
-          .catch(() => {
-            window.location.href = targetUser.role === "rider" ? "/rider" : "/admin";
-          });
-      }
+          } else {
+            window.location.replace(targetPath);
+          }
+        })
+        .catch(() => {
+          window.location.replace(targetPath);
+        });
     },
     [router, searchParams]
   );
@@ -216,7 +228,8 @@ function LoginForm() {
 
   const checkTelegramLinkStatus = useCallback(
     async (manual = false) => {
-      if (!linkState?.challengeId) return;
+      if (!linkState?.challengeId || isCheckingLinkRef.current || linkCompletedRef.current) return;
+      isCheckingLinkRef.current = true;
       if (manual) setIsCheckingLink(true);
       try {
         const res = await fetch("/api/auth/telegram-2fa", {
@@ -233,6 +246,7 @@ function LoginForm() {
           return;
         }
         if (data.linked && data.challengeId) {
+          linkCompletedRef.current = true;
           setOtpState({
             challengeId: data.challengeId,
             maskedTelegram: data.maskedTelegram || "Telegram",
@@ -249,20 +263,36 @@ function LoginForm() {
       } catch {
         if (manual) toast.error("Unable to verify Telegram connection (ไม่สามารถตรวจสอบการเชื่อมต่อได้)");
       } finally {
+        isCheckingLinkRef.current = false;
         if (manual) setIsCheckingLink(false);
       }
     },
     [linkState]
   );
 
-  // Auto-poll Telegram link status every 2.5s while on link_telegram screen
+  // Auto-poll Telegram link status every 2.5s while on link_telegram screen + quick check on resume from Telegram
   useEffect(() => {
     if (view !== "link_telegram" || !linkState?.challengeId) return;
+    let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        if (resumeTimer) clearTimeout(resumeTimer);
+        resumeTimer = setTimeout(() => {
+          checkTelegramLinkStatus(false);
+        }, 350);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       checkTelegramLinkStatus(false);
     }, 2500);
-    return () => clearInterval(interval);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      clearInterval(interval);
+    };
   }, [view, linkState?.challengeId, checkTelegramLinkStatus]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -297,6 +327,8 @@ function LoginForm() {
       }
 
       if (result.status === "link_required") {
+        linkCompletedRef.current = false;
+        isCheckingLinkRef.current = false;
         setLinkState({
           challengeId: result.challengeId,
           deepLinkUrl: result.deepLinkUrl,

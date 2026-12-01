@@ -232,30 +232,93 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Account unavailable' }, { status: 403 });
       }
 
-      const otpRes = await sendLoginTwoFactorOtp({
-        user,
-        link,
-        botToken: cfg.botToken,
-        rememberMe: linkChallenge.rememberMe,
-        trustDeviceDays: cfg.trustDeviceDays,
-        clientIp,
+      const findActive2faChallenge = () =>
+        prisma.authOtpChallenge.findFirst({
+          where: {
+            userId: linkChallenge.userId,
+            purpose: '2fa',
+            consumedAt: null,
+            expiresAt: { gt: new Date() },
+            createdAt: { gte: new Date(Date.now() - 60 * 1000) },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, expiresAt: true },
+        });
+
+      // Atomic claim on this link_telegram challenge so concurrent auto-polls
+      // or duplicate visibilitychange resumes NEVER dispatch multiple OTPs.
+      const claimed = await prisma.authOtpChallenge.updateMany({
+        where: {
+          id: linkChallenge.id,
+          purpose: 'link_telegram',
+          attempts: 0,
+        },
+        data: { attempts: 1 },
       });
 
-      if (otpRes.status !== 'otp_required') {
-        return NextResponse.json(
-          { success: false, error: otpRes.status === 'error' ? otpRes.error : 'Failed to send OTP' },
-          { status: 503 }
-        );
+      if (claimed.count === 1) {
+        const existingOtp = await findActive2faChallenge();
+        if (existingOtp) {
+          return NextResponse.json({
+            success: true,
+            linked: true,
+            challengeId: existingOtp.id,
+            maskedTelegram: maskTelegramIdentity(link),
+            expiresAt: existingOtp.expiresAt.toISOString(),
+            trustDeviceDays: cfg.trustDeviceDays,
+          });
+        }
+
+        const otpRes = await sendLoginTwoFactorOtp({
+          user,
+          link,
+          botToken: cfg.botToken,
+          rememberMe: linkChallenge.rememberMe,
+          trustDeviceDays: cfg.trustDeviceDays,
+          clientIp,
+        });
+
+        if (otpRes.status !== 'otp_required') {
+          await prisma.authOtpChallenge
+            .updateMany({
+              where: { id: linkChallenge.id, purpose: 'link_telegram', attempts: 1 },
+              data: { attempts: 0 },
+            })
+            .catch(() => {});
+          return NextResponse.json(
+            { success: false, error: otpRes.status === 'error' ? otpRes.error : 'Failed to send OTP' },
+            { status: 503 }
+          );
+        }
+
+        return NextResponse.json({
+          success: true,
+          linked: true,
+          challengeId: otpRes.challengeId,
+          maskedTelegram: otpRes.maskedTelegram,
+          expiresAt: otpRes.expiresAt,
+          trustDeviceDays: otpRes.trustDeviceDays,
+        });
       }
 
-      return NextResponse.json({
-        success: true,
-        linked: true,
-        challengeId: otpRes.challengeId,
-        maskedTelegram: otpRes.maskedTelegram,
-        expiresAt: otpRes.expiresAt,
-        trustDeviceDays: otpRes.trustDeviceDays,
-      });
+      // Another concurrent check_link request already claimed the OTP dispatch;
+      // wait briefly for its newly created 2fa challenge instead of sending a duplicate.
+      for (let waitIdx = 0; waitIdx < 4; waitIdx++) {
+        const activeOtp = await findActive2faChallenge();
+        if (activeOtp) {
+          return NextResponse.json({
+            success: true,
+            linked: true,
+            challengeId: activeOtp.id,
+            maskedTelegram: maskTelegramIdentity(link),
+            expiresAt: activeOtp.expiresAt.toISOString(),
+            trustDeviceDays: cfg.trustDeviceDays,
+          });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+
+      return NextResponse.json({ success: true, linked: false });
     }
 
     if (action === 'forgot_request') {

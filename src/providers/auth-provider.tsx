@@ -396,6 +396,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       document.cookie = 'tls_user_id=; path=/; max-age=0; SameSite=Lax';
     }
 
+    import('@/lib/api')
+      .then(({ ensureDbLoaded, startRealtimeConnection }) => {
+        ensureDbLoaded();
+        startRealtimeConnection(false);
+      })
+      .catch(() => {});
+
     return userData;
   }, []);
 
