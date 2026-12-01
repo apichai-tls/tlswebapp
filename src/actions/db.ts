@@ -3,7 +3,7 @@
 import { after } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { listFilesForJob } from '@/lib/gcs';
-import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate } from '@/lib/utils';
+import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate, isExpressIncludedInItemPrice } from '@/lib/utils';
 import { createTask, addTaskNote } from '@/actions/tasks';
 import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
@@ -9359,7 +9359,9 @@ export async function evaluateAndIssuePromotionCouponsAction(data: {
     }
 
     const { campaigns } = await getPromotionCampaignsAction();
-    const activeCampaigns = campaigns.filter(c => c.enabled && c.campaignMode !== "INSTANT_DISCOUNT");
+    const activeCampaigns = campaigns.filter(
+      (c) => c.enabled && (!c.campaignMode || c.campaignMode === "ISSUE_COUPON")
+    );
     if (activeCampaigns.length === 0) {
       return { success: true, qualified: false, couponsIssued: [], reasons: ["ไม่มีแคมเปญโปรโมชั่นที่เปิดใช้งาน"] };
     }
@@ -9398,10 +9400,10 @@ export async function evaluateAndIssuePromotionCouponsAction(data: {
       } catch {}
     }
 
-    // Include Express surcharge if applicable
+    // Include Express surcharge if applicable (skip when Express rate is already baked into NoName item prices)
     const expressMatch = job.remark?.match(/Express\s*(\d+)%/i);
     const expressPercent = expressMatch ? parseInt(expressMatch[1], 10) : 0;
-    if (expressPercent > 0 && subtotalWithoutDelivery > 0) {
+    if (!isExpressIncludedInItemPrice(job) && expressPercent > 0 && subtotalWithoutDelivery > 0) {
       const surcharge = Math.ceil(subtotalWithoutDelivery * (expressPercent / 100));
       subtotalWithoutDelivery += surcharge;
       subtotalWithDelivery += surcharge;

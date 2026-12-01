@@ -109,7 +109,7 @@ import { AdminCustomerDialog } from "@/components/admin-customer-dialog";
 import { generatePromptPayPayload } from "@/lib/promptpay";
 import { A5ReceiptDialog } from "@/components/a5-receipt-dialog";
 import { ThermalReceiptDialog, formatJobToReceiptData } from "@/components/thermal-receipt-dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, isWalletExpired, calculateWalletExpiryDate, findMatchingCustomer, isValidPhoneNumber, safeCeil, roundGrandTotal, formatJobDisplayId, computeCartHash, matchCustomerSearch, formatBaht, formatCustomerFullAddress, isJobFullyPaid, getJobPaymentBreakdown, formatReceiptCustomerPhone } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, isWalletExpired, calculateWalletExpiryDate, findMatchingCustomer, isValidPhoneNumber, safeCeil, roundGrandTotal, formatJobDisplayId, computeCartHash, matchCustomerSearch, formatBaht, formatCustomerFullAddress, isJobFullyPaid, getJobPaymentBreakdown, formatReceiptCustomerPhone, isExpressIncludedInItemPrice } from "@/lib/utils";
 import { getActivePaymentChannels, mapChannelNameToMethod } from "@/lib/payment-channels";
 
 
@@ -2254,11 +2254,20 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
   }, [cart]);
 
   const expressSurcharge = useMemo(() => {
+    if (
+      isExpressIncludedInItemPrice({
+        brand: (selectedCustomer as any)?.brand || (latestJob as any)?.brand,
+        items: cart,
+        adminNotesJson: (latestJob as any)?.adminNotesJson,
+      })
+    ) {
+      return 0;
+    }
     if (selectedExpressPercent > 0) {
       return safeCeil(subtotal * (selectedExpressPercent / 100));
     }
     return 0;
-  }, [selectedExpressPercent, subtotal]);
+  }, [selectedExpressPercent, subtotal, selectedCustomer, latestJob, cart]);
 
   // Campaigns that the current customer and cart qualify for (Spend & Get Voucher)
   const qualifiedPromoCampaigns = useMemo(() => {
@@ -2792,7 +2801,12 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
         ? latestJob.items 
         : (latestJob.itemsJson ? JSON.parse(latestJob.itemsJson) : []);
       const jobSubtotal = jobItems.reduce((sum: number, item: any) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
-      const jobSurcharge = expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
+      const jobExpressIncluded = isExpressIncludedInItemPrice({
+        brand: (latestJob as any).brand,
+        items: jobItems,
+        adminNotesJson: (latestJob as any).adminNotesJson,
+      });
+      const jobSurcharge = !jobExpressIncluded && expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
 
       const vatMatch = latestJob.remark?.match(/VAT:\s*(\w+)\s*\((\d+(?:\.\d+)?)\%\)/i);
       const jobVatType = vatMatch ? vatMatch[1].toLowerCase() : "none";

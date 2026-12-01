@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { type Job, customerStore, shopStore, serviceStore, type ServiceItem } from "@/lib/store";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice } from "@/lib/utils";
 
 export interface ReceiptItem {
   name: string;
@@ -197,7 +197,12 @@ export function formatJobToReceiptData(job: Job): ReceiptData {
   
   const jobSubtotal = jobItems.reduce((sum: number, item: { price: number; quantity: number }) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
-  const jobSurcharge = expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
+  const expressIncluded = isExpressIncludedInItemPrice({
+    brand: (job as any).brand,
+    items: jobItems,
+    adminNotesJson: rawJob.adminNotesJson,
+  });
+  const jobSurcharge = !expressIncluded && expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
 
 
   const vatMatch = job.remark?.match(/VAT:\s*(\w+)\s*\((\d+(?:\.\d+)?)\%\)/i);

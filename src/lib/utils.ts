@@ -1562,3 +1562,51 @@ export function formatReceiptCustomerPhone(params: {
   // 5. Fallback
   return "-";
 }
+
+/**
+ * Checks whether Express surcharge (+50% / +100%) is already baked into the unit
+ * prices of a job's items (e.g. synced NoName Laundry Next-Day / Same-Day orders
+ * with `NNL-*-NEXT` / `NNL-*-SAME` SKUs, `brand === 'noname_laundry'`, or explicit
+ * `adminNotesJson.expressPriceIncluded === true`). When true, Express tags in
+ * `Job.remark` stay intact for dispatch/badges, while extra % surcharge is 0.
+ */
+export function isExpressIncludedInItemPrice(input?: {
+  brand?: string | null;
+  items?: Array<{ id?: string | null; serviceId?: string | null } | null> | null;
+  itemsJson?: string | null;
+  adminNotesJson?: string | null;
+} | null): boolean {
+  if (!input) return false;
+
+  if (String(input.brand || "").trim().toLowerCase() === "noname_laundry") {
+    return true;
+  }
+
+  if (input.adminNotesJson) {
+    try {
+      const notes =
+        typeof input.adminNotesJson === "string"
+          ? JSON.parse(input.adminNotesJson)
+          : input.adminNotesJson;
+      if (notes && typeof notes === "object" && !Array.isArray(notes) && notes.expressPriceIncluded === true) {
+        return true;
+      }
+    } catch {}
+  }
+
+  let itemList: Array<{ id?: string | null; serviceId?: string | null } | null> = Array.isArray(input.items)
+    ? input.items
+    : [];
+  if (itemList.length === 0 && input.itemsJson) {
+    try {
+      const parsed = JSON.parse(input.itemsJson);
+      if (Array.isArray(parsed)) itemList = parsed;
+    } catch {}
+  }
+
+  return itemList.some((item) => {
+    if (!item) return false;
+    const sid = String(item.serviceId || item.id || "").trim();
+    return /^NNL-.*-(NEXT|SAME)$/i.test(sid);
+  });
+}

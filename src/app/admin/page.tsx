@@ -24,7 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice } from "@/lib/utils";
 import dynamic from "next/dynamic";
 import { getActivePaymentChannels, getPaymentChannels, mapChannelNameToMethod } from "@/lib/payment-channels";
 import { checkWiseJobPaymentStatusAction } from "@/actions/wise";
@@ -1967,12 +1967,34 @@ function AdminPageContent() {
   }, [dialogCart, laundryPrice, isPosEnabled, isRewashJob]);
 
 
+  const isExpressPriceIncludedForDialog = useCallback(
+    (overrideItems?: any[], overrideJob?: any) => {
+      const targetJob = overrideJob ?? activeJob;
+      return isExpressIncludedInItemPrice({
+        brand:
+          (targetJob as any)?.brand ||
+          (!editingJobId ? (selectedProfileCustomer as any)?.brand : null),
+        items: overrideItems ?? dialogCart,
+        adminNotesJson: targetJob?.adminNotesJson,
+      });
+    },
+    [activeJob, editingJobId, selectedProfileCustomer, dialogCart]
+  );
+
+  const resolveDialogExpressRate = useCallback(
+    (speedVal: string = serviceSpeed, overrideItems?: any[], overrideJob?: any) => {
+      if (isExpressPriceIncludedForDialog(overrideItems, overrideJob)) return 0;
+      return speedVal === "express_50" ? 0.5 : speedVal === "express_100" ? 1 : 0;
+    },
+    [isExpressPriceIncludedForDialog, serviceSpeed]
+  );
+
   const dialogDiscountAmount = useMemo(() => {
     // Discount applies after express surcharge is added
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     return (currentLaundryPrice + surcharge) * (dialogDiscountPercent / 100);
-  }, [currentLaundryPrice, dialogDiscountPercent, serviceSpeed]);
+  }, [currentLaundryPrice, dialogDiscountPercent, resolveDialogExpressRate]);
 
   // Dynamic promo discount calculation: supports Instant Service Campaigns, DELIVERY, category-specific (SHOES, LINENS, etc.), and ALL
   const promoDiscountAmount = useMemo(() => {
@@ -2016,7 +2038,7 @@ function AdminPageContent() {
       }
       return Math.max(0, Math.min(appliedPromo.discountValue, catSubtotal));
     }
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const base = Math.max(0, currentLaundryPrice + surcharge);
     if (appliedPromo.discountType === "PERCENTAGE") {
@@ -2025,11 +2047,11 @@ function AdminPageContent() {
       return Math.max(0, Math.min(val, base));
     }
     return Math.max(0, Math.min(appliedPromo.discountValue, base));
-  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, serviceSpeed, promoCampaigns, isPaidJob]);
+  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, promoCampaigns, isPaidJob, resolveDialogExpressRate]);
 
   const dialogVatAmount = useMemo(() => {
     if (dialogVatType === "none" || dialogVatRate <= 0) return 0;
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // VAT base = (subtotal + surcharge) - % discount - promo discount + fee
@@ -2039,17 +2061,17 @@ function AdminPageContent() {
     } else {
       return baseForVat * (dialogVatRate / 100);
     }
-  }, [dialogVatType, dialogVatRate, currentLaundryPrice, dialogDiscountAmount, serviceSpeed, fee, promoDiscountAmount]);
+  }, [dialogVatType, dialogVatRate, currentLaundryPrice, dialogDiscountAmount, fee, promoDiscountAmount, resolveDialogExpressRate]);
 
   const dialogTotal = useMemo(() => {
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // Formula: (subtotal + surcharge) - % discount - promo discount + fee + VAT
     const baseTotal = currentLaundryPrice + surcharge - dialogDiscountAmount - promoDisc + fee;
     const vat = dialogVatType === "exclusive" ? (baseTotal * (dialogVatRate / 100)) : 0;
     return roundGrandTotal(Math.max(0, baseTotal + vat), dialogVatType);
-  }, [currentLaundryPrice, dialogDiscountAmount, serviceSpeed, fee, dialogVatType, dialogVatRate, promoDiscountAmount]);
+  }, [currentLaundryPrice, dialogDiscountAmount, fee, dialogVatType, dialogVatRate, promoDiscountAmount, resolveDialogExpressRate]);
 
 
   const activePaymentChannels = useMemo(() => {
@@ -3094,7 +3116,7 @@ function AdminPageContent() {
     setPromoError(null);
     setAppliedPromo(null);
     try {
-      const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+      const expressRate = resolveDialogExpressRate();
       const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
       // Exclude delivery fee so minimum order value evaluates strictly against laundry service amount
       const orderTotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
@@ -3294,7 +3316,7 @@ function AdminPageContent() {
     if (!selectedProfileCustomer?.id || dialogAvailableCoupons.length === 0 || dialogCart.length === 0) return;
 
     const deliveryFee = fee || 0;
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const orderSubtotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
 
@@ -3763,7 +3785,7 @@ function AdminPageContent() {
     const totalMinusFee = job.totalAmount ? job.totalAmount - (job.fee || 0) : 0;
     let basePrice = totalMinusFee;
     const discPct = job.discountPercent || 0;
-    const expressRate = isExp100 ? 1 : (isExp50 ? 0.5 : 0);
+    const expressRate = resolveDialogExpressRate(parsedSpeed, mappedCart, job);
     const multiplier = (1 + expressRate) * (1 - discPct / 100);
     if (multiplier > 0) {
       basePrice = Math.round(totalMinusFee / multiplier);
@@ -4225,7 +4247,7 @@ function AdminPageContent() {
 
     const subtotal = isRewashJob ? 0 : dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
-    const expressRate = serviceSpeed === "express_50" ? 0.5 : (serviceSpeed === "express_100" ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = (!isRewashJob && expressRate > 0) ? safeCeil(subtotal * expressRate) : 0;
 
     // Discount on (subtotal + surcharge), then subtract promo discount (only if applied via Apply button), then add fee and VAT
@@ -5873,7 +5895,7 @@ function AdminPageContent() {
     if (showReceipt && isDraftPreview) {
       const subtotal = dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
-      const expressRate = serviceSpeed === "express_50" ? 0.5 : (serviceSpeed === "express_100" ? 1 : 0);
+      const expressRate = resolveDialogExpressRate();
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
 
       // Discount on (subtotal + surcharge)
@@ -6167,8 +6189,7 @@ function AdminPageContent() {
         (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
         0
       );
-      const expressRate =
-        serviceSpeed === "express_50" ? 0.5 : serviceSpeed === "express_100" ? 1 : 0;
+      const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
@@ -6236,8 +6257,7 @@ function AdminPageContent() {
         (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
         0
       );
-      const expressRate =
-        serviceSpeed === "express_50" ? 0.5 : serviceSpeed === "express_100" ? 1 : 0;
+      const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
@@ -11001,7 +11021,9 @@ function AdminPageContent() {
                               </Label>
                               {serviceSpeed !== "standard" && (
                                 <span className="text-[10px] font-bold text-amber-300">
-                                  +฿{(serviceSpeed === 'express_50' ? Math.ceil(currentLaundryPrice * 0.5) : currentLaundryPrice).toFixed(0)} ({serviceSpeed === 'express_50' ? '+50%' : '+100%'})
+                                  {isExpressPriceIncludedForDialog()
+                                    ? `⚡ ${serviceSpeed === "express_100" ? "Same-Day" : "Next-Day"} (รวมในราคาสินค้า NoName แล้ว +฿0)`
+                                    : `+฿${(serviceSpeed === 'express_50' ? Math.ceil(currentLaundryPrice * 0.5) : currentLaundryPrice).toFixed(0)} (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
                                 </span>
                               )}
                             </div>
@@ -12175,8 +12197,14 @@ function AdminPageContent() {
                           </span>
                           {serviceSpeed !== "standard" && (
                             <div className="flex justify-between items-center mt-2">
-                              <span className="text-xs text-orange-300 font-medium">Service Speed ({serviceSpeed === 'express_50' ? '+50%' : '+100%'})</span>
-                              <span className="text-sm font-bold text-orange-300">฿{(serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : laundryPrice).toFixed(0)}</span>
+                              <span className="text-xs text-orange-300 font-medium">
+                                {isExpressPriceIncludedForDialog()
+                                  ? `⚡ ${serviceSpeed === "express_100" ? "Same-Day" : "Next-Day"} (รวมในราคาสินค้า NoName แล้ว)`
+                                  : `Service Speed (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
+                              </span>
+                              <span className="text-sm font-bold text-orange-300">
+                                ฿{(isExpressPriceIncludedForDialog() ? 0 : serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : laundryPrice).toFixed(0)}
+                              </span>
                             </div>
                           )}
 
@@ -12360,7 +12388,7 @@ function AdminPageContent() {
                         
                         <div className="flex justify-between items-end border-t border-slate-700 pt-2">
                           <span className="text-xs font-bold text-slate-300 uppercase">Grand Total</span>
-                          <span className="text-2xl font-black text-indigo-400">฿{(laundryPrice + (serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : (serviceSpeed === 'express_100' ? laundryPrice : 0)) + fee).toFixed(0)}</span>
+                          <span className="text-2xl font-black text-indigo-400">฿{(laundryPrice + (isExpressPriceIncludedForDialog() ? 0 : serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : (serviceSpeed === 'express_100' ? laundryPrice : 0)) + fee).toFixed(0)}</span>
                         </div>
 
                         {(isPickup || isDelivery) && (() => {
@@ -13784,8 +13812,7 @@ function AdminPageContent() {
                       (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
                       0
                     );
-                    const expressRateVal =
-                      serviceSpeed === "express_50" ? 0.5 : serviceSpeed === "express_100" ? 1 : 0;
+                    const expressRateVal = resolveDialogExpressRate(serviceSpeed, dialogCart, currentEditingJob);
                     const surchargeVal = expressRateVal > 0 ? safeCeil(subtotalVal * expressRateVal) : 0;
                     const manualDiscountVal = showDialogDiscount
                       ? (subtotalVal + surchargeVal) * (dialogDiscountPercent / 100)
