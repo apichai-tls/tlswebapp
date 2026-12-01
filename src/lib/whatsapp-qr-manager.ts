@@ -344,7 +344,7 @@ async function resolveWritableAuthDir(): Promise<string> {
   }
 }
 
-async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false): Promise<boolean> {
+export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false): Promise<boolean> {
   try {
     const credsPath = path.join(authDir, 'creds.json');
     if (!forceFromDb && fs.existsSync(credsPath)) {
@@ -359,10 +359,23 @@ async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false
     }
 
     await fs.promises.mkdir(authDir, { recursive: true });
-    for (const [fileName, fileContent] of Object.entries(filesMap)) {
-      if (!fileName.endsWith('.json') || fileName.includes('/') || fileName.includes('\\')) continue;
-      await fs.promises.writeFile(path.join(authDir, fileName), fileContent, 'utf8');
+    const otherEntries = Object.entries(filesMap).filter(
+      ([fileName]) =>
+        fileName !== 'creds.json' &&
+        fileName.endsWith('.json') &&
+        !fileName.includes('/') &&
+        !fileName.includes('\\')
+    );
+    const BATCH_SIZE = 64;
+    for (let i = 0; i < otherEntries.length; i += BATCH_SIZE) {
+      await Promise.all(
+        otherEntries.slice(i, i + BATCH_SIZE).map(([fileName, fileContent]) =>
+          fs.promises.writeFile(path.join(authDir, fileName), fileContent, 'utf8')
+        )
+      );
     }
+    // Write creds.json last so fs.existsSync(credsPath) is only true once the full directory is restored
+    await fs.promises.writeFile(credsPath, filesMap['creds.json'], 'utf8');
     return fs.existsSync(credsPath);
   } catch (err) {
     console.warn('[WhatsApp QR Bridge] Failed to restore auth from DB:', err);
@@ -370,26 +383,30 @@ async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false
   }
 }
 
-async function backupAuthDirToDbNow(authDir: string): Promise<void> {
+export async function backupAuthDirToDbNow(authDir: string): Promise<void> {
   try {
     if (!fs.existsSync(path.join(authDir, 'creds.json'))) return;
     const entries = await fs.promises.readdir(authDir);
+    const matchingEntries = entries.filter(
+      (name) =>
+        name.endsWith('.json') &&
+        (name === 'creds.json' ||
+          name.startsWith('app-state-sync-') ||
+          name.startsWith('session-') ||
+          name.startsWith('lid-mapping-') ||
+          name.startsWith('pre-key-') ||
+          name.startsWith('sender-key-'))
+    );
     const filesMap: Record<string, string> = {};
-    for (const name of entries) {
-      if (!name.endsWith('.json')) continue;
-      // Persist creds.json, app-state, Signal sessions, pre-keys, and LID-to-Phone mappings
-      // so Cloud Run restarts NEVER fail decryption or lose @lid -> phone resolution for new contacts!
-      if (
-        name === 'creds.json' ||
-        name.startsWith('app-state-sync-') ||
-        name.startsWith('session-') ||
-        name.startsWith('lid-mapping-') ||
-        name.startsWith('pre-key-') ||
-        name.startsWith('sender-key-')
-      ) {
-        const content = await fs.promises.readFile(path.join(authDir, name), 'utf8');
-        filesMap[name] = content;
-      }
+    const BATCH_SIZE = 64;
+    for (let i = 0; i < matchingEntries.length; i += BATCH_SIZE) {
+      const chunk = matchingEntries.slice(i, i + BATCH_SIZE);
+      const contents = await Promise.all(
+        chunk.map((name) => fs.promises.readFile(path.join(authDir, name), 'utf8'))
+      );
+      chunk.forEach((name, idx) => {
+        filesMap[name] = contents[idx];
+      });
     }
     if (filesMap['creds.json']) {
       await prisma.setting.upsert({
@@ -609,14 +626,29 @@ async function readSavedCredsMetadata(): Promise<{
   connectedName: string | null;
 }> {
   const s = getSingleton();
-  if (s.cachedCredsMeta && Date.now() - s.cachedCredsMeta.checkedAt < 300_000) {
-    return s.cachedCredsMeta;
+  if (s.cachedCredsMeta) {
+    const ttlMs = s.cachedCredsMeta.hasCreds ? 300_000 : 15_000;
+    if (Date.now() - s.cachedCredsMeta.checkedAt < ttlMs) {
+      return s.cachedCredsMeta;
+    }
   }
   try {
+    let rawCreds: string | null = null;
     const authDir = await resolveWritableAuthDir();
-    await restoreAuthDirFromDbIfNeeded(authDir, false);
     const credsPath = path.join(authDir, 'creds.json');
-    if (!fs.existsSync(credsPath)) {
+    if (fs.existsSync(credsPath)) {
+      rawCreds = await fs.promises.readFile(credsPath, 'utf8');
+    } else {
+      const row = await prisma.setting.findUnique({ where: { key: DB_AUTH_BACKUP_KEY } });
+      if (row?.value) {
+        const filesMap = JSON.parse(row.value) as Record<string, string>;
+        if (filesMap && typeof filesMap['creds.json'] === 'string') {
+          rawCreds = filesMap['creds.json'];
+        }
+      }
+    }
+
+    if (!rawCreds) {
       s.cachedCredsMeta = {
         hasCreds: false,
         connectedPhone: null,
@@ -625,8 +657,7 @@ async function readSavedCredsMetadata(): Promise<{
       };
       return s.cachedCredsMeta;
     }
-    const raw = await fs.promises.readFile(credsPath, 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(rawCreds);
     const meId = parsed?.me?.id || '';
     const meLid = parsed?.me?.lid || '';
     if (!meId && !parsed?.registered) {
@@ -949,7 +980,10 @@ export async function startWhatsAppQrConnection(
               s.cachedWaVersionAtMs = 0;
             }
             s.consecutiveCloseFailures = (s.consecutiveCloseFailures || 0) + 1;
-            if (s.consecutiveCloseFailures >= 3) {
+            const hasSavedCreds = Boolean(
+              s.cachedCredsMeta?.hasCreds || fs.existsSync(path.join(authDir, 'creds.json'))
+            );
+            if (!hasSavedCreds && s.consecutiveCloseFailures >= 3) {
               await clearPendingQrInDb();
               s.state = {
                 status: 'disconnected',
@@ -964,14 +998,45 @@ export async function startWhatsAppQrConnection(
                 ...s.state,
                 status: 'connecting',
                 qrDataUrl: null,
+                connectedPhone: s.state.connectedPhone || s.cachedCredsMeta?.connectedPhone || null,
+                connectedName: s.state.connectedName || s.cachedCredsMeta?.connectedName || null,
+                lastError:
+                  s.consecutiveCloseFailures >= 3
+                    ? `Reconnecting WhatsApp session (code ${statusCode || 'unknown'}, attempt ${s.consecutiveCloseFailures})...`
+                    : null,
                 updatedAt: new Date().toISOString(),
               };
+              const backoffMs = Math.min(
+                20_000,
+                2500 * Math.pow(2, Math.min(s.consecutiveCloseFailures - 1, 3))
+              );
               setTimeout(() => {
-                if (!s.replacedByAnotherInstance) {
-                  // Same-instance reconnect after a network blip: keep this instance's newer on-disk Signal sessions.
-                  startWhatsAppQrConnection(false).catch(() => {});
-                }
-              }, 2500);
+                void (async () => {
+                  try {
+                    const freshLease = await readSocketLeaseFromDb(0);
+                    if (isAnotherInstanceActivelyHoldingLease(freshLease)) {
+                      s.replacedByAnotherInstance = true;
+                      s.state = {
+                        ...s.state,
+                        status: 'connected',
+                        qrDataUrl: null,
+                        connectedPhone:
+                          freshLease?.phone || s.state.connectedPhone || s.cachedCredsMeta?.connectedPhone || null,
+                        connectedName: s.state.connectedName || s.cachedCredsMeta?.connectedName || 'That Laundry Shop',
+                        lastError: null,
+                        updatedAt: new Date().toISOString(),
+                      };
+                      return;
+                    }
+                    if (!s.replacedByAnotherInstance) {
+                      const lastHolderWasOther = Boolean(
+                        freshLease?.instanceId && freshLease.instanceId !== s.instanceId
+                      );
+                      startWhatsAppQrConnection(false, lastHolderWasOther).catch(() => {});
+                    }
+                  } catch {}
+                })();
+              }, backoffMs);
             }
           }
         }

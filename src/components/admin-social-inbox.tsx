@@ -3155,6 +3155,26 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     };
   }, [isSettingsOpen]);
 
+  // Auto-poll WhatsApp QR status outside Settings modal while connecting (or lightly every 45s to stay fresh across deploys)
+  useEffect(() => {
+    if (isSettingsOpen) return;
+    let cancelled = false;
+    const isConnecting = !waQrState || waQrState.status === 'connecting';
+    const intervalMs = isConnecting ? 3000 : 45_000;
+    const timer = setInterval(async () => {
+      try {
+        const res = await getWhatsAppQrStatusAction();
+        if (!cancelled && res?.success && res.state) {
+          setWaQrState(res.state);
+        }
+      } catch {}
+    }, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isSettingsOpen, waQrState?.status]);
+
   const handleStartWhatsAppQr = async (resetAuth = false) => {
     try {
       setLoadingWaQr(true);
@@ -3273,22 +3293,34 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 className={`inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full border cursor-pointer transition-colors ${
                   waQrState?.status === 'connected'
                     ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'bg-sky-50 hover:bg-sky-100 text-sky-800 border-sky-200'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
                 }`}
                 title={
                   waQrState?.status === 'connected'
                     ? 'Dual-Sync Active: WhatsApp Mobile App, WhatsApp Web & Omnichannel Hub are 100% synced in real time'
-                    : 'Click to scan QR so replies sent from external WhatsApp Web or Mobile App sync into this hub'
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'Reconnecting saved WhatsApp QR session automatically...'
+                      : 'Click to scan QR so replies sent from external WhatsApp Web or Mobile App sync into this hub'
                 }
               >
                 <QrCode
                   size={11}
-                  className={waQrState?.status === 'connected' ? 'text-[#25D366]' : 'text-amber-600'}
+                  className={
+                    waQrState?.status === 'connected'
+                      ? 'text-[#25D366]'
+                      : !waQrState || waQrState.status === 'connecting'
+                        ? 'text-sky-600 animate-pulse'
+                        : 'text-amber-600'
+                  }
                 />
                 <span>
                   {waQrState?.status === 'connected'
                     ? `WA Dual-Sync (${waQrState.connectedPhone || 'Linked'})`
-                    : '⚠️ Link WA QR (ซิงค์ข้อความที่ตอบจาก WA Web/มือถือ)'}
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'กำลังเชื่อมต่อ WA QR...'
+                      : '⚠️ Link WA QR (ซิงค์ข้อความที่ตอบจาก WA Web/มือถือ)'}
                 </span>
               </button>
             </div>
@@ -4377,6 +4409,14 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                             >
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                               <span>Dual-Sync ({waQrState.connectedPhone || 'Linked'})</span>
+                            </span>
+                          ) : !waQrState || waQrState.status === 'connecting' ? (
+                            <span
+                              className="inline-flex items-center gap-1 text-sky-700 font-bold"
+                              title="Reconnecting saved WhatsApp QR session automatically..."
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+                              <span>Reconnecting WA QR...</span>
                             </span>
                           ) : config?.whatsapp?.mode === 'cloud_api' &&
                             Boolean(config?.whatsapp?.phoneNumberId) ? (
