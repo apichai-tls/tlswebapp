@@ -585,7 +585,12 @@ export function AdminDispatchAutoSim({
           j.legs?.deliveryOutbound?.status === "completed";
         const isDeliveryReady =
           (["washed", "delivery"].includes(j.status) || j.subStatus === "ready") && !j.isStuck;
-        const legEligible = includeCompleted ? true : isDeliveryReady && !isDeliveryDone;
+        const legEligible =
+          j.isStuck && !isDeliveryDone
+            ? false
+            : includeCompleted
+              ? true
+              : isDeliveryReady && !isDeliveryDone;
 
         if (legEligible && validD) {
           const sched = resolveLegScheduledDate(j, "delivery");
