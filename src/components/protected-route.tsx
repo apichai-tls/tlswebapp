@@ -21,13 +21,14 @@ export function ProtectedRoute({
     if (!allowedRole || !targetUser?.role) return true;
     const role = targetUser.role;
     const roles = Array.isArray(allowedRole) ? allowedRole : [allowedRole];
+    if (roles.includes(role)) return true;
     if (roles.includes("non-rider") || roles.includes("staff") || roles.includes("admin")) {
       // Allow non-riders, plus riders explicitly granted Auto-Assign Live access
       if (role !== "rider") return true;
       const perms = Array.isArray((targetUser as any).permissions) ? (targetUser as any).permissions : [];
       return perms.includes("auto-assign-live") || perms.includes("auto-assign-manage");
     }
-    return roles.includes(role);
+    return false;
   };
 
   useEffect(() => {
@@ -72,13 +73,19 @@ export function ProtectedRoute({
             router.replace(preferredApkRoute);
           }
         } else if (allowedRole && !isRoleAllowed(user)) {
-          // Role mismatch, send them to their proper dashboard
-          navigateTo(user.role === "rider" ? "/rider" : "/admin");
+          // Role mismatch, send them to their proper dashboard (never loop onto same pathname)
+          const fallback = user.role === "rider" ? "/rider" : "/admin";
+          if (fallback !== pathname) {
+            navigateTo(fallback);
+          }
         }
       })
       .catch(() => {
         if (allowedRole && !isRoleAllowed(user)) {
-          navigateTo(user.role === "rider" ? "/rider" : "/admin");
+          const fallback = user.role === "rider" ? "/rider" : "/admin";
+          if (fallback !== pathname) {
+            navigateTo(fallback);
+          }
         }
       });
   }, [user, isLoading, router, pathname, allowedRole]);
