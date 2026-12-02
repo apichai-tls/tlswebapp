@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { resolvePortalCustomer, checkPortalPublicAccess } from '@/lib/portal-auth'
 import { formatPortalOrder } from '@/lib/portal-utils'
+import { parseCarePreferencesFromRemark } from '@/app/api/portal/catalog/route'
 
 export const dynamic = 'force-dynamic'
 
@@ -77,7 +78,12 @@ export async function GET(req: Request) {
         creditBalance: customer.creditBalance || 0,
         brand: customer.brand || 'that_laundry_shop',
         defaultAddress: customer.defaultAddress,
+        defaultLat: customer.defaultLat,
+        defaultLng: customer.defaultLng,
         roomNo: customer.roomNo,
+        taxId: customer.taxId,
+        companyName: customer.companyName,
+        carePreferences: parseCarePreferencesFromRemark(customer.remark).carePreferences,
         addresses: customer.addresses || []
       },
       stats: {

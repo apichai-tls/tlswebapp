@@ -230,6 +230,15 @@ export const ACTION_PERMISSIONS = [
     description: "สิทธิ์ฝ่ายบัญชีในการโอนเติมวงเงินสดย่อยรายบุคคล อนุมัติ/ปฏิเสธรายการเบิกจ่าย และจัดการหมวดหมู่",
   },
   {
+    id: "petty-cash-fuel",
+    label: "Petty Cash: Fuel & Vehicle Tab",
+    shortLabel: "Fuel & Vehicle",
+    icon: "⛽",
+    badgeClass: "text-sky-800 bg-sky-100/90 border-sky-300",
+    labelTh: "ดูแท็บสรุปค่าน้ำมันและรถ (Fuel & Vehicle)",
+    description: "แสดงแท็บสรุปค่าน้ำมันและทะเบียนรถในระบบเงินสดย่อย (สำหรับผู้บริหารหรือพนักงานที่ได้รับสิทธิ์จากแอดมิน)",
+  },
+  {
     id: "auto-assign-manage",
     label: "Auto-Assign Management",
     shortLabel: "Auto-Assign Mgmt",

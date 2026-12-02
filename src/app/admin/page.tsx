@@ -86,6 +86,7 @@ const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then
 const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
 const AdminTasks = dynamic(() => import("@/components/admin-tasks").then((m) => m.AdminTasks), { ssr: false, loading: TabLoadingFallback });
 const AdminAiBrain = dynamic(() => import("@/components/admin-ai-brain").then((m) => m.AdminAiBrain), { ssr: false, loading: TabLoadingFallback });
+const AdminAiCopilot = dynamic(() => import("@/components/admin-ai-copilot").then((m) => m.AdminAiCopilot), { ssr: false });
 const AdminSuppliesOrders = dynamic(() => import("@/components/admin-supplies-orders").then((m) => m.AdminSuppliesOrders), { ssr: false, loading: TabLoadingFallback });
 const AdminSocialInbox = dynamic(() => import("@/components/admin-social-inbox").then((m) => m.AdminSocialInbox), { ssr: false, loading: TabLoadingFallback });
 const AdminFeeCalculator = dynamic(() => import("@/components/admin-fee-calculator"), { ssr: false, loading: TabLoadingFallback });
@@ -11381,16 +11382,24 @@ function AdminPageContent() {
                                     </div>
                                   </div>
                                 )}
-                                {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam")) && (
+                                {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam") || paymentChannel?.toLowerCase().includes("kbank")) && (
                                   <button
                                     type="button"
                                     disabled={isStartingBeamPayment}
                                     onClick={handleOpenBeamPaymentFromDialog}
-                                    className="mt-1 w-full flex items-center justify-center gap-1 py-1 px-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[9.5px] cursor-pointer shadow-xs transition-colors disabled:opacity-50"
-                                    title="สร้างลิงก์ / QR Code จ่ายเงินออนไลน์ผ่าน Beam"
+                                    className={`mt-1 w-full flex items-center justify-center gap-1 py-1 px-2 rounded-lg text-white font-bold text-[9.5px] cursor-pointer shadow-xs transition-colors disabled:opacity-50 ${
+                                      paymentChannel?.toLowerCase().includes("kbank")
+                                        ? "bg-[#00A950] hover:bg-[#008A40]"
+                                        : "bg-indigo-600 hover:bg-indigo-700"
+                                    }`}
+                                    title="สร้างลิงก์ / QR Code จ่ายเงินออนไลน์ผ่าน Beam หรือ K-Payment Gateway (Kasikorn Bank)"
                                   >
                                     <Zap size={11} className="fill-white" />
-                                    <span>Beam Payment (฿{dialogTotal.toLocaleString()})</span>
+                                    <span>
+                                      {paymentChannel?.toLowerCase().includes("kbank")
+                                        ? `KBank Payment (฿${dialogTotal.toLocaleString()})`
+                                        : `Beam / KBank Payment (฿${dialogTotal.toLocaleString()})`}
+                                    </span>
                                   </button>
                                 )}
                                 {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && paymentChannel?.toLowerCase().includes("wise") && (
@@ -14240,6 +14249,23 @@ function AdminPageContent() {
 
       {/* Silent Background Auto-Recurring Orders Worker */}
       <AutoRecurringWorker />
+
+      {/* Always-Available Conversational AI Staff Copilot (All /admin Staff) */}
+      <AdminAiCopilot
+        currentUser={user}
+        activeTab={activeTab}
+        onNavigateTab={handleTabChange}
+        onOpenJobById={(jobId) => {
+          const found = jobs.find((j) => j.id === jobId);
+          if (found) {
+            stableHandleEditFullJob(found);
+          } else {
+            handleTabChange("jobs");
+            toast.info(`Switched to All Jobs — search #${jobId} to open.`);
+          }
+        }}
+        onOpenCreateJob={handleCreateNewJob}
+      />
     </>
   );
 }

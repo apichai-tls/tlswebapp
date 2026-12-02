@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useEffect, useState, useCallback, use } from "react";
+import React, { useEffect, useState, useCallback, use, useRef } from "react";
 import Link from "next/link";
 import { useCustomerAuth } from "@/providers/customer-auth-provider";
+import { toast } from "sonner";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -19,7 +20,22 @@ import {
   Receipt,
   ShieldCheck,
   PackageCheck,
+  Calendar,
+  Ban,
+  QrCode,
+  Wallet,
+  Upload,
+  Loader2,
+  Bell,
+  PhoneCall,
+  Navigation,
 } from "lucide-react";
+
+const TIME_SLOTS = [
+  "09:00 - 12:00",
+  "13:00 - 16:00",
+  "16:00 - 19:00",
+];
 
 const TIMELINE_STEPS = [
   {
@@ -78,32 +94,291 @@ export default function PortalOrderDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-  const { lang, portalFetch } = useCustomerAuth();
+  const { customer, lang, portalFetch, refreshCustomer } = useCustomerAuth();
   const [order, setOrder] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [showDigitalReceipt, setShowDigitalReceipt] = useState(false);
 
-  const loadOrder = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await portalFetch(`/api/portal/orders/${id}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setOrder(data.order);
+  // Reschedule & Cancel Modals
+  const [showRescheduleModal, setShowRescheduleModal] = useState(false);
+  const [newDate, setNewDate] = useState("");
+  const [newTimeSlot, setNewTimeSlot] = useState(TIME_SLOTS[0]);
+  const [rescheduleNote, setRescheduleNote] = useState("");
+  const [rescheduling, setRescheduling] = useState(false);
+
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+
+  // Payment & Slip Upload State
+  const [payingWithWallet, setPayingWithWallet] = useState(false);
+  const [uploadingSlip, setUploadingSlip] = useState(false);
+  const slipFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Push Notification Toggle
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const prevStepRef = useRef<number | null>(null);
+
+  const loadOrder = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await portalFetch(`/api/portal/orders/${id}`, {
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const nextOrder = data.order;
+          setOrder(nextOrder);
+
+          if (nextOrder?.scheduledAt && !newDate) {
+            setNewDate(
+              new Date(nextOrder.scheduledAt).toISOString().slice(0, 10)
+            );
+          }
+
+          // Fire browser push notification if order step advanced while tracking live
+          const nextStep = nextOrder?.tracking?.currentStep || 1;
+          if (
+            prevStepRef.current !== null &&
+            nextStep !== prevStepRef.current
+          ) {
+            const label =
+              lang === "en"
+                ? nextOrder.tracking.stageLabelEn
+                : nextOrder.tracking.stageLabelTh;
+            toast.success(
+              lang === "en"
+                ? `Order ${nextOrder.billNo} updated: ${label}`
+                : `อัปเดตสถานะบิล ${nextOrder.billNo}: ${label}`
+            );
+            if (
+              typeof window !== "undefined" &&
+              "Notification" in window &&
+              Notification.permission === "granted"
+            ) {
+              try {
+                new Notification(`That Laundry Shop • ${nextOrder.billNo}`, {
+                  body: label,
+                  icon: "/icon-192.png",
+                });
+              } catch {}
+            }
+          }
+          prevStepRef.current = nextStep;
+        }
+      } catch (err) {
+        console.error("Order detail fetch error:", err);
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } catch (err) {
-      console.error("Order detail fetch error:", err);
-    } finally {
-      setLoading(false);
-    }
-  }, [id, portalFetch]);
+    },
+    [id, portalFetch, lang, newDate]
+  );
 
   useEffect(() => {
     loadOrder();
   }, [loadOrder]);
+
+  // Live poll every 15 seconds while order is active
+  useEffect(() => {
+    if (!order?.isActive) return;
+    const timer = setInterval(() => {
+      loadOrder(true);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [order?.isActive, loadOrder]);
+
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "granted"
+    ) {
+      setPushSubscribed(true);
+    }
+  }, []);
+
+  const handleEnablePushNotifications = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      toast.info(
+        lang === "en"
+          ? "Live in-app status alerts are enabled!"
+          : "เปิดการแจ้งเตือนสถานะเรียลไทม์ในแอปแล้ว!"
+      );
+      setPushSubscribed(true);
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === "granted") {
+        setPushSubscribed(true);
+        toast.success(
+          lang === "en"
+            ? "Push notifications enabled for this order!"
+            : "เปิดรับการแจ้งเตือนสถานะผ้าเรียบร้อยแล้ว!"
+        );
+        try {
+          new Notification("That Laundry Shop", {
+            body:
+              lang === "en"
+                ? `You'll be notified as order ${order?.billNo} progresses.`
+                : `ระบบจะแจ้งเตือนคุณเมื่อสถานะบิล ${order?.billNo} เปลี่ยนแปลง`,
+            icon: "/icon-192.png",
+          });
+        } catch {}
+      } else {
+        setPushSubscribed(true);
+        toast.info(
+          lang === "en"
+            ? "In-app live status alerts enabled!"
+            : "เปิดการแจ้งเตือนสถานะในหน้าจอแล้ว"
+        );
+      }
+    } catch {
+      setPushSubscribed(true);
+    }
+  };
+
+  const handleRescheduleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDate) return;
+    setRescheduling(true);
+    try {
+      const res = await portalFetch(`/api/portal/orders/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          action: "reschedule",
+          scheduledDate: newDate,
+          timeSlot: newTimeSlot,
+          note: rescheduleNote,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Could not reschedule pickup");
+        return;
+      }
+      setOrder((prev: any) => ({ ...prev, ...data.order }));
+      setShowRescheduleModal(false);
+      toast.success(
+        lang === "en"
+          ? "Pickup rescheduled! Our rider team has been updated."
+          : "เลื่อนเวลานัดรับผ้าเรียบร้อยแล้ว!"
+      );
+    } catch {
+      toast.error("Failed to reschedule pickup");
+    } finally {
+      setRescheduling(false);
+    }
+  };
+
+  const handleCancelOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCancelling(true);
+    try {
+      const res = await portalFetch(`/api/portal/orders/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          action: "cancel",
+          reason: cancelReason || "Cancelled by customer",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Could not cancel order");
+        return;
+      }
+      setOrder((prev: any) => ({ ...prev, ...data.order }));
+      setShowCancelModal(false);
+      toast.success(
+        lang === "en"
+          ? "Pickup order has been cancelled."
+          : "ยกเลิกรายการนัดรับผ้าเรียบร้อยแล้ว"
+      );
+    } catch {
+      toast.error("Failed to cancel order");
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handlePayWithWallet = async () => {
+    if (!order || order.isPaid) return;
+    setPayingWithWallet(true);
+    try {
+      const res = await portalFetch(`/api/portal/orders/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          action: "pay_with_wallet",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Could not pay with wallet");
+        return;
+      }
+      setOrder((prev: any) => ({ ...prev, ...data.order }));
+      await refreshCustomer();
+      toast.success(
+        lang === "en"
+          ? "Order paid using your Wallet Credit!"
+          : "ชำระค่าซักผ้าด้วยเงินในกระเป๋าสำเร็จแล้ว!"
+      );
+    } catch {
+      toast.error("Wallet payment failed");
+    } finally {
+      setPayingWithWallet(false);
+    }
+  };
+
+  const handleSlipUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setUploadingSlip(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("subType", "slips");
+
+      const uploadRes = await portalFetch("/api/portal/upload", {
+        method: "POST",
+        body: formData,
+      });
+      const uploadData = await uploadRes.json();
+      if (!uploadRes.ok || !uploadData.url) {
+        toast.error(uploadData.error || "Could not upload slip image");
+        return;
+      }
+
+      const patchRes = await portalFetch(`/api/portal/orders/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          action: "submit_payment_slip",
+          slipImageUrl: uploadData.url,
+        }),
+      });
+      const patchData = await patchRes.json();
+      if (!patchRes.ok) {
+        toast.error(patchData.error || "Could not attach payment slip");
+        return;
+      }
+
+      setOrder((prev: any) => ({ ...prev, ...patchData.order }));
+      toast.success(
+        lang === "en"
+          ? "Payment slip uploaded! Our cashier will verify it shortly."
+          : "แนบสลิปโอนเงินเรียบร้อยแล้ว! พนักงานจะตรวจสอบและออกใบเสร็จให้ครับ"
+      );
+    } catch {
+      toast.error("Failed to upload payment slip");
+    } finally {
+      setUploadingSlip(false);
+      if (slipFileInputRef.current) slipFileInputRef.current.value = "";
+    }
+  };
 
   if (loading) {
     return (
@@ -133,6 +408,12 @@ export default function PortalOrderDetailPage({
   }
 
   const currentStep = order.tracking?.currentStep || 1;
+  const isCancelled = order.tracking?.stageKey === "cancelled";
+  const canModifyPickup = currentStep === 1 && !isCancelled;
+  const walletBalance = Number(customer?.creditBalance || 0);
+  const canPayWithWallet =
+    !order.isPaid && order.totalAmount > 0 && walletBalance >= order.totalAmount;
+
   const allPhotos: { label: string; url: string }[] = [
     ...(order.bagImageUrls || []).map((url: string, i: number) => ({
       label: lang === "en" ? `Laundry Bag #${i + 1}` : `ถุงผ้า #${i + 1}`,
@@ -145,6 +426,11 @@ export default function PortalOrderDetailPage({
     ...(order.deliveryProofUrls || []).map((url: string, i: number) => ({
       label:
         lang === "en" ? `Delivery Proof #${i + 1}` : `หลักฐานส่งคืน #${i + 1}`,
+      url,
+    })),
+    ...(order.paymentSlipUrls || []).map((url: string, i: number) => ({
+      label:
+        lang === "en" ? `Payment Slip #${i + 1}` : `สลิปชำระเงิน #${i + 1}`,
       url,
     })),
   ];
@@ -162,10 +448,29 @@ export default function PortalOrderDetailPage({
     })),
   ];
 
+  // Coordinates for Live Rider & Location Map
+  const mapLat =
+    order.assignedRider?.currentLat ||
+    order.pickupLat ||
+    order.branchLat ||
+    13.736717;
+  const mapLng =
+    order.assignedRider?.currentLng ||
+    order.pickupLng ||
+    order.branchLng ||
+    100.563186;
+
+  // Dynamic PromptPay QR image (uses branch QR or generates a clean QR code for payment reference)
+  const promptPayQrSrc =
+    order.proformaQrUrl ||
+    `https://api.qrserver.com/v1/create-qr-code/?size=240x240&margin=10&data=${encodeURIComponent(
+      `PromptPay:0614122245|Order:${order.billNo}|Amount:${order.totalAmount || 0}`
+    )}`;
+
   return (
     <div className="space-y-6">
       {/* Top Back Bar */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Link
           href="/portal/orders"
           className="inline-flex items-center gap-2 text-xs font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-2xs"
@@ -174,40 +479,71 @@ export default function PortalOrderDetailPage({
           <span>{lang === "en" ? "Back to Orders" : "กลับหน้ารายการซัก"}</span>
         </Link>
 
-        <button
-          type="button"
-          onClick={() => setShowDigitalReceipt(true)}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 text-xs font-bold transition-colors"
-        >
-          <Receipt className="w-4 h-4" />
-          <span>
-            {order.isPaid
-              ? lang === "en"
-                ? "Digital Receipt"
-                : "ดูใบเสร็จดิจิทัล"
-              : lang === "en"
-              ? "Digital Bill Summary"
-              : "ดูสรุปยอดบิล"}
-          </span>
-        </button>
+        <div className="flex items-center gap-2">
+          {order.isActive && (
+            <button
+              type="button"
+              onClick={handleEnablePushNotifications}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
+                pushSubscribed
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>
+                {pushSubscribed
+                  ? lang === "en"
+                    ? "Alerts Active"
+                    : "เปิดแจ้งเตือนแล้ว"
+                  : lang === "en"
+                  ? "Notify Me"
+                  : "แจ้งเตือนสถานะ"}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowDigitalReceipt(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 text-xs font-bold transition-colors"
+          >
+            <Receipt className="w-4 h-4" />
+            <span>
+              {order.isPaid
+                ? lang === "en"
+                  ? "Digital Receipt"
+                  : "ดูใบเสร็จดิจิทัล"
+                : lang === "en"
+                ? "Digital Bill Summary"
+                : "ดูสรุปยอดบิล"}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Order Header Card */}
       <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-slate-100">
           <div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
                 {order.billNo}
               </h1>
               <span
                 className={`px-3 py-1 rounded-full text-xs font-bold ${
-                  order.isPaid
+                  isCancelled
+                    ? "bg-rose-50 text-rose-700 border border-rose-200"
+                    : order.isPaid
                     ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
                     : "bg-amber-50 text-amber-700 border border-amber-200"
                 }`}
               >
-                {order.isPaid
+                {isCancelled
+                  ? lang === "en"
+                    ? "CANCELLED"
+                    : "ยกเลิกแล้ว"
+                  : order.isPaid
                   ? lang === "en"
                     ? "PAID"
                     : "ชำระเงินแล้ว"
@@ -221,14 +557,14 @@ export default function PortalOrderDetailPage({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-1">
-              {lang === "en" ? "Created on " : "วันที่เปิดบิล "}
-              {new Date(order.createdAt).toLocaleDateString("en-GB", {
-                day: "numeric",
-                month: "long",
-                year: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
+              {lang === "en" ? "Scheduled Pickup: " : "เวลานัดรับผ้า: "}
+              <strong className="text-slate-700">
+                {new Date(order.scheduledAt).toLocaleDateString("en-GB", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                })}
+              </strong>
             </p>
           </div>
 
@@ -242,36 +578,78 @@ export default function PortalOrderDetailPage({
                     minimumFractionDigits: 2,
                   })}`
                 : lang === "en"
-                ? "Calculating..."
+                ? "Pending Inspection"
                 : "รอสรุปยอด"}
             </div>
             {order.paymentChannel && (
               <div className="text-[11px] font-medium text-slate-500">
-                {lang === "en" ? "Paid via " : "ชำระผ่าน "}
+                {lang === "en" ? "Channel: " : "ช่องทาง: "}
                 {order.paymentChannel}
               </div>
             )}
           </div>
         </div>
 
+        {/* Reschedule / Cancel Action Bar (When Order is at Step 1: Scheduled) */}
+        {canModifyPickup && (
+          <div className="mt-4 p-3.5 rounded-2xl bg-sky-50/70 border border-sky-200/80 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-slate-700">
+              <span className="font-bold text-slate-900">
+                {lang === "en"
+                  ? "Need to change your pickup time?"
+                  : "ต้องการเปลี่ยนวัน/เวลานัดรับผ้า หรือยกเลิกคิว?"}
+              </span>{" "}
+              <span className="text-slate-500">
+                {lang === "en"
+                  ? "You can reschedule or cancel free of charge before rider pickup."
+                  : "สามารถเลื่อนเวลาหรือยกเลิกได้ฟรีก่อนที่ไรเดอร์จะเข้ารับผ้า"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRescheduleModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-bold shadow-2xs transition-colors"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>{lang === "en" ? "Reschedule" : "เลื่อนเวลานัด"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowCancelModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold shadow-2xs transition-colors"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>{lang === "en" ? "Cancel Pickup" : "ยกเลิกนัดรับ"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 6-Step Live Tracking Timeline */}
         <div className="pt-5">
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-4">
-            {lang === "en" ? "Order Progress Timeline" : "สถานะการดำเนินงาน 6 ขั้นตอน"}
+            {lang === "en"
+              ? "Order Progress Timeline"
+              : "สถานะการดำเนินงาน 6 ขั้นตอน"}
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {TIMELINE_STEPS.map((st) => {
               const Icon = st.icon;
-              const isCompleted = currentStep > st.step || currentStep === 6;
-              const isCurrent = currentStep === st.step && currentStep !== 6;
+              const isCompleted =
+                !isCancelled && (currentStep > st.step || currentStep === 6);
+              const isCurrent =
+                !isCancelled && currentStep === st.step && currentStep !== 6;
 
               return (
                 <div
                   key={st.step}
                   className={`flex items-start gap-3 p-3.5 rounded-2xl border transition-all ${
                     isCurrent
-                      ? "bg-sky-50/70 border-sky-300 ring-2 ring-sky-500/15"
+                      ? "bg-[#222945]/5 border-[#222945] ring-2 ring-[#222945]/10"
                       : isCompleted
                       ? "bg-emerald-50/30 border-emerald-200/70"
                       : "bg-slate-50/50 border-slate-100 opacity-60"
@@ -280,7 +658,7 @@ export default function PortalOrderDetailPage({
                   <div
                     className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
                       isCurrent
-                        ? "bg-sky-600 text-white shadow-xs"
+                        ? "bg-[#222945] text-amber-300 shadow-xs"
                         : isCompleted
                         ? "bg-emerald-500 text-white"
                         : "bg-slate-200 text-slate-500"
@@ -298,7 +676,7 @@ export default function PortalOrderDetailPage({
                         STEP {st.step}
                       </span>
                       {isCurrent && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-sky-600 text-white text-[9px] font-bold">
+                        <span className="px-1.5 py-0.2 rounded-full bg-[#222945] text-amber-300 text-[9px] font-bold">
                           {lang === "en" ? "CURRENT" : "ปัจจุบัน"}
                         </span>
                       )}
@@ -316,6 +694,237 @@ export default function PortalOrderDetailPage({
           </div>
         </div>
       </div>
+
+      {/* IN-APP PAYMENT SECTION (WHEN BILL IS READY & UNPAID) */}
+      {!isCancelled && !order.isPaid && order.totalAmount > 0 && (
+        <div className="bg-gradient-to-br from-[#181d33] via-[#222945] to-[#2d365c] text-white rounded-3xl p-5 sm:p-6 shadow-xl space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
+            <div>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/30 text-[11px] font-bold mb-2">
+                <QrCode className="w-3.5 h-3.5" />
+                {lang === "en" ? "Bill Ready for Payment" : "สรุปยอดบิลพร้อมชำระเงิน"}
+              </span>
+              <h2 className="text-lg sm:text-xl font-extrabold">
+                {lang === "en"
+                  ? `Pay ฿${order.totalAmount.toLocaleString()} In-App`
+                  : `ชำระยอดค่าซักรีด ฿${order.totalAmount.toLocaleString()}`}
+              </h2>
+              <p className="text-xs text-slate-300 mt-0.5">
+                {lang === "en"
+                  ? "Pay instantly with your Wallet Credit or scan Thai QR PromptPay and attach your transfer slip."
+                  : "เลือกตัดเงินจากกระเป๋าเครดิตสมาชิกทันที หรือสแกน QR PromptPay แล้วแนบสลิปโอนเงิน"}
+              </p>
+            </div>
+
+            {order.paymentSlipUrls?.length > 0 && (
+              <span className="px-3 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-xs font-bold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" />
+                {lang === "en"
+                  ? "Transfer Slip Submitted (Verifying)"
+                  : "ส่งสลิปแล้ว (รอพนักงานตรวจสอบ)"}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Option A: Pay with Wallet Credit */}
+            <div className="rounded-2xl bg-white/10 border border-white/15 p-4 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                    <Wallet className="w-4 h-4" />
+                    {lang === "en" ? "1. Pay with Wallet Credit" : "1. ตัดยอดจากกระเป๋าเงิน"}
+                  </span>
+                  <span className="text-xs font-bold text-white">
+                    {lang === "en" ? "Bal: " : "คงเหลือ "}฿
+                    {walletBalance.toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-300 mt-2">
+                  {canPayWithWallet
+                    ? lang === "en"
+                      ? `Instant 1-tap payment. Your remaining balance will be ฿${(
+                          walletBalance - order.totalAmount
+                        ).toLocaleString()}.`
+                      : `ชำระทันทีในคลิกเดียว ยอดคงเหลือหลังชำระ ฿${(
+                          walletBalance - order.totalAmount
+                        ).toLocaleString()}`
+                    : lang === "en"
+                    ? `Your wallet balance (฿${walletBalance.toLocaleString()}) is less than this bill (฿${order.totalAmount.toLocaleString()}). Top up to enjoy member bonuses!`
+                    : `ยอดเงินในกระเป๋า (฿${walletBalance.toLocaleString()}) ไม่เพียงพอสำหรับบิลนี้ สามารถเติมแพ็กเกจเพื่อรับโบนัสเพิ่มได้`}
+                </p>
+              </div>
+
+              {canPayWithWallet ? (
+                <button
+                  type="button"
+                  disabled={payingWithWallet}
+                  onClick={handlePayWithWallet}
+                  className="w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-2 shadow-lg transition-all"
+                >
+                  {payingWithWallet ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>
+                    {lang === "en"
+                      ? `Pay ฿${order.totalAmount.toLocaleString()} with Wallet Now`
+                      : `ยืนยันตัดกระเป๋าเงิน ฿${order.totalAmount.toLocaleString()}`}
+                  </span>
+                </button>
+              ) : (
+                <Link
+                  href="/portal/wallet"
+                  className="w-full py-2.5 px-4 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs text-center transition-colors"
+                >
+                  {lang === "en"
+                    ? "Top Up Wallet Package →"
+                    : "ไปหน้าเติมเงินกระเป๋าสมาชิก →"}
+                </Link>
+              )}
+            </div>
+
+            {/* Option B: Thai QR PromptPay & Slip Upload */}
+            <div className="rounded-2xl bg-white text-slate-900 p-4 flex items-center justify-between gap-4">
+              <div className="space-y-2 flex-1">
+                <div className="text-xs font-extrabold text-indigo-700 flex items-center gap-1.5">
+                  <QrCode className="w-4 h-4" />
+                  <span>
+                    {lang === "en"
+                      ? "2. Scan QR PromptPay / Transfer"
+                      : "2. สแกน QR PromptPay & แนบสลิป"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  {lang === "en"
+                    ? "Scan with any Thai banking app and upload your payment slip."
+                    : "สแกนจ่ายผ่านแอปธนาคาร แล้วกดแนบรูปสลิปโอนเงินด้านล่าง"}
+                </p>
+
+                <input
+                  ref={slipFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleSlipUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingSlip}
+                  onClick={() => slipFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors"
+                >
+                  {uploadingSlip ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {order.paymentSlipUrls?.length > 0
+                      ? lang === "en"
+                        ? "Upload Another Slip"
+                        : "แนบสลิปเพิ่มเติม"
+                      : lang === "en"
+                      ? "Upload Transfer Slip"
+                      : "แนบสลิปโอนเงิน"}
+                  </span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setPreviewImage(promptPayQrSrc)}
+                className="w-24 h-24 rounded-xl border border-slate-200 p-1.5 bg-white shrink-0 hover:border-indigo-400 transition-colors"
+                title="Tap to enlarge QR"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={promptPayQrSrc}
+                  alt="PromptPay QR"
+                  className="w-full h-full object-contain"
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* LIVE RIDER & PICKUP/DELIVERY GPS MAP */}
+      {!isCancelled && (
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xs p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
+                <Navigation className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="font-extrabold text-slate-900 text-sm sm:text-base flex items-center gap-2">
+                  <span>
+                    {lang === "en"
+                      ? "Live Rider & Condo Location Map"
+                      : "แผนที่ติดตามไรเดอร์และจุดรับ-ส่งผ้า"}
+                  </span>
+                  {order.isActive && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                      LIVE
+                    </span>
+                  )}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {order.pickupLocation}
+                </p>
+              </div>
+            </div>
+
+            {order.assignedRider ? (
+              <div className="flex items-center gap-3 bg-slate-50 border border-slate-200/80 px-3.5 py-2 rounded-2xl">
+                <div className="w-8 h-8 rounded-full bg-sky-600 text-white font-bold text-xs flex items-center justify-center">
+                  🛵
+                </div>
+                <div>
+                  <div className="text-xs font-extrabold text-slate-900">
+                    {order.assignedRider.name}
+                    {order.assignedRider.vehiclePlate
+                      ? ` • ${order.assignedRider.vehiclePlate}`
+                      : ""}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {lang === "en" ? "Assigned TLS Rider" : "ไรเดอร์ผู้ดูแลออเดอร์"}
+                  </div>
+                </div>
+                {order.assignedRider.phone && (
+                  <a
+                    href={`tel:${order.assignedRider.phone}`}
+                    className="p-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700"
+                    title="Call Rider"
+                  >
+                    <PhoneCall className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            ) : (
+              <span className="text-xs font-semibold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-xl">
+                {lang === "en"
+                  ? `Hub: ${order.branchName || "Main Hub"}`
+                  : `สาขาที่ดูแล: ${order.branchName || "ศูนย์หลัก"}`}
+              </span>
+            )}
+          </div>
+
+          <div className="w-full h-56 rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 relative">
+            <iframe
+              title="Order Tracking Map"
+              width="100%"
+              height="100%"
+              loading="lazy"
+              src={`https://maps.google.com/maps?q=${mapLat},${mapLng}&z=15&output=embed`}
+              className="border-0 w-full h-full"
+            />
+          </div>
+        </div>
+      )}
 
       {/* OFFICIAL PROFORMA INVOICE / RECEIPT IMAGES FROM POS */}
       {billDocs.length > 0 && (
@@ -456,8 +1065,8 @@ export default function PortalOrderDetailPage({
             <Camera className="w-4 h-4 text-sky-600" />
             <h2 className="font-extrabold text-slate-900 text-sm sm:text-base">
               {lang === "en"
-                ? "Pickup, Bag & Delivery Photos"
-                : "รูปถ่ายถุงผ้าและหลักฐานการรับ-ส่ง"}
+                ? "Pickup, Bag, Slip & Delivery Photos"
+                : "รูปถ่ายถุงผ้า สลิป และหลักฐานการรับ-ส่ง"}
             </h2>
           </div>
 
@@ -519,6 +1128,188 @@ export default function PortalOrderDetailPage({
           </span>
         </a>
       </div>
+
+      {/* RESCHEDULE MODAL */}
+      {showRescheduleModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowRescheduleModal(false)}
+        >
+          <form
+            onSubmit={handleRescheduleSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-sky-600" />
+                <span>
+                  {lang === "en"
+                    ? "Reschedule Pickup Time"
+                    : "เลื่อนวันและเวลานัดรับผ้า"}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowRescheduleModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                {lang === "en" ? "New Pickup Date" : "วันที่นัดรับผ้าใหม่"}
+              </label>
+              <input
+                type="date"
+                value={newDate}
+                min={new Date().toISOString().slice(0, 10)}
+                onChange={(e) => setNewDate(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                {lang === "en" ? "New Time Window" : "ช่วงเวลานัดรับผ้า"}
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {TIME_SLOTS.map((slot) => (
+                  <button
+                    key={slot}
+                    type="button"
+                    onClick={() => setNewTimeSlot(slot)}
+                    className={`p-2.5 rounded-xl border text-xs font-bold transition-all ${
+                      newTimeSlot === slot
+                        ? "border-sky-500 bg-sky-50 text-sky-800"
+                        : "border-slate-200 text-slate-600"
+                    }`}
+                  >
+                    {slot}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                {lang === "en" ? "Note for Rider (Optional)" : "หมายเหตุเพิ่มเติม"}
+              </label>
+              <input
+                type="text"
+                value={rescheduleNote}
+                onChange={(e) => setRescheduleNote(e.target.value)}
+                placeholder={
+                  lang === "en"
+                    ? "e.g. Leaving bag at juristic at 1pm"
+                    : "เช่น จะนำผ้าลงไปฝากนิติตอนบ่ายโมง"
+                }
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowRescheduleModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600"
+              >
+                {lang === "en" ? "Close" : "ปิด"}
+              </button>
+              <button
+                type="submit"
+                disabled={rescheduling}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                {rescheduling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {lang === "en" ? "Save New Schedule" : "บันทึกเวลานัดใหม่"}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CANCEL ORDER MODAL */}
+      {showCancelModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowCancelModal(false)}
+        >
+          <form
+            onSubmit={handleCancelOrder}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-rose-600 text-base flex items-center gap-2">
+                <Ban className="w-4 h-4" />
+                <span>
+                  {lang === "en"
+                    ? "Cancel Pickup Booking?"
+                    : "ยืนยันการยกเลิกคิวรับผ้า?"}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCancelModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600">
+              {lang === "en"
+                ? `Are you sure you want to cancel pickup order ${order.billNo}? You can always book a new pickup anytime.`
+                : `ต้องการยกเลิกนัดรับผ้ารายการ ${order.billNo} ใช่หรือไม่? คุณสามารถกดจองคิวใหม่ได้ตลอดเวลา`}
+            </p>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                {lang === "en"
+                  ? "Reason for Cancellation (Optional)"
+                  : "ระบุเหตุผลการยกเลิก (ถ้ามี)"}
+              </label>
+              <input
+                type="text"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder={
+                  lang === "en"
+                    ? "e.g. Changed travel plans"
+                    : "เช่น ติดธุระด่วน / เปลี่ยนวันเดินทาง"
+                }
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowCancelModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600"
+              >
+                {lang === "en" ? "Keep Booking" : "ไม่ยกเลิก"}
+              </button>
+              <button
+                type="submit"
+                disabled={cancelling}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                {cancelling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {lang === "en" ? "Confirm Cancel" : "ยืนยันยกเลิกคิว"}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* FULLSCREEN IMAGE LIGHTBOX MODAL */}
       {previewImage && (

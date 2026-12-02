@@ -3,6 +3,10 @@ import { prisma } from '@/lib/prisma'
 import { resolvePortalCustomer, checkPortalPublicAccess } from '@/lib/portal-auth'
 import { formatPortalOrder } from '@/lib/portal-utils'
 import { invalidateDbCache } from '@/lib/db-cache'
+import {
+  parseCarePreferencesFromRemark,
+  formatCarePreferencesSummary
+} from '@/app/api/portal/catalog/route'
 
 export const dynamic = 'force-dynamic'
 
@@ -85,6 +89,8 @@ export async function POST(req: Request) {
       customAddress,
       condoName,
       roomNumber,
+      latitude,
+      longitude,
       saveNewAddress = true,
       tripType = 'full_service',
       expressOption = 'Standard: Next Day Deliver Any Time Before 18:00 (No Fixed Time)',
@@ -97,14 +103,22 @@ export async function POST(req: Request) {
       voucherCode = null,
       leaveWithJuristic = true,
       juristicTagOrDesk = '',
+      estimatedSummary = '',
+      applyCarePreferences = true,
       note = ''
     } = body
 
     // 1. Resolve Pickup Address & Coordinates
     let locationBase = ''
     let cleanRoom = roomNumber ? String(roomNumber).replace(/^Room\s*/i, '').trim() : ''
-    let pickupLat = customer.defaultLat || 13.736717
-    let pickupLng = customer.defaultLng || 100.523186
+    let pickupLat =
+      typeof latitude === 'number' && Number.isFinite(latitude)
+        ? latitude
+        : customer.defaultLat || 13.736717
+    let pickupLng =
+      typeof longitude === 'number' && Number.isFinite(longitude)
+        ? longitude
+        : customer.defaultLng || 100.523186
 
     if (addressId && addressId !== 'pos_default' && addressId !== 'custom') {
       const savedAddr = customer.addresses.find(a => a.id === addressId)
@@ -134,6 +148,8 @@ export async function POST(req: Request) {
       // Optionally save new address to customer's address book
       if (saveNewAddress && locationBase) {
         const isFirstAddress = customer.addresses.length === 0
+        const customLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null
+        const customLng = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null
         await prisma.customerAddress.create({
           data: {
             customerId: customer.id,
@@ -141,6 +157,12 @@ export async function POST(req: Request) {
             placeName: condoName ? String(condoName).trim() : null,
             address: customAddress ? String(customAddress).trim() : locationBase,
             roomNumber: cleanRoom || null,
+            latitude: customLat,
+            longitude: customLng,
+            googleMapsUrl:
+              customLat && customLng
+                ? `https://www.google.com/maps?q=${customLat},${customLng}`
+                : null,
             district: 'Bangkok',
             province: 'Bangkok',
             contactName: customer.name,
@@ -156,7 +178,9 @@ export async function POST(req: Request) {
             where: { id: customer.id },
             data: {
               defaultAddress: locationBase,
-              roomNo: cleanRoom || customer.roomNo || null
+              roomNo: cleanRoom || customer.roomNo || null,
+              ...(customLat ? { defaultLat: customLat } : {}),
+              ...(customLng ? { defaultLng: customLng } : {})
             }
           })
         }
@@ -215,6 +239,13 @@ export async function POST(req: Request) {
       : serviceSpeed === 'express'
       ? 'Express Service'
       : 'Standard Service'
+
+    let carePrefsText = ''
+    if (applyCarePreferences !== false) {
+      const { carePreferences } = parseCarePreferencesFromRemark(customer.remark)
+      carePrefsText = formatCarePreferencesSummary(carePreferences)
+    }
+
     const remarkParts = [
       `[Customer Portal Booking]`,
       `Speed: ${speedLabel}`,
@@ -224,6 +255,8 @@ export async function POST(req: Request) {
       leaveWithJuristic
         ? `Leave/Collect at Juristic${juristicTagOrDesk ? ` (${String(juristicTagOrDesk).trim()})` : ''}`
         : 'In-Person Handover',
+      carePrefsText ? `Care Prefs: ${carePrefsText}` : null,
+      estimatedSummary ? `Customer Estimate: ${String(estimatedSummary).trim()}` : null,
       voucherCode ? `Promo/Voucher: ${String(voucherCode).trim()}` : null,
       note ? `Note: ${String(note).trim()}` : null
     ].filter(Boolean)

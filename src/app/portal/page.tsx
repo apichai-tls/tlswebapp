@@ -92,22 +92,23 @@ export default function PortalDashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* Hero Member Greeting Card */}
-      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 text-white p-6 sm:p-7 shadow-xl">
-        <div className="absolute -right-12 -top-12 w-48 h-48 rounded-full bg-sky-500/15 blur-2xl pointer-events-none" />
+      {/* Hero Member Greeting Card in Company Color #222945 */}
+      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#181d33] via-[#222945] to-[#2e385e] text-white p-6 sm:p-7 shadow-xl shadow-[#222945]/20 border border-white/10">
+        <div className="absolute -right-12 -top-12 w-52 h-52 rounded-full bg-amber-400/15 blur-3xl pointer-events-none" />
+        <div className="absolute -left-10 -bottom-12 w-44 h-44 rounded-full bg-sky-400/10 blur-2xl pointer-events-none" />
         <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 backdrop-blur-xs text-xs font-semibold text-sky-300 mb-2.5">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/15 backdrop-blur-xs text-xs font-bold text-amber-300 mb-3">
               <Crown className="w-3.5 h-3.5 text-amber-400" />
               <span>
                 {profile?.isVIP
                   ? "VIP Concierge Member"
                   : profile?.isMember
                   ? `${profile?.tier || "Member"} Tier`
-                  : "Valued Customer"}
+                  : "Valued Member"}
               </span>
               {profile?.memberId && (
-                <span className="text-white/60">• #{profile.memberId}</span>
+                <span className="text-white/70">• #{profile.memberId}</span>
               )}
             </div>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
@@ -115,8 +116,8 @@ export default function PortalDashboardPage() {
                 ? `Hello, ${profile?.nickName || profile?.name || "Guest"}`
                 : `สวัสดีคุณ ${profile?.nickName || profile?.name || ""}`}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300 mt-1 flex items-center gap-1.5">
-              <MapPin className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <p className="text-xs sm:text-sm text-slate-300 mt-1.5 flex items-center gap-1.5">
+              <MapPin className="w-3.5 h-3.5 text-amber-300 shrink-0" />
               <span className="truncate max-w-md">
                 {profile?.defaultAddress
                   ? `${profile.defaultAddress}${
@@ -134,14 +135,14 @@ export default function PortalDashboardPage() {
               type="button"
               onClick={() => loadDashboard(true)}
               disabled={refreshing}
-              className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors"
+              className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white transition-colors"
               title="Refresh Status"
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
             <Link
               href="/portal/book"
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-white font-bold text-xs sm:text-sm shadow-lg shadow-sky-500/25 transition-all"
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#222945] font-extrabold text-xs sm:text-sm shadow-lg shadow-black/25 transition-all"
             >
               <CalendarPlus className="w-4 h-4" />
               <span>{lang === "en" ? "Book a Pickup" : "เรียกรถรับผ้า"}</span>
@@ -154,54 +155,54 @@ export default function PortalDashboardPage() {
       <div className="grid grid-cols-3 gap-3 sm:gap-4">
         <Link
           href="/portal/wallet"
-          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-sky-300 hover:shadow-md transition-all group"
+          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-[#222945] hover:shadow-md transition-all group"
         >
           <div className="flex items-center justify-between mb-2">
-            <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-[#222945]/8 text-[#222945] flex items-center justify-center group-hover:bg-[#222945] group-hover:text-white transition-colors">
               <Wallet className="w-4 h-4" />
             </div>
-            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-sky-600 transition-colors" />
+            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-[#222945] transition-colors" />
           </div>
           <div className="text-[11px] font-semibold text-slate-500">
             {lang === "en" ? "Wallet Credit" : "เงินในกระเป๋า"}
           </div>
-          <div className="text-lg sm:text-xl font-extrabold text-slate-900 mt-0.5">
+          <div className="text-lg sm:text-xl font-extrabold text-[#222945] mt-0.5">
             ฿{creditBalance.toLocaleString("en-US", { minimumFractionDigits: 0 })}
           </div>
         </Link>
 
         <Link
           href="/portal/orders"
-          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-sky-300 hover:shadow-md transition-all group"
+          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-[#222945] hover:shadow-md transition-all group"
         >
           <div className="flex items-center justify-between mb-2">
-            <div className="w-8 h-8 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-[#222945]/8 text-[#222945] flex items-center justify-center group-hover:bg-[#222945] group-hover:text-white transition-colors">
               <Package className="w-4 h-4" />
             </div>
-            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-sky-600 transition-colors" />
+            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-[#222945] transition-colors" />
           </div>
           <div className="text-[11px] font-semibold text-slate-500">
             {lang === "en" ? "Active Orders" : "กำลังดำเนินการ"}
           </div>
-          <div className="text-lg sm:text-xl font-extrabold text-slate-900 mt-0.5">
+          <div className="text-lg sm:text-xl font-extrabold text-[#222945] mt-0.5">
             {activeOrders.length}
           </div>
         </Link>
 
         <Link
           href="/portal/wallet?tab=vouchers"
-          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-sky-300 hover:shadow-md transition-all group"
+          className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs hover:border-[#222945] hover:shadow-md transition-all group"
         >
           <div className="flex items-center justify-between mb-2">
-            <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center group-hover:bg-amber-400 group-hover:text-[#222945] transition-colors">
               <Ticket className="w-4 h-4" />
             </div>
-            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-sky-600 transition-colors" />
+            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-[#222945] transition-colors" />
           </div>
           <div className="text-[11px] font-semibold text-slate-500">
             {lang === "en" ? "My Vouchers" : "คูปองส่วนลด"}
           </div>
-          <div className="text-lg sm:text-xl font-extrabold text-slate-900 mt-0.5">
+          <div className="text-lg sm:text-xl font-extrabold text-[#222945] mt-0.5">
             {activeVouchers.length}
           </div>
         </Link>
@@ -210,15 +211,15 @@ export default function PortalDashboardPage() {
       {/* LIVE ACTIVE ORDERS SECTION */}
       <div>
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-sky-500 animate-ping" />
+          <h2 className="text-base font-extrabold text-[#222945] flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping" />
             <span>
               {lang === "en" ? "Live Order Tracking" : "ติดตามสถานะผ้าปัจจุบัน"}
             </span>
           </h2>
           <Link
             href="/portal/orders"
-            className="text-xs font-bold text-sky-600 hover:underline flex items-center gap-0.5"
+            className="text-xs font-bold text-[#222945] hover:underline flex items-center gap-0.5"
           >
             <span>{lang === "en" ? "All Orders" : "ดูทั้งหมด"}</span>
             <ChevronRight className="w-3.5 h-3.5" />
@@ -227,7 +228,7 @@ export default function PortalDashboardPage() {
 
         {activeOrders.length === 0 ? (
           <div className="bg-white rounded-3xl border border-slate-200/80 p-8 text-center">
-            <div className="w-12 h-12 rounded-2xl bg-sky-50 text-sky-600 flex items-center justify-center mx-auto mb-3">
+            <div className="w-12 h-12 rounded-2xl bg-[#222945]/8 text-[#222945] flex items-center justify-center mx-auto mb-3">
               <Sparkles className="w-6 h-6" />
             </div>
             <h3 className="font-bold text-slate-900 text-sm">
@@ -242,9 +243,9 @@ export default function PortalDashboardPage() {
             </p>
             <Link
               href="/portal/book"
-              className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs shadow-sm transition-colors"
+              className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-xs shadow-sm transition-colors"
             >
-              <CalendarPlus className="w-4 h-4" />
+              <CalendarPlus className="w-4 h-4 text-amber-300" />
               <span>{lang === "en" ? "Schedule a Pickup" : "นัดรับผ้าเลย"}</span>
             </Link>
           </div>
@@ -258,15 +259,15 @@ export default function PortalDashboardPage() {
                 <Link
                   key={order.id}
                   href={`/portal/orders/${order.id}`}
-                  className="block bg-white rounded-3xl border border-sky-200/90 shadow-md shadow-sky-100/50 p-5 hover:border-sky-400 transition-all"
+                  className="block bg-white rounded-3xl border border-[#222945]/15 shadow-md shadow-[#222945]/5 p-5 hover:border-[#222945] transition-all"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2 mb-4">
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="font-extrabold text-slate-900 text-base">
+                        <span className="font-extrabold text-[#222945] text-base">
                           {order.billNo}
                         </span>
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#222945] text-amber-300">
                           {lang === "en"
                             ? order.tracking.stageLabelEn
                             : order.tracking.stageLabelTh}
@@ -282,7 +283,7 @@ export default function PortalDashboardPage() {
                     <div className="text-right">
                       {order.totalAmount > 0 ? (
                         <>
-                          <div className="font-extrabold text-slate-900 text-base">
+                          <div className="font-extrabold text-[#222945] text-base">
                             ฿{order.totalAmount.toLocaleString()}
                           </div>
                           <span
@@ -320,16 +321,16 @@ export default function PortalDashboardPage() {
                           <div
                             className={`w-full h-2 rounded-full transition-all ${
                               current
-                                ? "bg-gradient-to-r from-sky-500 to-indigo-600"
+                                ? "bg-amber-400 ring-2 ring-amber-400/30"
                                 : done
-                                ? "bg-sky-500"
+                                ? "bg-[#222945]"
                                 : "bg-slate-100"
                             }`}
                           />
                           <span
                             className={`text-[10px] mt-1.5 font-semibold text-center leading-tight ${
                               current
-                                ? "text-sky-700 font-bold"
+                                ? "text-[#222945] font-extrabold"
                                 : done
                                 ? "text-slate-600"
                                 : "text-slate-400"
@@ -358,13 +359,13 @@ export default function PortalDashboardPage() {
                         </span>
                       )}
                       {order.proformaUrls?.length > 0 && (
-                        <span className="inline-flex items-center gap-1 text-indigo-600 font-semibold">
+                        <span className="inline-flex items-center gap-1 text-[#222945] font-bold">
                           <FileText className="w-3.5 h-3.5" />
                           {lang === "en" ? "Invoice Ready" : "มีใบแจ้งหนี้"}
                         </span>
                       )}
                     </div>
-                    <span className="font-bold text-sky-600 inline-flex items-center gap-1">
+                    <span className="font-extrabold text-[#222945] inline-flex items-center gap-1">
                       <span>{lang === "en" ? "View Details & Bill" : "ดูรายละเอียด"}</span>
                       <ChevronRight className="w-4 h-4" />
                     </span>

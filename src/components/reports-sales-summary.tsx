@@ -16,7 +16,8 @@ import {
   ChevronDown,
   Check,
   ArrowUpDown,
-  Wallet
+  Wallet,
+  Printer
 } from "lucide-react";
 import { 
   format, 
@@ -710,6 +711,82 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     return `฿${Math.round(amount)}`;
   };
 
+  // Branch Comparison Leaderboard (when viewing All Stores)
+  const branchComparison = useMemo(() => {
+    if (selectedStore !== "all") return [];
+    const shopNameMap = new Map<string, string>();
+    shops.forEach((s) => shopNameMap.set(s.id, s.name));
+
+    const map = new Map<
+      string,
+      { branchId: string; branchName: string; netSales: number; prevNetSales: number; orders: number; topup: number }
+    >();
+
+    const ensure = (id: string) => {
+      if (!map.has(id)) {
+        map.set(id, {
+          branchId: id,
+          branchName: shopNameMap.get(id) || (id === "unassigned" ? "Unassigned / Online" : id),
+          netSales: 0,
+          prevNetSales: 0,
+          orders: 0,
+          topup: 0,
+        });
+      }
+      return map.get(id)!;
+    };
+
+    currentPeriodJobs.forEach((job) => {
+      const total = Number(job.totalAmount) || 0;
+      const isCancel = job.status === "cancel";
+      const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));
+      if (isCancel && !isRefund) return;
+      if (!isRefund && !job.isShopPaid) return;
+      const row = ensure(job.branchId || "unassigned");
+      if (isRefund) {
+        row.netSales = Math.max(0, row.netSales - total);
+      } else {
+        row.netSales += total;
+        row.orders += 1;
+      }
+    });
+
+    previousPeriodJobs.forEach((job) => {
+      const total = Number(job.totalAmount) || 0;
+      const isCancel = job.status === "cancel";
+      const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));
+      if (isCancel && !isRefund) return;
+      if (!isRefund && !job.isShopPaid) return;
+      const row = ensure(job.branchId || "unassigned");
+      if (isRefund) {
+        row.prevNetSales = Math.max(0, row.prevNetSales - total);
+      } else {
+        row.prevNetSales += total;
+      }
+    });
+
+    currentPeriodTopUps.forEach((tu) => {
+      const row = ensure(tu.branchId || "unassigned");
+      row.topup += Number(tu.amount) || 0;
+    });
+
+    const rows = Array.from(map.values()).filter((r) => r.netSales > 0 || r.prevNetSales > 0 || r.topup > 0);
+    const totalNet = rows.reduce((s, r) => s + r.netSales, 0);
+
+    return rows
+      .map((r) => {
+        const diff = calculateDiff(r.netSales, r.prevNetSales);
+        return {
+          ...r,
+          aov: r.orders > 0 ? r.netSales / r.orders : 0,
+          growthPct: diff.percent,
+          isPositive: diff.isPositive,
+          sharePct: totalNet > 0 ? (r.netSales / totalNet) * 100 : 0,
+        };
+      })
+      .sort((a, b) => b.netSales - a.netSales);
+  }, [selectedStore, shops, currentPeriodJobs, previousPeriodJobs, currentPeriodTopUps]);
+
   // --- Export CSV Handler ---
   const handleExportCSV = () => {
     let csv = "\uFEFF"; // UTF-8 BOM
@@ -735,6 +812,14 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     tableBuckets.forEach(b => {
       csv += `"${b.label}",${b.grossSales.toFixed(2)},${b.refunds.toFixed(2)},${b.discounts.toFixed(2)},${b.netSales.toFixed(2)},${b.topup.toFixed(2)},${b.taxes.toFixed(2)},${b.orders}\n`;
     });
+
+    if (selectedStore === "all" && branchComparison.length > 0) {
+      csv += `\n=== BRANCH COMPARISON ===\n`;
+      csv += `Branch,Net Sales,Previous Period Net Sales,Growth %,Orders,AOV,Wallet Top-up,Share %\n`;
+      branchComparison.forEach(br => {
+        csv += `"${br.branchName}",${br.netSales.toFixed(2)},${br.prevNetSales.toFixed(2)},${br.growthPct.toFixed(1)}%,${br.orders},${br.aov.toFixed(2)},${br.topup.toFixed(2)},${br.sharePct.toFixed(1)}%\n`;
+      });
+    }
 
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -1433,20 +1518,110 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
 
       </div>
 
+      {/* 3.5 BRANCH COMPARISON LEADERBOARD (when All Stores selected) */}
+      {selectedStore === "all" && branchComparison.length > 1 && (
+        <div className="bg-white dark:bg-slate-850 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30">
+            <div className="flex items-center gap-2">
+              <Store size={15} className="text-indigo-500" />
+              <h3 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                Branch Performance Comparison
+              </h3>
+            </div>
+            <span className="text-[11px] font-bold text-slate-400">
+              vs. previous {daySpan}-day period
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs text-slate-700 dark:text-slate-200 border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-[10px] font-black uppercase tracking-wider text-slate-450">
+                  <th className="py-3 px-4">Branch</th>
+                  <th className="py-3 px-4 text-right">Net Sales</th>
+                  <th className="py-3 px-4 text-right">vs. Prev Period</th>
+                  <th className="py-3 px-4 text-right">Orders</th>
+                  <th className="py-3 px-4 text-right">Avg Ticket</th>
+                  <th className="py-3 px-4 text-right">Top-up</th>
+                  <th className="py-3 px-4 text-right">Share</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {branchComparison.map((br) => (
+                  <tr
+                    key={br.branchId}
+                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                  >
+                    <td className="py-3 px-4 font-extrabold text-slate-800 dark:text-slate-100">
+                      {br.branchName}
+                    </td>
+                    <td className="py-3 px-4 text-right font-black text-emerald-600 dark:text-emerald-400">
+                      {formatMoney(br.netSales)}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <span
+                        className={`inline-flex items-center gap-0.5 font-extrabold ${
+                          br.isPositive
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-rose-600 dark:text-rose-400"
+                        }`}
+                      >
+                        {br.isPositive ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+                        {br.growthPct >= 0 ? "+" : ""}
+                        {br.growthPct.toFixed(1)}%
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-right font-bold">{br.orders.toLocaleString()}</td>
+                    <td className="py-3 px-4 text-right font-semibold text-slate-500 dark:text-slate-400">
+                      {formatMoney(br.aov)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-bold text-purple-600 dark:text-purple-400">
+                      {br.topup > 0 ? formatMoney(br.topup) : <span className="text-slate-300 dark:text-slate-600 font-normal">฿0.00</span>}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="flex items-center justify-end gap-2">
+                        <div className="w-16 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500"
+                            style={{ width: `${Math.min(100, br.sharePct)}%` }}
+                          />
+                        </div>
+                        <span className="font-bold w-10">{br.sharePct.toFixed(1)}%</span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* 4. BREAKDOWN DATA TABLE */}
       <div className="bg-white dark:bg-slate-850 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
         
         {/* Table Action Bar (Loyverse Style) */}
         <div className="flex items-center justify-between p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30">
           
-          {/* Left: EXPORT Button */}
-          <button
-            onClick={handleExportCSV}
-            className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-emerald-500/50 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 text-xs font-black uppercase tracking-wider px-3.5 py-2 rounded-xl shadow-xs transition-colors cursor-pointer"
-          >
-            <Download size={14} />
-            Export
-          </button>
+          {/* Left: EXPORT & PRINT Buttons */}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleExportCSV}
+              className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-emerald-500/50 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 text-xs font-black uppercase tracking-wider px-3.5 py-2 rounded-xl shadow-xs transition-colors cursor-pointer"
+            >
+              <Download size={14} />
+              Export Excel / CSV
+            </button>
+            <button
+              onClick={() => {
+                document.body.classList.add("printing-report");
+                setTimeout(() => window.print(), 50);
+              }}
+              className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 text-xs font-bold px-3.5 py-2 rounded-xl shadow-xs transition-colors cursor-pointer"
+            >
+              <Printer size={14} className="text-slate-500" />
+              Print / PDF
+            </button>
+          </div>
 
           {/* Right: Columns Selector */}
           <div className="relative" ref={columnsDropdownRef}>

@@ -15,6 +15,7 @@ import {
   computeOrderTrackingStep,
   type OtpPurpose
 } from '@/lib/portal-auth'
+import { parseCarePreferencesFromRemark } from '@/app/api/portal/catalog/route'
 
 export const dynamic = 'force-dynamic'
 
@@ -210,7 +211,13 @@ function buildAuthResponse(customer: any, token: string, message: string) {
       creditBalance: customer.creditBalance || 0,
       brand: customer.brand || 'that_laundry_shop',
       defaultAddress: customer.defaultAddress,
+      defaultLat: customer.defaultLat,
+      defaultLng: customer.defaultLng,
       roomNo: customer.roomNo,
+      taxId: customer.taxId,
+      companyName: customer.companyName,
+      remark: customer.remark,
+      carePreferences: parseCarePreferencesFromRemark(customer.remark).carePreferences,
       addresses: customer.addresses || []
     }
   })
@@ -291,7 +298,13 @@ export async function GET(req: Request) {
         creditBalance: customer.creditBalance || 0,
         brand: customer.brand || 'that_laundry_shop',
         defaultAddress: customer.defaultAddress,
+        defaultLat: customer.defaultLat,
+        defaultLng: customer.defaultLng,
         roomNo: customer.roomNo,
+        taxId: customer.taxId,
+        companyName: customer.companyName,
+        remark: customer.remark,
+        carePreferences: parseCarePreferencesFromRemark(customer.remark).carePreferences,
         addresses: customer.addresses || []
       }
     })

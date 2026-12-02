@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { clampToProductionStart } from "./fraud-compliance-audit";
 
 export interface BusinessStudyCorpus {
   generatedAt: string;
@@ -84,6 +85,12 @@ export interface BusinessStudyCorpus {
     }>;
     recentContactRequests: Array<{ message: string; status: string }>;
     recentBookings: Array<{ service: string; status: string }>;
+    sampleSocialChats?: Array<{
+      channel: string;
+      direction: string;
+      sender: string;
+      text: string;
+    }>;
   };
   operationsAudit: {
     topActivityActions: Array<{ entityType: string; action: string; count: number }>;
@@ -112,7 +119,7 @@ function cleanSnippet(text: string | null | undefined, maxLen = 220): string | n
 export async function collectBusinessStudyCorpus(windowDays = 30): Promise<BusinessStudyCorpus> {
   const days = Math.max(7, Math.min(90, Math.round(windowDays || 30)));
   const now = new Date();
-  const since = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+  const since = clampToProductionStart(new Date(now.getTime() - days * 24 * 60 * 60 * 1000));
 
   const [
     branches,
@@ -136,6 +143,7 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
     refunds,
     walletTxs,
     shiftCount,
+    recentSocialMessages,
   ] = await Promise.all([
     prisma.shopLocation.findMany({
       select: { id: true, name: true, area: true, isPosEnabled: true, noCommission: true },
@@ -247,6 +255,14 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
     prisma.cashierShift.count({
       where: { openedAt: { gte: since } },
     }),
+    prisma.socialMessage
+      .findMany({
+        where: { createdAt: { gte: since } },
+        orderBy: { createdAt: "desc" },
+        take: 40,
+        select: { channel: true, direction: true, senderName: true, text: true },
+      })
+      .catch(() => []),
   ]);
 
   const branchNameMap = new Map(branches.map((b) => [b.id, b.name]));
@@ -528,6 +544,15 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
         .map((c) => ({ message: cleanSnippet(c.message, 180) || "", status: c.status }))
         .filter((c) => Boolean(c.message)),
       recentBookings: bookings.map((b) => ({ service: b.service, status: b.status })),
+      sampleSocialChats: (recentSocialMessages || [])
+        .map((m) => ({
+          channel: m.channel,
+          direction: m.direction,
+          sender: m.senderName || (m.direction === "outbound" ? "CSO Staff" : "Customer"),
+          text: cleanSnippet(m.text, 180) || "",
+        }))
+        .filter((m) => Boolean(m.text))
+        .slice(0, 30),
     },
     operationsAudit: {
       topActivityActions,

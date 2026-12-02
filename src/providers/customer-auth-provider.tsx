@@ -9,11 +9,24 @@ export interface PortalAddress {
   placeName?: string | null;
   address: string;
   roomNumber?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   district?: string;
   postalCode?: string | null;
   leaveWithJuristic: boolean;
   deliveryNote?: string | null;
   isPrimary: boolean;
+}
+
+export interface PortalCarePreferences {
+  detergent: "standard" | "hypoallergenic" | "organic" | "customer_supplied";
+  softener: "fresh_breeze" | "lavender" | "unscented" | "no_softener";
+  waterTemp: "cold" | "warm" | "hot_whites";
+  finishing: "fold" | "hang_shirts" | "hang_all";
+  starch: "none" | "light" | "medium" | "heavy";
+  colorSeparation: boolean;
+  delicateMeshBag: boolean;
+  customNote: string;
 }
 
 export interface PortalCustomer {
@@ -33,7 +46,13 @@ export interface PortalCustomer {
   creditBalance: number;
   brand: string;
   defaultAddress?: string | null;
+  defaultLat?: number | null;
+  defaultLng?: number | null;
   roomNo?: string | null;
+  taxId?: string | null;
+  companyName?: string | null;
+  remark?: string | null;
+  carePreferences?: PortalCarePreferences | null;
   addresses: PortalAddress[];
 }
 

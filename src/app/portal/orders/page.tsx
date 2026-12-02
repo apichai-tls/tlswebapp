@@ -86,9 +86,9 @@ export default function PortalOrdersPage() {
           </button>
           <Link
             href="/portal/book"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-xs shadow-xs"
           >
-            <CalendarPlus className="w-4 h-4" />
+            <CalendarPlus className="w-4 h-4 text-amber-300" />
             <span>{lang === "en" ? "New Pickup" : "นัดรับผ้า"}</span>
           </Link>
         </div>
@@ -110,7 +110,7 @@ export default function PortalOrdersPage() {
               onClick={() => setFilter(tab.key)}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
                 filter === tab.key
-                  ? "bg-white text-slate-900 shadow-2xs"
+                  ? "bg-[#222945] text-white shadow-2xs"
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
@@ -130,7 +130,7 @@ export default function PortalOrdersPage() {
                 ? "Search by Bill No. (e.g. TLS-00120)..."
                 : "ค้นหาด้วยเลขที่บิล..."
             }
-            className="w-full pl-9 pr-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-medium outline-none focus:border-sky-500"
+            className="w-full pl-9 pr-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-medium outline-none focus:border-[#222945]"
           />
         </div>
       </div>

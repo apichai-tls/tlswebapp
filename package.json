@@ -15,7 +15,9 @@
     "sync:test": "npx tsx scripts/sync_prod_to_test.ts",
     "sync:from-test": "npx tsx scripts/sync_test_to_local.ts",
     "cap:sync": "npx cap sync android",
-    "cap:open": "npx cap open android"
+    "cap:open": "npx cap open android",
+    "cap:sync:customer": "npx cap sync android --config capacitor.config.customer.ts",
+    "cap:open:customer": "npx cap open android --config capacitor.config.customer.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

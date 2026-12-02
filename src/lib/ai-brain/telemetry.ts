@@ -1,5 +1,11 @@
 import { prisma } from "@/lib/prisma";
 import { extractTaskMetaFromNotesJson } from "@/lib/task-meta";
+import {
+  collectFraudComplianceAndAnalytics,
+  clampToProductionStart,
+  PRODUCTION_DATA_START_DATE,
+  type FraudComplianceAndAnalyticsReport,
+} from "./fraud-compliance-audit";
 
 export interface StageMetric {
   stage: string;
@@ -87,6 +93,7 @@ export interface OperationalTelemetry {
   recentComplaints: ComplaintSample[];
   topActivityActions: Array<{ entityType: string; action: string; count: number }>;
   brandBreakdown: Array<{ brand: string; orders: number; revenue: number }>;
+  fraudAndCompliance?: FraudComplianceAndAnalyticsReport;
 }
 
 export interface GeneratedInsightDraft {
@@ -97,7 +104,11 @@ export interface GeneratedInsightDraft {
     | "rider"
     | "billing"
     | "complaint_pattern"
-    | "workflow_improvement";
+    | "workflow_improvement"
+    | "fraud_risk"
+    | "compliance"
+    | "data_analysis"
+    | "automation_opportunity";
   severity: "critical" | "warning" | "opportunity" | "info";
   title: string;
   summary: string;
@@ -132,7 +143,7 @@ export async function collectOperationalTelemetry(
 ): Promise<OperationalTelemetry> {
   const safeDays = Math.min(Math.max(Number(windowDays) || 7, 1), 90);
   const now = new Date();
-  const since = new Date(now.getTime() - safeDays * 24 * 60 * 60 * 1000);
+  const since = clampToProductionStart(new Date(now.getTime() - safeDays * 24 * 60 * 60 * 1000));
 
   const [
     recentJobs,
@@ -143,6 +154,7 @@ export async function collectOperationalTelemetry(
     refunds,
     pendingWalletCount,
     activityLogs,
+    fraudAndCompliance,
   ] = await Promise.all([
     prisma.job.findMany({
       where: { createdAt: { gte: since } },
@@ -175,6 +187,7 @@ export async function collectOperationalTelemetry(
     prisma.job.findMany({
       where: {
         status: { notIn: ["completed", "cancel", "cancelled"] },
+        createdAt: { gte: PRODUCTION_DATA_START_DATE },
       },
       select: {
         id: true,
@@ -209,6 +222,7 @@ export async function collectOperationalTelemetry(
     }),
     prisma.task.findMany({
       where: {
+        createdAt: { gte: PRODUCTION_DATA_START_DATE },
         OR: [{ isArchived: false }, { createdAt: { gte: since } }],
       },
       select: {
@@ -231,13 +245,17 @@ export async function collectOperationalTelemetry(
       select: { id: true, refundAmount: true },
     }),
     prisma.walletTransaction.count({
-      where: { approvalStatus: "PENDING" },
+      where: { approvalStatus: "PENDING", createdAt: { gte: PRODUCTION_DATA_START_DATE } },
     }),
     prisma.activityLog.findMany({
       where: { createdAt: { gte: since } },
       select: { entityType: true, action: true },
       take: 2500,
       orderBy: { createdAt: "desc" },
+    }),
+    collectFraudComplianceAndAnalytics(safeDays).catch((err) => {
+      console.warn("[collectOperationalTelemetry] fraudAndCompliance failed:", err);
+      return undefined;
     }),
   ]);
 
@@ -532,6 +550,7 @@ export async function collectOperationalTelemetry(
       .sort((a, b) => b.count - a.count)
       .slice(0, 10),
     brandBreakdown: Array.from(brandMap.values()).sort((a, b) => b.orders - a.orders),
+    fraudAndCompliance,
   };
 }
 
@@ -661,6 +680,55 @@ export function generateDeterministicInsights(
           openTasksCount: s.openTasksCount,
           overdueTasksCount: s.overdueTasksCount,
           stuckTasksCount: s.stuckTasksCount,
+        },
+      },
+    });
+  }
+
+  // Deterministic Fraud & Compliance Insights
+  const fc = telemetry.fraudAndCompliance;
+  if (fc && fc.fraudWatch.alerts.length > 0) {
+    for (const alert of fc.fraudWatch.alerts.slice(0, 2)) {
+      insights.push({
+        category: "fraud_risk",
+        severity: alert.severity,
+        title: `[Fraud Watch] ${alert.title}`,
+        summary: alert.summary,
+        rootCause: `Detected via automated financial & audit trail scan across ${alert.actors.join(", ") || "system logs"}.`,
+        recommendation: alert.recommendation,
+        impactEstimate:
+          alert.amountAtRisk > 0
+            ? `Protects up to ฿${alert.amountAtRisk.toLocaleString()} in flagged exposure.`
+            : `Closes internal control vulnerability (${alert.count} events).`,
+        evidence: {
+          jobIds: alert.evidenceIds.filter((id) => id.startsWith("#")).map((id) => id.slice(1)),
+          metrics: {
+            amountAtRisk: alert.amountAtRisk,
+            count: alert.count,
+            actors: alert.actors.join(", "),
+          },
+        },
+      });
+    }
+  }
+
+  if (fc && fc.complianceAudit.complianceScore < 90) {
+    const failingChecks = fc.complianceAudit.checks.filter((c) => c.status !== "pass");
+    insights.push({
+      category: "compliance",
+      severity: fc.complianceAudit.failCount > 0 ? "critical" : "warning",
+      title: `System Compliance Score: ${fc.complianceAudit.complianceScore}/100 (${failingChecks.length} Area(s) Need Attention)`,
+      summary: failingChecks.map((c) => `${c.pillar}: ${c.detail}`).join(" • "),
+      rootCause:
+        "Missing receipts, unclosed shifts, or incomplete tax/billing documentation reduce audit readiness.",
+      recommendation: failingChecks.map((c) => c.actionRequired).slice(0, 3).join(" "),
+      impactEstimate: "Ensures full Thai accounting, VAT, and internal SOP compliance across all branches.",
+      evidence: {
+        departments: ["Accounting & CSO", "Branch Operations"],
+        metrics: {
+          complianceScore: fc.complianceAudit.complianceScore,
+          failCount: fc.complianceAudit.failCount,
+          warningCount: fc.complianceAudit.warningCount,
         },
       },
     });

@@ -1,13 +1,17 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCustomerAuth } from "@/providers/customer-auth-provider";
+import {
+  PortalCondoPicker,
+  type CondoPOI,
+} from "@/components/portal-condo-picker";
 import { toast } from "sonner";
 import {
   CalendarPlus,
   MapPin,
-  Building2,
   CheckCircle2,
   Loader2,
   ShoppingBag,
@@ -17,6 +21,12 @@ import {
   Minus,
   Plus,
   Shirt,
+  Calculator,
+  Sparkles,
+  Search,
+  ChevronDown,
+  ChevronUp,
+  Crown,
 } from "lucide-react";
 
 const TIME_SLOTS = [
@@ -32,13 +42,15 @@ const EXPRESS_OPTIONS = [
     titleTh: "Standard: ส่งคืนวันถัดไป ก่อน 18:00 น. (ไม่ระบุเวลาตายตัว)",
     subEn: "",
     subTh: "",
+    multiplier: 1,
   },
   {
     id: "Express 50: Deliver Same Day Before at 18:00",
     titleEn: "Express 50: Deliver Same Day Before at 18:00",
     titleTh: "Express 50: ส่งคืนภายในวันเดียวกัน ก่อน 18:00 น.",
     subEn: "(+50% Surcharge, if picked up before 12:00)",
-    subTh: "(+50% ค่ารบริการด่วน เมื่อรับผ้าก่อน 12:00 น.)",
+    subTh: "(+50% ค่าบริการด่วน เมื่อรับผ้าก่อน 12:00 น.)",
+    multiplier: 1.5,
   },
   {
     id: "Express 50: Deliver (Next Day) at 12:00",
@@ -46,6 +58,7 @@ const EXPRESS_OPTIONS = [
     titleTh: "Express 50: ส่งคืนวันถัดไป เวลา 12:00 น.",
     subEn: "(+50% Surcharge, if picked up before 16:00)",
     subTh: "(+50% ค่าบริการด่วน เมื่อรับผ้าก่อน 16:00 น.)",
+    multiplier: 1.5,
   },
   {
     id: "Express 100: Deliver Same Day Before 19:00",
@@ -53,6 +66,7 @@ const EXPRESS_OPTIONS = [
     titleTh: "Express 100: ส่งคืนภายในวันเดียวกัน ก่อน 19:00 น.",
     subEn: "(+100% Surcharge Pickup anytime before 15:00-Subject to availability)",
     subTh: "(+100% ค่าบริการด่วน รับผ้าก่อน 15:00 น. ขึ้นอยู่กับคิวว่าง)",
+    multiplier: 2.0,
   },
 ];
 
@@ -99,6 +113,17 @@ const LAUNDRY_TYPES = [
   },
 ];
 
+interface CatalogItem {
+  id: string;
+  name: string;
+  nameEn: string;
+  category: string;
+  unit: string;
+  standardPrice: number;
+  memberPrice: number;
+  effectivePrice: number;
+}
+
 export default function PortalBookPickupPage() {
   const router = useRouter();
   const { customer, lang, portalFetch, refreshCustomer } = useCustomerAuth();
@@ -112,6 +137,8 @@ export default function PortalBookPickupPage() {
   const [selectedAddressId, setSelectedAddressId] = useState<string>("custom");
   const [condoName, setCondoName] = useState("");
   const [customAddress, setCustomAddress] = useState("");
+  const [customLat, setCustomLat] = useState<number | null>(null);
+  const [customLng, setCustomLng] = useState<number | null>(null);
   const [roomNumber, setRoomNumber] = useState("");
   const [saveNewAddress, setSaveNewAddress] = useState(true);
 
@@ -130,11 +157,23 @@ export default function PortalBookPickupPage() {
   const [bagImageUrls, setBagImageUrls] = useState<string[]>([]);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
+  // Catalog, Price List & Cost Estimator state
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [pois, setPois] = useState<CondoPOI[]>([]);
+  const [isMemberPricing, setIsMemberPricing] = useState(false);
+  const [showEstimator, setShowEstimator] = useState(false);
+  const [activeCategory, setActiveCategory] = useState<string>("ALL");
+  const [priceSearch, setPriceSearch] = useState("");
+  const [estimatedQuantities, setEstimatedQuantities] = useState<
+    Record<string, number>
+  >({});
+
   // Juristic & Voucher & Notes state
   const [leaveWithJuristic, setLeaveWithJuristic] = useState(true);
   const [juristicTagOrDesk, setJuristicTagOrDesk] = useState("");
   const [activeVouchers, setActiveVouchers] = useState<any[]>([]);
   const [selectedVoucherCode, setSelectedVoucherCode] = useState<string>("");
+  const [applyCarePreferences, setApplyCarePreferences] = useState(true);
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -153,7 +192,7 @@ export default function PortalBookPickupPage() {
     }
   }, [customer]);
 
-  // Fetch customer's active vouchers so they can apply one to the booking
+  // Fetch customer's active vouchers and Service Price List + Condo POIs
   useEffect(() => {
     if (!customer) return;
     portalFetch("/api/portal/wallet", { cache: "no-store" })
@@ -165,7 +204,93 @@ export default function PortalBookPickupPage() {
         }
       })
       .catch(() => {});
+
+    portalFetch("/api/portal/catalog", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.catalog) {
+          setCatalog(
+            data.catalog.filter(
+              (c: CatalogItem) =>
+                c.category !== "PACKAGE" && c.standardPrice > 0
+            )
+          );
+        }
+        if (data?.pois) {
+          setPois(data.pois);
+        }
+        if (typeof data?.isMemberPricing === "boolean") {
+          setIsMemberPricing(data.isMemberPricing);
+        }
+      })
+      .catch(() => {});
   }, [customer, portalFetch]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of catalog) {
+      if (item.category) set.add(item.category);
+    }
+    return ["ALL", ...Array.from(set)];
+  }, [catalog]);
+
+  const filteredCatalog = useMemo(() => {
+    return catalog.filter((item) => {
+      if (activeCategory !== "ALL" && item.category !== activeCategory) {
+        return false;
+      }
+      if (priceSearch.trim()) {
+        const q = priceSearch.toLowerCase();
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.nameEn.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [catalog, activeCategory, priceSearch]);
+
+  const expressMultiplier = useMemo(() => {
+    const opt = EXPRESS_OPTIONS.find((o) => o.id === expressOption);
+    return opt?.multiplier || 1;
+  }, [expressOption]);
+
+  const estimatedItemsList = useMemo(() => {
+    return Object.entries(estimatedQuantities)
+      .filter(([, qty]) => qty > 0)
+      .map(([itemId, qty]) => {
+        const item = catalog.find((c) => c.id === itemId);
+        if (!item) return null;
+        return {
+          ...item,
+          qty,
+          subtotal: item.effectivePrice * qty,
+        };
+      })
+      .filter(Boolean) as Array<CatalogItem & { qty: number; subtotal: number }>;
+  }, [estimatedQuantities, catalog]);
+
+  const baseEstimatedTotal = useMemo(() => {
+    return estimatedItemsList.reduce((acc, it) => acc + it.subtotal, 0);
+  }, [estimatedItemsList]);
+
+  const finalEstimatedTotal = useMemo(() => {
+    return Math.round(baseEstimatedTotal * expressMultiplier);
+  }, [baseEstimatedTotal, expressMultiplier]);
+
+  const updateEstimatorQty = (itemId: string, delta: number) => {
+    setEstimatedQuantities((prev) => {
+      const current = prev[itemId] || 0;
+      const next = Math.max(0, current + delta);
+      if (next === 0) {
+        const copy = { ...prev };
+        delete copy[itemId];
+        return copy;
+      }
+      return { ...prev, [itemId]: next };
+    });
+  };
 
   const toggleService = (id: string) => {
     setSelectedServices((prev) =>
@@ -229,6 +354,13 @@ export default function PortalBookPickupPage() {
       return;
     }
 
+    const estimatedSummary =
+      estimatedItemsList.length > 0
+        ? `${estimatedItemsList
+            .map((i) => `${i.nameEn || i.name} x${i.qty}`)
+            .join(", ")} (Est. ฿${finalEstimatedTotal.toLocaleString()})`
+        : "";
+
     setSubmitting(true);
     try {
       const res = await portalFetch("/api/portal/orders", {
@@ -237,6 +369,8 @@ export default function PortalBookPickupPage() {
           addressId: selectedAddressId,
           condoName: condoName.trim() || null,
           customAddress: customAddress.trim() || null,
+          latitude: customLat,
+          longitude: customLng,
           roomNumber: roomNumber.trim() || null,
           saveNewAddress,
           tripType: "full_service",
@@ -249,6 +383,8 @@ export default function PortalBookPickupPage() {
           voucherCode: selectedVoucherCode || null,
           leaveWithJuristic,
           juristicTagOrDesk: juristicTagOrDesk.trim() || null,
+          estimatedSummary,
+          applyCarePreferences,
           note: note.trim(),
         }),
       });
@@ -281,18 +417,218 @@ export default function PortalBookPickupPage() {
 
   return (
     <div className="max-w-2xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-          {lang === "en"
-            ? "Schedule a Laundry Pickup"
-            : "จองคิวเรียกรถเข้ารับผ้า"}
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-500 mt-1">
-          {lang === "en"
-            ? "Our rider will collect your laundry bag from your condo juristic desk or lobby and return it fresh."
-            : "ไรเดอร์จะเข้าไปรับถุงผ้าที่นิติบุคคลคอนโดหรือล็อบบี้ตามวันและเวลาที่คุณนัดหมาย"}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
+            {lang === "en"
+              ? "Schedule a Laundry Pickup"
+              : "จองคิวเรียกรถเข้ารับผ้า"}
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1">
+            {lang === "en"
+              ? "Our rider will collect your laundry bag from your condo juristic desk or lobby and return it fresh."
+              : "ไรเดอร์จะเข้าไปรับถุงผ้าที่นิติบุคคลคอนโดหรือล็อบบี้ตามวันและเวลาที่คุณนัดหมาย"}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowEstimator(!showEstimator)}
+          className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-2xl border text-xs font-extrabold transition-all shadow-2xs ${
+            showEstimator || estimatedItemsList.length > 0
+              ? "bg-[#222945] text-white border-[#222945]"
+              : "bg-white text-[#222945] border-[#222945]/20 hover:bg-[#222945]/5"
+          }`}
+        >
+          <Calculator className="w-4 h-4 text-amber-400" />
+          <span>
+            {lang === "en"
+              ? "Price List & Cost Estimator"
+              : "ดูราคา & คำนวณค่าซักคร่าวๆ"}
+          </span>
+          {estimatedItemsList.length > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-amber-400 text-[#222945] text-[10px] font-black">
+              ~฿{finalEstimatedTotal.toLocaleString()}
+            </span>
+          )}
+          {showEstimator ? (
+            <ChevronUp className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5" />
+          )}
+        </button>
       </div>
+
+      {/* COLLAPSIBLE SERVICE PRICE LIST & COST ESTIMATOR */}
+      {showEstimator && (
+        <div className="bg-white rounded-3xl border-2 border-[#222945]/20 shadow-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#222945] text-amber-300 flex items-center justify-center">
+                <Calculator className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="font-extrabold text-[#222945] text-sm sm:text-base flex items-center gap-2">
+                  <span>
+                    {lang === "en"
+                      ? "Service Price List & Cost Estimator"
+                      : "ตารางราคาและเครื่องคำนวณค่าซักรีด"}
+                  </span>
+                  {isMemberPricing && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                      <Crown className="w-3 h-3 text-amber-500" />
+                      {lang === "en" ? "Member Rates Active" : "ราคาสมาชิก"}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {lang === "en"
+                    ? "Optional: Tap + on items or kg weight to estimate your bill before pickup"
+                    : "เลือกจำนวนชิ้นหรือน้ำหนัก (กิโลกรัม) เพื่อประเมินราคาเบื้องต้นก่อนส่งซัก"}
+                </p>
+              </div>
+            </div>
+            {estimatedItemsList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setEstimatedQuantities({})}
+                className="text-xs font-bold text-rose-600 hover:underline"
+              >
+                {lang === "en" ? "Clear Estimate" : "ล้างรายการคำนวณ"}
+              </button>
+            )}
+          </div>
+
+          {/* Category Filter Pills & Search */}
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              {categories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setActiveCategory(cat)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+                    activeCategory === cat
+                      ? "bg-[#222945] text-white shadow-2xs"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={priceSearch}
+                onChange={(e) => setPriceSearch(e.target.value)}
+                placeholder={
+                  lang === "en"
+                    ? "Search item (e.g. Shirt, Suit, Duvet, Wash & Fold)..."
+                    : "ค้นหารายการซัก (เช่น เสื้อเชิ้ต, สูท, ผ้านวม, ซักอบพับ)..."
+                }
+                className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-200 text-xs font-medium outline-none focus:border-[#222945]"
+              />
+            </div>
+          </div>
+
+          {/* Items Scroll List */}
+          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-2xl">
+            {filteredCatalog.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                {lang === "en" ? "No matching services found" : "ไม่พบรายการที่ค้นหา"}
+              </div>
+            ) : (
+              filteredCatalog.map((item) => {
+                const qty = estimatedQuantities[item.id] || 0;
+                return (
+                  <div
+                    key={item.id}
+                    className={`p-3 flex items-center justify-between gap-3 ${
+                      qty > 0 ? "bg-[#222945]/5" : "hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 truncate">
+                        {lang === "en" ? item.nameEn || item.name : item.name}
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                        <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-semibold text-[10px]">
+                          {item.category}
+                        </span>
+                        <span className="font-bold text-[#222945]">
+                          ฿{item.effectivePrice.toLocaleString()} / {item.unit || "pc"}
+                        </span>
+                        {!isMemberPricing &&
+                          item.memberPrice < item.standardPrice && (
+                            <span className="text-emerald-600 text-[10px] font-semibold">
+                              (Member: ฿{item.memberPrice})
+                            </span>
+                          )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {qty > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => updateEstimatorQty(item.id, -1)}
+                            className="w-7 h-7 rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-100"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <span className="w-6 text-center text-xs font-extrabold text-[#222945]">
+                            {qty}
+                          </span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => updateEstimatorQty(item.id, 1)}
+                        className="w-7 h-7 rounded-lg bg-[#222945]/10 hover:bg-[#222945] text-[#222945] hover:text-white flex items-center justify-center font-bold transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Estimated Cost Summary Footer */}
+          {estimatedItemsList.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-[#222945] text-white flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-amber-300 font-bold">
+                  {lang === "en"
+                    ? `Estimated Total (${estimatedItemsList.length} services selected)`
+                    : `ราคาประเมินเบื้องต้น (${estimatedItemsList.length} รายการ)`}
+                </div>
+                <div className="text-xs text-slate-300 mt-0.5">
+                  {expressMultiplier > 1
+                    ? lang === "en"
+                      ? `Includes +${Math.round(
+                          (expressMultiplier - 1) * 100
+                        )}% Express Surcharge`
+                      : `รวมค่าบริการด่วน Express +${Math.round(
+                          (expressMultiplier - 1) * 100
+                        )}% แล้ว`
+                    : lang === "en"
+                    ? "Final weight & count will be verified at our hub"
+                    : "ราคาจริงจะสรุปหลังชั่งน้ำหนักและตรวจนับที่ศูนย์ซักรีด"}
+                </div>
+              </div>
+              <div className="text-xl font-black text-amber-300">
+                ~฿{finalEstimatedTotal.toLocaleString()}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <form
         onSubmit={handleSubmit}
@@ -371,9 +707,16 @@ export default function PortalBookPickupPage() {
                       }`}
                     />
                     <div>
-                      <div className="font-bold text-slate-900 text-xs sm:text-sm">
-                        {addr.placeName || addr.label}{" "}
-                        {addr.roomNumber ? `• Room ${addr.roomNumber}` : ""}
+                      <div className="flex flex-wrap items-center gap-2 font-bold text-slate-900 text-xs sm:text-sm">
+                        <span>
+                          {addr.placeName || addr.label}{" "}
+                          {addr.roomNumber ? `• Room ${addr.roomNumber}` : ""}
+                        </span>
+                        {addr.latitude && addr.longitude && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                            GPS Pin
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         {addr.address}
@@ -399,8 +742,8 @@ export default function PortalBookPickupPage() {
               >
                 +{" "}
                 {lang === "en"
-                  ? "Use a New Condo / Another Address"
-                  : "เพิ่มคอนโดหรือระบุที่อยู่อื่น"}
+                  ? "Use a New Condo / Pin GPS Location"
+                  : "ค้นหาคอนโดใหม่ / ปักหมุด GPS"}
               </button>
             )}
           </div>
@@ -422,27 +765,22 @@ export default function PortalBookPickupPage() {
             </div>
           ) : (
             <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3">
+              <PortalCondoPicker
+                lang={lang}
+                condoName={condoName}
+                onChangeCondoName={setCondoName}
+                addressText={customAddress}
+                onChangeAddressText={setCustomAddress}
+                latitude={customLat}
+                longitude={customLng}
+                onChangeCoords={(lat, lng) => {
+                  setCustomLat(lat);
+                  setCustomLng(lng);
+                }}
+                pois={pois}
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">
-                    <Building2 className="w-3.5 h-3.5 inline mr-1 text-slate-400" />
-                    {lang === "en"
-                      ? "Condo / Building / Hotel Name *"
-                      : "ชื่อคอนโด / อาคาร / โรงแรม *"}
-                  </label>
-                  <input
-                    type="text"
-                    value={condoName}
-                    onChange={(e) => setCondoName(e.target.value)}
-                    placeholder={
-                      lang === "en"
-                        ? "e.g. Park Origin Thonglor"
-                        : "เช่น พาร์ค ออริจิ้น ทองหล่อ"
-                    }
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm"
-                    required
-                  />
-                </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
                     {lang === "en" ? "Room / Unit No. *" : "เลขห้อง *"}
@@ -455,25 +793,24 @@ export default function PortalBookPickupPage() {
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm"
                   />
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  {lang === "en"
-                    ? "Street / Soi / Tower Details"
-                    : "ถนน / ซอย / อาคาร (เช่น Tower B)"}
-                </label>
-                <input
-                  type="text"
-                  value={customAddress}
-                  onChange={(e) => setCustomAddress(e.target.value)}
-                  placeholder={
-                    lang === "en"
-                      ? "e.g. Sukhumvit 55, Tower B"
-                      : "เช่น สุขุมวิท 55 อาคาร B"
-                  }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm"
-                />
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    {lang === "en"
+                      ? "Street / Soi / Tower Details"
+                      : "ถนน / ซอย / อาคาร (เช่น Tower B)"}
+                  </label>
+                  <input
+                    type="text"
+                    value={customAddress}
+                    onChange={(e) => setCustomAddress(e.target.value)}
+                    placeholder={
+                      lang === "en"
+                        ? "e.g. Sukhumvit 55, Tower B"
+                        : "เช่น สุขุมวิท 55 อาคาร B"
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm"
+                  />
+                </div>
               </div>
 
               <label className="flex items-center gap-2 cursor-pointer pt-1">
@@ -485,8 +822,8 @@ export default function PortalBookPickupPage() {
                 />
                 <span className="text-xs font-semibold text-slate-600">
                   {lang === "en"
-                    ? "Save this address to my profile for future bookings"
-                    : "บันทึกที่อยู่นี้ไว้ในสมุดที่อยู่สำหรับครั้งถัดไป"}
+                    ? "Save this condo & GPS pin to my profile for future bookings"
+                    : "บันทึกคอนโดและพิกัด GPS นี้ไว้ในสมุดที่อยู่สำหรับครั้งถัดไป"}
                 </span>
               </label>
             </div>
@@ -544,10 +881,12 @@ export default function PortalBookPickupPage() {
           </div>
         </div>
 
-        {/* STEP 3: EXPRESS SERVICE OPTION (4 CARDS MATCHING SCREENSHOT) */}
+        {/* STEP 3: EXPRESS SERVICE OPTION */}
         <div className="space-y-3 pt-4 border-t border-slate-100">
           <h2 className="text-base font-bold text-slate-800">
-            {lang === "en" ? "Express Service Option" : "ตัวเลือกความเร็วในการส่งคืน (Express Service Option)"}
+            {lang === "en"
+              ? "Express Service Option"
+              : "ตัวเลือกความเร็วในการส่งคืน (Express Service Option)"}
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -586,13 +925,27 @@ export default function PortalBookPickupPage() {
           </div>
         </div>
 
-        {/* STEP 4: TYPE OF LAUNDRY (8 CARDS IN 2-COLUMN GRID MATCHING SCREENSHOT) */}
+        {/* STEP 4: TYPE OF LAUNDRY */}
         <div className="space-y-3.5 pt-4 border-t border-slate-100">
-          <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
-            <Shirt className="w-5 h-5 text-slate-700 fill-slate-700/15" />
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-800">
-              {lang === "en" ? "Type of Laundry" : "ประเภทการซักรีด (Type of Laundry)"}
-            </h2>
+          <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Shirt className="w-5 h-5 text-slate-700 fill-slate-700/15" />
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-800">
+                {lang === "en"
+                  ? "Type of Laundry"
+                  : "ประเภทการซักรีด (Type of Laundry)"}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowEstimator(!showEstimator)}
+              className="text-xs font-bold text-indigo-600 hover:underline flex items-center gap-1"
+            >
+              <Calculator className="w-3.5 h-3.5" />
+              <span>
+                {lang === "en" ? "Estimate Price" : "คำนวณราคา"}
+              </span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -627,7 +980,9 @@ export default function PortalBookPickupPage() {
                     {lang === "en" ? "Number of Bags" : "จำนวนถุงผ้าที่ฝาก"}
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    {lang === "en" ? "For rider verification" : "เพื่อให้ไรเดอร์ตรวจนับ"}
+                    {lang === "en"
+                      ? "For rider verification"
+                      : "เพื่อให้ไรเดอร์ตรวจนับ"}
                   </div>
                 </div>
               </div>
@@ -723,10 +1078,13 @@ export default function PortalBookPickupPage() {
           )}
         </div>
 
-        {/* STEP 5: JURISTIC HANDOVER, VOUCHER & NOTES */}
+        {/* STEP 5: JURISTIC HANDOVER, CARE PREFS, VOUCHER & NOTES */}
         <div className="space-y-3.5 pt-4 border-t border-slate-100">
           <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-500">
-            5. {lang === "en" ? "Handover, Voucher & Instructions" : "การฝากนิติบุคคล คูปอง และหมายเหตุ"}
+            5.{" "}
+            {lang === "en"
+              ? "Handover, Care Preferences & Voucher"
+              : "การฝากนิติบุคคล ตั้งค่าการซัก และคูปอง"}
           </label>
 
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3">
@@ -759,6 +1117,40 @@ export default function PortalBookPickupPage() {
                 />
               </div>
             )}
+          </div>
+
+          {/* Saved Laundry Care Preferences Banner */}
+          <div className="p-3.5 rounded-2xl bg-sky-50/70 border border-sky-200/80 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={applyCarePreferences}
+                onChange={(e) => setApplyCarePreferences(e.target.checked)}
+                className="w-4 h-4 rounded text-sky-600"
+              />
+              <div className="text-xs">
+                <span className="font-bold text-slate-900 flex items-center gap-1">
+                  <Sparkles className="w-3.5 h-3.5 text-sky-600" />
+                  {lang === "en"
+                    ? "Apply My Profile Laundry Care Preferences"
+                    : "ใช้การตั้งค่าความต้องการซักรีดจากโปรไฟล์ของฉัน"}
+                </span>
+                {customer?.carePreferences && (
+                  <span className="text-[11px] text-slate-500 block mt-0.5">
+                    {lang === "en"
+                      ? `Detergent: ${customer.carePreferences.detergent} • Softener: ${customer.carePreferences.softener} • Finish: ${customer.carePreferences.finishing}`
+                      : `น้ำยาซัก: ${customer.carePreferences.detergent} • ปรับผ้านุ่ม: ${customer.carePreferences.softener} • การพับ/แขวน: ${customer.carePreferences.finishing}`}
+                  </span>
+                )}
+              </div>
+            </label>
+
+            <Link
+              href="/portal/profile"
+              className="text-[11px] font-bold text-sky-700 hover:underline"
+            >
+              {lang === "en" ? "Customize Prefs →" : "แก้ไขตั้งค่าการซัก →"}
+            </Link>
           </div>
 
           {activeVouchers.length > 0 && (
@@ -795,8 +1187,8 @@ export default function PortalBookPickupPage() {
           <div>
             <label className="block text-xs font-bold text-slate-600 mb-1">
               {lang === "en"
-                ? "Special Care Instructions (Optional)"
-                : "คำแนะนำพิเศษสำหรับการซักหรือส่งผ้า (ถ้ามี)"}
+                ? "Special Care Instructions for This Order (Optional)"
+                : "คำแนะนำพิเศษเฉพาะออเดอร์นี้ (ถ้ามี)"}
             </label>
             <textarea
               rows={2}
@@ -815,18 +1207,23 @@ export default function PortalBookPickupPage() {
         <button
           type="submit"
           disabled={submitting || uploadingPhoto}
-          className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white font-bold text-sm shadow-lg shadow-sky-600/20 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
+          className="w-full py-3.5 px-5 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-sm shadow-lg shadow-[#222945]/25 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
         >
           {submitting ? (
             <Loader2 className="w-4 h-4 animate-spin" />
           ) : (
             <>
-              <CalendarPlus className="w-4 h-4" />
+              <CalendarPlus className="w-4 h-4 text-amber-300" />
               <span>
                 {lang === "en"
                   ? "Confirm Pickup Booking"
                   : "ยืนยันการจองคิวรับผ้า"}
               </span>
+              {estimatedItemsList.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-400 text-[#222945] font-extrabold text-xs">
+                  (Est. ~฿{finalEstimatedTotal.toLocaleString()})
+                </span>
+              )}
             </>
           )}
         </button>

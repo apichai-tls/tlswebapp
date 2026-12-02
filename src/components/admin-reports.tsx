@@ -51,6 +51,8 @@ import dynamic from "next/dynamic";
 import { format, subDays, startOfDay, endOfDay } from "date-fns";
 
 const ReportsSalesSummary = dynamic(() => import("@/components/reports-sales-summary").then((m) => m.ReportsSalesSummary), { ssr: false });
+const ReportsActualSalesIncome = dynamic(() => import("@/components/reports-actual-sales-income").then((m) => m.ReportsActualSalesIncome), { ssr: false });
+const ReportsSalesForecast = dynamic(() => import("@/components/reports-sales-forecast").then((m) => m.ReportsSalesForecast), { ssr: false });
 const ReportsSalesByItem = dynamic(() => import("@/components/reports-sales-by-item").then((m) => m.ReportsSalesByItem), { ssr: false });
 const ReportsSalesByCategory = dynamic(() => import("@/components/reports-sales-by-category").then((m) => m.ReportsSalesByCategory), { ssr: false });
 const ReportsSalesByEmployee = dynamic(() => import("@/components/reports-sales-by-employee").then((m) => m.ReportsSalesByEmployee), { ssr: false });
@@ -125,7 +127,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
   const pendingWalletMap = useSyncExternalStore(walletApprovalStore.subscribe, walletApprovalStore.getSnapshot, walletApprovalStore.getSnapshot);
 
   // Sub-tabs state
-  const [subTab, setSubTab] = useState<"overview" | "sales-summary" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "shift" | "order" | "pos" | "petty-cash">("overview");
+  const [subTab, setSubTab] = useState<"overview" | "actual-sales-income" | "sales-summary" | "sales-forecast" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "shift" | "order" | "pos" | "petty-cash">("overview");
   const [saleReportSubTab, setSaleReportSubTab] = useState<"item" | "category" | "employee" | "payment-type">("item");
 
   // Filters State
@@ -1538,7 +1540,9 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
         <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center gap-1.5 overflow-x-auto scrollbar-hide">
           {[
             { id: "overview", label: "Overview Dashboard", icon: BarChart2, activeMatch: (t: string) => t === "overview" },
+            { id: "actual-sales-income", label: "Actual Sales Income", icon: DollarSign, activeMatch: (t: string) => t === "actual-sales-income" },
             { id: "sales-summary", label: "Sales Summary", icon: TrendingUp, activeMatch: (t: string) => t === "sales-summary" },
+            { id: "sales-forecast", label: "Sales Forecast", icon: Sparkles, activeMatch: (t: string) => t === "sales-forecast" },
             { id: "sale-report", label: "Sale Report", icon: ShoppingBag, activeMatch: (t: string) => ["sale-report", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type"].includes(t) },
             { id: "receipts", label: "Receipts", icon: Receipt, activeMatch: (t: string) => t === "receipts" },
             { id: "taxes", label: "Taxes", icon: Percent, activeMatch: (t: string) => t === "taxes" },
@@ -2449,6 +2453,11 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
         </div>
       )}
 
+      {/* 1.5 ACTUAL SALES INCOME STATEMENT (8-Section VAT & Net Balance) */}
+      {subTab === "actual-sales-income" && (
+        <ReportsActualSalesIncome selectedBranch={selectedBranch} />
+      )}
+
       {/* 2. SALES SUMMARY (Loyverse style) */}
       {subTab === "sales-summary" && (
         <ReportsSalesSummary
@@ -2456,6 +2465,11 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
           selectedBranch={selectedBranch}
           onViewJob={onViewJob}
         />
+      )}
+
+      {/* 2.0.5 SALES FORECAST & AI INSIGHTS */}
+      {subTab === "sales-forecast" && (
+        <ReportsSalesForecast selectedBranch={selectedBranch} />
       )}
 
       {/* 2.1 SALE REPORT (Merged: Item, Category, Employee, Payment Type) */}

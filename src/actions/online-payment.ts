@@ -1,5 +1,6 @@
 'use server';
 
+import os from 'os';
 import { prisma } from '@/lib/prisma';
 import { invalidateDbCache } from '@/lib/db-cache';
 import { publishOrderEvent } from '@/lib/realtime-bus';
@@ -12,12 +13,25 @@ import {
   getBeamChargesByReference,
   disableBeamPaymentLink, resolveBeamSettlementDate,
 } from '@/lib/beam';
+import {
+  createKBankQrPaymentSession,
+  inquireKBankQrStatus,
+  inquireKBankCardCharge,
+  getKBankConfig,
+} from '@/lib/kbank';
+
+export type OnlinePaymentProvider = 'beam' | 'kbank';
 
 export interface CreateOnlinePaymentResult {
   success: boolean;
+  provider?: OnlinePaymentProvider;
   paymentLinkId?: string;
   paymentUrl?: string;
   qrCodeUrl?: string;
+  kbankOrderId?: string;
+  kbankQrId?: string;
+  accountName?: string;
+  expireTimeSeconds?: number;
   amount?: number;
   isAlreadyPaid?: boolean;
   error?: string;
@@ -463,6 +477,52 @@ export async function checkJobOnlinePaymentStatusAction(
       }
     }
 
+    // Also check Kasikorn Bank (K-Payment Gateway) QR / Card session if present
+    const kbankSession = adminNotesObj.lastKbankPaymentSession;
+    if (kbankSession?.orderId && !ignoredIds.has(kbankSession.orderId)) {
+      const qrCheck = await inquireKBankQrStatus(kbankSession.orderId);
+      if (qrCheck.success && qrCheck.isPaid) {
+        const paidAmount = qrCheck.amount || kbankSession.amount || job.totalAmount || 0;
+        const updated = await markJobAsPaidInDb({
+          job,
+          paidAmount,
+          paymentMethodCode: 'transfer',
+          channelName: 'KBank Gateway',
+          chargeId: qrCheck.chargeId || kbankSession.orderId,
+        });
+
+        return {
+          success: true,
+          isPaid: Boolean(updated.isShopPaid),
+          paidAmount,
+          paymentChannel: updated.paymentChannel || 'KBank Gateway',
+          paidAt: new Date().toISOString(),
+        };
+      }
+    }
+
+    if (kbankSession?.pendingCardChargeId && !ignoredIds.has(kbankSession.pendingCardChargeId)) {
+      const cardCheck = await inquireKBankCardCharge(kbankSession.pendingCardChargeId);
+      if (cardCheck.success && cardCheck.isPaid) {
+        const paidAmount = cardCheck.amount || kbankSession.amount || job.totalAmount || 0;
+        const updated = await markJobAsPaidInDb({
+          job,
+          paidAmount,
+          paymentMethodCode: 'card',
+          channelName: 'KBank Gateway',
+          chargeId: cardCheck.chargeId || kbankSession.pendingCardChargeId,
+        });
+
+        return {
+          success: true,
+          isPaid: Boolean(updated.isShopPaid),
+          paidAmount,
+          paymentChannel: updated.paymentChannel || 'KBank Gateway',
+          paidAt: new Date().toISOString(),
+        };
+      }
+    }
+
     return {
       success: true,
       isPaid: false,
@@ -470,6 +530,232 @@ export async function checkJobOnlinePaymentStatusAction(
   } catch (err: any) {
     console.error('[Beam Action] checkJobOnlinePaymentStatusAction error:', err);
     return { success: false, isPaid: false, error: err.message };
+  }
+}
+
+/**
+ * Create or retrieve a Kasikorn Bank (K-Payment Gateway) Thai QR & Hosted Card Checkout link for a Job
+ */
+export async function createJobKBankPaymentAction(
+  jobId: string,
+  customAmount?: number,
+  originUrl?: string
+): Promise<CreateOnlinePaymentResult> {
+  try {
+    const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
+
+    const job = await prisma.job.findUnique({
+      where: { id: jobId },
+    });
+
+    if (!job) {
+      return { success: false, provider: 'kbank', error: 'Job not found' };
+    }
+
+    if (!canUserAccessJob(authUser, job)) {
+      return { success: false, provider: 'kbank', error: 'Forbidden: You do not have access to this job' };
+    }
+
+    if (job.status === 'cancel') {
+      return { success: false, provider: 'kbank', error: 'งานที่อยู่ในสถานะ Cancel ไม่สามารถสร้างลิงก์ชำระเงินได้' };
+    }
+
+    if (job.isPaid || job.isShopPaid) {
+      return { success: false, provider: 'kbank', isAlreadyPaid: true, error: 'ออเดอร์นี้ชำระเงินเรียบร้อยแล้ว' };
+    }
+
+    let jobItems: any[] = [];
+    try {
+      if (job.itemsJson) {
+        const parsed = JSON.parse(job.itemsJson);
+        if (Array.isArray(parsed)) jobItems = parsed;
+      }
+    } catch {}
+    if (jobItems.length === 0) {
+      return {
+        success: false,
+        provider: 'kbank',
+        error: 'กรุณาเพิ่มและบันทึกรายการผ้าก่อนสร้างลิงก์ชำระเงิน KBank (ป้องกันการคิดเฉพาะค่ารถ)',
+      };
+    }
+
+    let adminNotesObj: any = {};
+    let existingPayments: any[] = [];
+    try {
+      if (job.adminNotesJson) {
+        adminNotesObj = JSON.parse(job.adminNotesJson);
+        if (Array.isArray(adminNotesObj.payments)) {
+          existingPayments = adminNotesObj.payments;
+        }
+      }
+    } catch {}
+
+    const alreadyPaid = existingPayments.reduce((sum: number, p: any) => sum + (Number(p?.amount) || 0), 0);
+    const jobTotal = Number(job.totalAmount) || 0;
+    const remainingBalance = Math.max(0, Math.round((jobTotal - alreadyPaid) * 100) / 100);
+
+    const amount = Number(
+      alreadyPaid > 0 && remainingBalance > 0
+        ? remainingBalance
+        : customAmount !== undefined
+          ? customAmount
+          : remainingBalance || jobTotal
+    );
+    if (amount <= 0) {
+      return { success: false, provider: 'kbank', error: 'ยอดชำระต้องมากกว่า 0 บาท' };
+    }
+
+    let baseOrigin = (
+      originUrl ||
+      process.env.NEXT_PUBLIC_APP_URL ||
+      'https://thatlaundryshop.com'
+    ).replace(/\/$/, '');
+
+    // When testing on localhost / 127.0.0.1, automatically replace the hostname with the Mac's live LAN Wi-Fi IPv4
+    // so any copied/shared KBank payment link works immediately on mobile phones (iPhone/Android) on the same Wi-Fi!
+    try {
+      const parsedOrigin = new URL(baseOrigin);
+      if (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1') {
+        const nets = os.networkInterfaces();
+        let lanIp = '';
+        for (const name of Object.keys(nets)) {
+          for (const net of nets[name] || []) {
+            if (net.family === 'IPv4' && !net.internal && !net.address.startsWith('169.254.')) {
+              lanIp = net.address;
+              break;
+            }
+          }
+          if (lanIp) break;
+        }
+        if (lanIp) {
+          parsedOrigin.hostname = lanIp;
+          baseOrigin = parsedOrigin.origin.replace(/\/$/, '');
+        }
+      }
+    } catch {}
+
+    const hostedCheckoutUrl = `${baseOrigin}/pay/kbank/${encodeURIComponent(job.id)}`;
+
+    // Reuse existing active KBank QR session if created within the last 8 minutes for the exact same amount
+    const existingSession = adminNotesObj.lastKbankPaymentSession;
+    if (
+      existingSession?.orderId &&
+      existingSession?.qrCodeDataUri &&
+      Math.abs((Number(existingSession.amount) || 0) - amount) < 0.01 &&
+      existingSession.createdAt
+    ) {
+      const ageSec = (Date.now() - new Date(existingSession.createdAt).getTime()) / 1000;
+      if (ageSec >= 0 && ageSec < 480) {
+        const statusCheck = await inquireKBankQrStatus(existingSession.orderId);
+        if (statusCheck.success && statusCheck.isPaid) {
+          const updated = await markJobAsPaidInDb({
+            job,
+            paidAmount: amount,
+            paymentMethodCode: 'transfer',
+            channelName: 'KBank Gateway',
+            chargeId: statusCheck.chargeId || existingSession.orderId,
+          });
+          if (updated.isShopPaid) {
+            return {
+              success: false,
+              provider: 'kbank',
+              isAlreadyPaid: true,
+              error: 'ออเดอร์นี้ลูกค้าชำระเงินผ่าน KBank เรียบร้อยแล้ว',
+            };
+          }
+        }
+        if (statusCheck.success && statusCheck.transactionState !== 'transaction_cancelled') {
+          return {
+            success: true,
+            provider: 'kbank',
+            paymentLinkId: existingSession.orderId,
+            paymentUrl: hostedCheckoutUrl,
+            qrCodeUrl: existingSession.qrCodeDataUri,
+            kbankOrderId: existingSession.orderId,
+            kbankQrId: existingSession.qrId,
+            accountName: existingSession.accountName || 'บจก. แดท ลอนดรี้ ช็อป',
+            expireTimeSeconds: Math.max(60, Math.round(600 - ageSec)),
+            amount,
+          };
+        }
+      }
+    }
+
+    const description = alreadyPaid > 0
+      ? `TLS Order #${job.billNo || job.id} (${job.customerName || 'Customer'}) - Balance`
+      : `TLS Order #${job.billNo || job.id} (${job.customerName || 'Customer'})`;
+
+    const qrSession = await createKBankQrPaymentSession({
+      referenceId: job.id,
+      amount,
+      description,
+    });
+
+    if (!qrSession.success || !qrSession.orderId || !qrSession.qrCodeDataUri) {
+      return {
+        success: false,
+        provider: 'kbank',
+        error: qrSession.error || 'ไม่สามารถสร้าง QR / ลิงก์ชำระเงินกับ Kasikorn Bank ได้',
+      };
+    }
+
+    try {
+      adminNotesObj.lastKbankPaymentSession = {
+        orderId: qrSession.orderId,
+        qrId: qrSession.qrId,
+        qrCodeDataUri: qrSession.qrCodeDataUri,
+        accountName: qrSession.accountName,
+        amount,
+        paymentUrl: hostedCheckoutUrl,
+        createdAt: new Date().toISOString(),
+      };
+
+      const hasLaundryItems = jobItems.some(
+        (item: any) => item.category !== 'PACKAGE' && !String(item.name || '').toLowerCase().includes('package')
+      );
+      const autoProformaFields =
+        hasLaundryItems && !job.proformaNumber
+          ? {
+              proformaNumber: generateProformaBaseNumber(job.id),
+              proformaRevision: job.proformaRevision ?? (job.id.startsWith('RF-') ? 1 : 0),
+            }
+          : {};
+
+      const updatedWithSession = await prisma.job.update({
+        where: { id: job.id },
+        data: {
+          adminNotesJson: JSON.stringify(adminNotesObj),
+          ...(alreadyPaid === 0 && amount > (job.totalAmount || 0) ? { totalAmount: amount } : {}),
+          ...autoProformaFields,
+        },
+      });
+
+      await publishOrderEvent({
+        type: 'job.updated',
+        job: updatedWithSession,
+        action: 'kbank_payment_link_created',
+        changedFields: ['adminNotesJson'],
+        actorName: authUser.name || authUser.email || 'KBank Payment Gateway',
+      });
+    } catch (dbErr) {
+      console.warn('[KBank Action] Failed to save KBank session meta to job:', dbErr);
+    }
+
+    return {
+      success: true,
+      provider: 'kbank',
+      paymentLinkId: qrSession.orderId,
+      paymentUrl: hostedCheckoutUrl,
+      qrCodeUrl: qrSession.qrCodeDataUri,
+      kbankOrderId: qrSession.orderId,
+      kbankQrId: qrSession.qrId,
+      accountName: qrSession.accountName,
+      expireTimeSeconds: qrSession.expireTimeSeconds,
+      amount,
+    };
+  } catch (err: any) {
+    console.error('[KBank Action] createJobKBankPaymentAction error:', err);
+    return { success: false, provider: 'kbank', error: err?.message || 'Server error' };
   }
 }
 

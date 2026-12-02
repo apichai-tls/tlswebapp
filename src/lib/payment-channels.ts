@@ -17,6 +17,7 @@ export const DEFAULT_PAYMENT_CHANNELS: PaymentChannelItem[] = [
   { id: "wise", name: "Wise", type: "transfer", enabled: true, isSystem: true, description: "Wise (TransferWise) / Wise Tag / International Transfer" },
   { id: "credit_card", name: "Credit Card", type: "card", enabled: true, isSystem: true },
   { id: "gateway", name: "Gateway", type: "card", enabled: true, isSystem: true, description: "ชำระเงินออนไลน์ผ่าน Beam Gateway (PromptPay / Mobile Banking / Card)" },
+  { id: "kbank_gateway", name: "KBank Gateway", type: "card", enabled: true, isSystem: true, description: "ชำระเงินออนไลน์ผ่าน Kasikorn Bank (K-Payment Gateway — Thai QR / 3DS Card)" },
   { id: "deduct_member", name: "Deduct Member", type: "wallet", enabled: true, isSystem: true, requiresMember: true },
   { id: "hq_credit", name: "HQ/Credit", type: "credit", enabled: true, isSystem: true },
 ];
@@ -47,6 +48,17 @@ export function parsePaymentChannels(rawJson?: string | null): PaymentChannelIte
           enabled: true,
           isSystem: true,
           description: "Wise (TransferWise) / Wise Tag / International Transfer",
+        });
+      }
+      // Ensure KBank Gateway channel is available if not present in legacy saved settings
+      if (!filtered.some((c: PaymentChannelItem) => c.id === "kbank_gateway" || c.name?.toLowerCase().includes("kbank"))) {
+        filtered.push({
+          id: "kbank_gateway",
+          name: "KBank Gateway",
+          type: "card",
+          enabled: true,
+          isSystem: true,
+          description: "ชำระเงินออนไลน์ผ่าน Kasikorn Bank (K-Payment Gateway — Thai QR / 3DS Card)",
         });
       }
       return filtered.length > 0 ? filtered : DEFAULT_PAYMENT_CHANNELS;

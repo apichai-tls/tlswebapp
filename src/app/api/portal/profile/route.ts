@@ -2,6 +2,10 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { sanitizeCustomerRecord, primeCustomerCache } from '@/lib/db-cache'
 import { resolvePortalCustomer, hashPassword, verifyPassword, checkPortalPublicAccess } from '@/lib/portal-auth'
+import {
+  parseCarePreferencesFromRemark,
+  serializeCarePreferencesToRemark
+} from '@/app/api/portal/catalog/route'
 
 export const dynamic = 'force-dynamic'
 
@@ -29,6 +33,8 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Customer not found' }, { status: 404 })
     }
 
+    const { carePreferences } = parseCarePreferencesFromRemark(customer.remark)
+
     return NextResponse.json({
       success: true,
       profile: {
@@ -51,7 +57,10 @@ export async function GET(req: Request) {
         taxId: customer.taxId,
         companyName: customer.companyName,
         remark: customer.remark,
+        carePreferences,
         defaultAddress: customer.defaultAddress,
+        defaultLat: customer.defaultLat,
+        defaultLng: customer.defaultLng,
         roomNo: customer.roomNo,
         brand: customer.brand || 'that_laundry_shop',
         addresses: customer.addresses
@@ -125,7 +134,8 @@ export async function PUT(req: Request) {
       dob,
       taxId,
       companyName,
-      remark
+      remark,
+      carePreferences
     } = body
 
     const updateData: any = {}
@@ -144,6 +154,15 @@ export async function PUT(req: Request) {
     if (companyName !== undefined) updateData.companyName = companyName ? String(companyName).trim() : null
     if (remark !== undefined) updateData.remark = remark ? String(remark).trim() : null
 
+    if (carePreferences && typeof carePreferences === 'object') {
+      const existingCustomer = await prisma.customer.findUnique({
+        where: { id: session.customerId },
+        select: { remark: true }
+      })
+      const baseRemark = remark !== undefined ? updateData.remark : existingCustomer?.remark
+      updateData.remark = serializeCarePreferencesToRemark(baseRemark, carePreferences)
+    }
+
     const updated = await prisma.customer.update({
       where: { id: session.customerId },
       data: updateData,
@@ -159,7 +178,10 @@ export async function PUT(req: Request) {
     return NextResponse.json({
       success: true,
       message: 'Profile updated successfully',
-      profile: sanitizeCustomerRecord(updated)
+      profile: {
+        ...sanitizeCustomerRecord(updated),
+        carePreferences: parseCarePreferencesFromRemark(updated.remark).carePreferences
+      }
     })
   } catch (err: any) {
     console.error('Portal profile PUT error:', err)
@@ -219,7 +241,9 @@ export async function POST(req: Request) {
         where: { id: session.customerId },
         data: {
           defaultAddress: [primaryAddr.placeName, primaryAddr.address].filter(Boolean).join(', '),
-          roomNo: primaryAddr.roomNumber || null
+          roomNo: primaryAddr.roomNumber || null,
+          ...(primaryAddr.latitude ? { defaultLat: primaryAddr.latitude } : {}),
+          ...(primaryAddr.longitude ? { defaultLng: primaryAddr.longitude } : {})
         },
         include: {
           addresses: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }] }
@@ -231,9 +255,13 @@ export async function POST(req: Request) {
 
     const {
       label = 'Home / Condo',
+      placeId,
       placeName,
       address,
       roomNumber,
+      latitude,
+      longitude,
+      googleMapsUrl,
       district = 'Bangkok',
       postalCode,
       leaveWithJuristic = true,
@@ -257,13 +285,25 @@ export async function POST(req: Request) {
       })
     }
 
+    const parsedLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null
+    const parsedLng = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null
+
     const created = await prisma.customerAddress.create({
       data: {
         customerId: session.customerId,
         label: String(label).trim() || 'Home / Condo',
+        placeId: placeId ? String(placeId).trim() : null,
         placeName: placeName ? String(placeName).trim() : null,
         address: address ? String(address).trim() : String(placeName || '').trim(),
         roomNumber: roomNumber ? String(roomNumber).trim() : null,
+        latitude: parsedLat,
+        longitude: parsedLng,
+        googleMapsUrl:
+          googleMapsUrl
+            ? String(googleMapsUrl).trim()
+            : parsedLat && parsedLng
+            ? `https://www.google.com/maps?q=${parsedLat},${parsedLng}`
+            : null,
         district: String(district || 'Bangkok').trim(),
         province: 'Bangkok',
         postalCode: postalCode ? String(postalCode).trim() : null,
@@ -278,7 +318,9 @@ export async function POST(req: Request) {
         where: { id: session.customerId },
         data: {
           defaultAddress: [created.placeName, created.address].filter(Boolean).join(', '),
-          roomNo: created.roomNumber || null
+          roomNo: created.roomNumber || null,
+          ...(parsedLat ? { defaultLat: parsedLat } : {}),
+          ...(parsedLng ? { defaultLng: parsedLng } : {})
         },
         include: {
           addresses: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }] }

@@ -713,82 +713,96 @@ export default function PortalLoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-sky-50/70 via-white to-slate-50 flex flex-col justify-between p-4 sm:p-6">
-      {/* Top Bar */}
-      <div className="max-w-md w-full mx-auto flex items-center justify-between pt-2">
-        <div className="flex items-center gap-2.5">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/logo.png"
-            alt="That Laundry Shop"
-            className="h-10 w-auto object-contain"
-          />
-          <span className="font-bold text-slate-900 tracking-tight text-sm">
-            That Laundry Shop
-          </span>
+    <div className="min-h-screen bg-[#f4f6fa] flex flex-col justify-between">
+      {/* Luxury Deep Navy #222945 Brand Hero Header */}
+      <div className="relative overflow-hidden bg-gradient-to-br from-[#181d33] via-[#222945] to-[#2d365c] text-white pt-5 pb-16 px-4 sm:px-6 rounded-b-[40px] shadow-xl">
+        <div className="absolute -right-16 -top-16 w-56 h-56 rounded-full bg-amber-400/10 blur-3xl pointer-events-none" />
+        <div className="absolute -left-16 -bottom-16 w-48 h-48 rounded-full bg-sky-400/10 blur-2xl pointer-events-none" />
+
+        {/* Top Bar */}
+        <div className="max-w-md w-full mx-auto flex items-center justify-between relative z-10">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-white p-1 flex items-center justify-center shadow-sm">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/logo.png"
+                alt="That Laundry Shop"
+                className="h-7 w-auto object-contain"
+              />
+            </div>
+            <div>
+              <span className="font-extrabold text-white tracking-tight text-sm block leading-none">
+                That Laundry Shop
+              </span>
+              <span className="text-[10px] text-amber-300 font-semibold uppercase tracking-wider">
+                Bangkok Concierge
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setLang(lang === "en" ? "th" : "en")}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold text-white backdrop-blur-xs transition-colors"
+          >
+            <Globe className="w-3.5 h-3.5 text-amber-300" />
+            <span>{lang === "en" ? "English" : "ภาษาไทย"}</span>
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setLang(lang === "en" ? "th" : "en")}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50"
-        >
-          <Globe className="w-3.5 h-3.5 text-sky-600" />
-          <span>{lang === "en" ? "English" : "ภาษาไทย"}</span>
-        </button>
-      </div>
-
-      {/* Main Card */}
-      <div className="max-w-md w-full mx-auto my-6">
-        <div className="text-center mb-6">
-          <div className="flex justify-center mb-3">
+        {/* Hero Title & Logo */}
+        <div className="max-w-md w-full mx-auto text-center mt-6 relative z-10">
+          <div className="inline-flex items-center justify-center w-20 h-20 rounded-3xl bg-white p-2.5 shadow-xl shadow-black/25 mb-3.5 ring-4 ring-white/10">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/logo.png"
               alt="That Laundry Shop Logo"
-              className="h-20 w-auto object-contain drop-shadow-xs"
+              className="h-14 w-auto object-contain"
             />
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
-            {lang === "en" ? "Laundry Concierge Portal" : "ระบบติดตามงานซัก & สมาชิก"}
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+            {lang === "en" ? "Laundry Concierge App" : "แอปบริการซักรีด & สมาชิก"}
           </h1>
-          <p className="text-sm text-slate-500 mt-1.5">
+          <p className="text-xs sm:text-sm text-slate-300 mt-1.5 max-w-xs mx-auto leading-relaxed">
             {lang === "en"
-              ? "Track live laundry status, view digital receipts & manage your wallet"
-              : "เช็คสถานะผ้าเรียลไทม์ ดูใบเสร็จ และยอดเงินคงเหลือในกระเป๋า"}
+              ? "Schedule condo pickups, track live garment care & manage your member wallet"
+              : "เรียกรถรับ-ส่งผ้าถึงคอนโด เช็คสถานะเรียลไทม์ และจัดการกระเป๋าสมาชิก"}
           </p>
         </div>
+      </div>
 
+      {/* Main Card Overlapping Hero */}
+      <div className="max-w-md w-full mx-auto px-4 -mt-10 mb-6 relative z-20">
         {/* Mode Switcher Tabs */}
-        <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-slate-200/70 rounded-2xl mb-5">
+        <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-white/95 backdrop-blur-md rounded-2xl mb-4 shadow-lg border border-slate-200/80">
           <button
             type="button"
             onClick={() => setActiveTab("account")}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-bold transition-all ${
+            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-extrabold transition-all ${
               activeTab === "account"
-                ? "bg-white text-slate-900 shadow-xs"
+                ? "bg-[#222945] text-white shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Phone className="w-3.5 h-3.5 text-sky-600" />
+            <Phone className={`w-3.5 h-3.5 ${activeTab === "account" ? "text-amber-300" : "text-[#222945]"}`} />
             <span>{lang === "en" ? "Member Sign In" : "เข้าสู่ระบบสมาชิก"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab("quick_track")}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-bold transition-all ${
+            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-extrabold transition-all ${
               activeTab === "quick_track"
-                ? "bg-white text-slate-900 shadow-xs"
+                ? "bg-[#222945] text-white shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Receipt className="w-3.5 h-3.5 text-indigo-600" />
+            <Receipt className={`w-3.5 h-3.5 ${activeTab === "quick_track" ? "text-amber-300" : "text-[#222945]"}`} />
             <span>{lang === "en" ? "Quick Bill Tracker" : "เช็คด้วยเลขที่บิล"}</span>
           </button>
         </div>
 
-        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xl shadow-slate-200/40 p-6 sm:p-7">
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xl shadow-[#222945]/8 p-6 sm:p-7">
           {activeTab === "account" ? (
             <>
               {/* STEP 1: Enter Phone / WhatsApp / Email */}
@@ -829,14 +843,14 @@ export default function PortalLoginPage() {
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white font-bold text-sm shadow-md shadow-sky-600/20 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
+                    className="w-full py-3.5 px-4 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-sm shadow-lg shadow-[#222945]/25 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
                   >
                     {loading ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <>
                         <span>{lang === "en" ? "Continue" : "ดำเนินการต่อ"}</span>
-                        <ArrowRight className="w-4 h-4" />
+                        <ArrowRight className="w-4 h-4 text-amber-300" />
                       </>
                     )}
                   </button>
@@ -846,9 +860,9 @@ export default function PortalLoginPage() {
               {/* STEP 2A: Returning Customer with Password (No OTP needed unless Forgot Password) */}
               {mode === "password" && (
                 <form onSubmit={handleLogin} className="space-y-4">
-                  <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-100 flex items-center justify-between">
+                  <div className="p-3.5 rounded-2xl bg-[#222945]/5 border border-[#222945]/15 flex items-center justify-between">
                     <div>
-                      <div className="text-[11px] font-semibold text-sky-600 uppercase">
+                      <div className="text-[11px] font-bold text-[#222945] uppercase">
                         {lang === "en" ? "Welcome back" : "ยินดีต้อนรับกลับมา"}
                       </div>
                       <div className="font-bold text-slate-900 text-sm">
@@ -862,7 +876,7 @@ export default function PortalLoginPage() {
                         setMode("identifier");
                         setPassword("");
                       }}
-                      className="text-xs font-semibold text-sky-700 hover:underline"
+                      className="text-xs font-bold text-[#222945] hover:underline"
                     >
                       {lang === "en" ? "Change" : "เปลี่ยนบัญชี"}
                     </button>
@@ -877,7 +891,7 @@ export default function PortalLoginPage() {
                         type="button"
                         disabled={resendingOtp}
                         onClick={handleStartForgotPassword}
-                        className="text-xs font-bold text-sky-600 hover:underline"
+                        className="text-xs font-bold text-[#222945] hover:underline"
                       >
                         {lang === "en" ? "Forgot PIN / Password?" : "ลืมรหัสผ่าน?"}
                       </button>
@@ -889,7 +903,7 @@ export default function PortalLoginPage() {
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-sky-500 focus:ring-3 focus:ring-sky-500/15 outline-none text-sm font-medium text-slate-900"
+                        className="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-[#222945] focus:ring-3 focus:ring-[#222945]/15 outline-none text-sm font-medium text-slate-900"
                         autoFocus
                       />
                     </div>
@@ -898,14 +912,14 @@ export default function PortalLoginPage() {
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white font-bold text-sm shadow-md flex items-center justify-center gap-2 transition-all disabled:opacity-60"
+                    className="w-full py-3.5 px-4 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-sm shadow-lg shadow-[#222945]/25 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
                   >
                     {loading ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <>
                         <span>{lang === "en" ? "Sign In" : "เข้าสู่ระบบ"}</span>
-                        <ArrowRight className="w-4 h-4" />
+                        <ArrowRight className="w-4 h-4 text-amber-300" />
                       </>
                     )}
                   </button>
@@ -1256,7 +1270,7 @@ export default function PortalLoginPage() {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-bold text-sm shadow-md flex items-center justify-center gap-2"
+                className="w-full py-3.5 px-4 rounded-xl bg-[#222945] hover:bg-[#191f36] text-white font-bold text-sm shadow-lg shadow-[#222945]/25 flex items-center justify-center gap-2"
               >
                 {loading ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -1267,7 +1281,7 @@ export default function PortalLoginPage() {
                         ? "Track Order & View Receipt"
                         : "ค้นหาสถานะผ้าและดูบิล"}
                     </span>
-                    <ArrowRight className="w-4 h-4" />
+                    <ArrowRight className="w-4 h-4 text-amber-300" />
                   </>
                 )}
               </button>

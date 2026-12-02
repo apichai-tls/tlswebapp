@@ -12,6 +12,10 @@ import { ServiceItemVisual } from "@/components/service-item-visual";
 import { useAuth } from "@/providers/auth-provider";
 import { getUsers } from "@/actions/users";
 import {
+  compressRiderImage,
+  uploadRiderPhotoWithFallback,
+} from "@/lib/rider-image-upload";
+import {
   Dialog,
   DialogContent,
   DialogHeader,
@@ -44,6 +48,11 @@ import {
   UserCheck,
   Play,
   Users,
+  Camera,
+  ImagePlus,
+  X,
+  Loader2,
+  Printer,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -78,7 +87,17 @@ export interface StaffOperatorOption {
   department?: string | null;
 }
 
-export type GarmentTreatment = "wash_only" | "wash_iron" | "iron_only" | "dry_clean";
+export type GarmentTreatment = "wash_only" | "wash_iron" | "wash_iron_hang" | "iron_only" | "dry_clean";
+
+export interface ChecklistPieceDetail {
+  brand?: string;
+  color?: string;
+  note?: string;
+  photos?: string[];
+  washerChecked?: boolean;
+  ironerChecked?: boolean;
+  packerChecked?: boolean;
+}
 
 export interface ChecklistGarmentLine {
   id: string;
@@ -90,9 +109,14 @@ export interface ChecklistGarmentLine {
   washerQty?: number | null;
   ironerQty?: number | null;
   packerQty?: number | null;
+  washerChecked?: boolean;
+  ironerChecked?: boolean;
+  packerChecked?: boolean;
   brand?: string;
   color?: string;
   note?: string;
+  photos?: string[];
+  pieceDetails?: ChecklistPieceDetail[];
 }
 
 export interface ChecklistHistoryEntry {
@@ -379,9 +403,13 @@ export const PRESET_GARMENTS: PresetGarment[] = [
 
   { key: "towel", name: "Bath Towel", nameTh: "ผ้าเช็ดตัว", visualHint: "BATH TOWEL", group: "bedding" },
   { key: "hand_towel", name: "Hand / Face Towel", nameTh: "ผ้าเช็ดหน้า / ผม", visualHint: "TOWEL", group: "bedding" },
+  { key: "bath_mat", name: "Bath Mat", nameTh: "ผ้าเช็ดเท้า", visualHint: "TOWEL", group: "bedding" },
   { key: "bedsheet", name: "Bed Sheet", nameTh: "ผ้าปูที่นอน", visualHint: "BED SHEET", group: "bedding" },
+  { key: "duvet_cover", name: "Duvet Cover", nameTh: "ปลอกผ้านวม", visualHint: "BED SHEET", group: "bedding" },
   { key: "pillowcase", name: "Pillow Case", nameTh: "ปลอกหมอน", visualHint: "PILLOW", group: "bedding" },
   { key: "duvet", name: "Duvet / Blanket", nameTh: "ผ้านวม / ผ้าห่ม", visualHint: "DUVET", group: "bedding" },
+  { key: "mattress_pad", name: "Mattress Topper", nameTh: "ผ้ารองที่นอน", visualHint: "BED SHEET", group: "bedding" },
+  { key: "curtain", name: "Curtain / Tablecloth", nameTh: "ผ้าม่าน / ผ้าปูโต๊ะ", visualHint: "BED SHEET", group: "bedding" },
 
   { key: "scarf", name: "Scarf / Neck Tie", nameTh: "ผ้าพันคอ / เนคไท", visualHint: "NECK TIE", group: "other" },
   { key: "cap", name: "Cap / Hat / Bag", nameTh: "หมวก / กระเป๋าผ้า", visualHint: "BAG", group: "other" },
@@ -443,9 +471,17 @@ export const TREATMENT_OPTIONS: {
     id: "wash_iron",
     icon: "👕",
     label: "Wash & Iron",
-    labelTh: "ซักรีด",
+    labelTh: "ซักรีดพับ",
     badgeClass: "bg-indigo-100 text-indigo-900 border-indigo-300",
     activeBtnClass: "bg-indigo-600 text-white border-indigo-600 shadow-xs",
+  },
+  {
+    id: "wash_iron_hang",
+    icon: "🧥",
+    label: "Wash/Iron/Hang",
+    labelTh: "ซักรีดแขวน",
+    badgeClass: "bg-teal-100 text-teal-900 border-teal-300",
+    activeBtnClass: "bg-teal-600 text-white border-teal-600 shadow-xs",
   },
   {
     id: "iron_only",
@@ -472,23 +508,107 @@ export function getTreatmentMeta(treatment?: GarmentTreatment) {
   );
 }
 
-export function detectDefaultTreatment(job?: Job | null): GarmentTreatment {
-  if (!job) return "wash_only";
-  if (job.serviceType === "wash_iron_fold" || job.serviceType === "wash_iron_hanger") {
+function classifyTextToTreatment(text: string): GarmentTreatment | null {
+  const upper = text.toUpperCase();
+  if (
+    upper.includes("DRY CLEAN") ||
+    upper.includes("DRY-CLEAN") ||
+    upper.includes("DRYCLEAN") ||
+    upper.includes("ซักแห้ง")
+  ) {
+    return "dry_clean";
+  }
+  if (
+    upper.includes("HANGER") ||
+    upper.includes("HANG") ||
+    upper.includes("WASH/IRON/HANG") ||
+    upper.includes("WASH_IRON_HANGER") ||
+    upper.includes("แขวน")
+  ) {
+    return "wash_iron_hang";
+  }
+  if (
+    upper.includes("WASH/IRON") ||
+    upper.includes("WASH & IRON") ||
+    upper.includes("WASH AND IRON") ||
+    upper.includes("WASH_IRON") ||
+    upper.includes("ซักรีด")
+  ) {
     return "wash_iron";
   }
-  if (Array.isArray(job.items) && job.items.length > 0) {
-    const names = job.items.map((it) => `${it.name || ""} ${it.nameEn || ""}`.toUpperCase()).join(" ");
-    if (names.includes("DRY CLEAN") || names.includes("DRY-CLEAN") || names.includes("ซักแห้ง")) {
-      return "dry_clean";
+  if (
+    upper.includes("IRON ONLY") ||
+    upper.includes("IRON-ONLY") ||
+    upper.includes("PRESS ONLY") ||
+    upper.includes("รีดอย่างเดียว") ||
+    ((upper.includes("IRON") || upper.includes("รีด")) &&
+      !upper.includes("WASH") &&
+      !upper.includes("ซัก"))
+  ) {
+    return "iron_only";
+  }
+  if (
+    upper.includes("WASH/FOLD") ||
+    upper.includes("WASH & FOLD") ||
+    upper.includes("WASH ONLY") ||
+    upper.includes("WASH_FOLD") ||
+    upper.includes("ซักพับ") ||
+    upper.includes("ซักอบ")
+  ) {
+    return "wash_only";
+  }
+  return null;
+}
+
+/**
+ * Smartly identifies all service treatments keyed into the order
+ * from job.items, job.itemsJson, job.laundryTypes, and job.serviceType.
+ */
+export function detectOrderTreatments(job?: Job | null): GarmentTreatment[] {
+  if (!job) return [];
+  const found: GarmentTreatment[] = [];
+  const add = (t: GarmentTreatment | null) => {
+    if (t && !found.includes(t)) found.push(t);
+  };
+
+  // 1. Check invoice / order items (including itemsJson fallback)
+  let orderItems = Array.isArray(job.items) ? job.items : [];
+  if (orderItems.length === 0 && job.itemsJson) {
+    try {
+      const parsed = JSON.parse(job.itemsJson);
+      if (Array.isArray(parsed)) orderItems = parsed;
+    } catch {}
+  }
+  for (const it of orderItems) {
+    const label = `${it.name || ""} ${it.nameEn || ""}`.trim();
+    if (!label || label.toUpperCase().includes("DELIVERY") || label.toUpperCase().includes("PICKUP")) {
+      continue;
     }
-    if (names.includes("WASH/IRON") || names.includes("WASH & IRON")) {
-      return "wash_iron";
-    }
-    if (names.includes("IRON") && !names.includes("WASH")) {
-      return "iron_only";
+    add(classifyTextToTreatment(label));
+  }
+
+  // 2. Check job.laundryTypes tags
+  if (Array.isArray(job.laundryTypes)) {
+    for (const lt of job.laundryTypes) {
+      add(classifyTextToTreatment(String(lt || "")));
     }
   }
+
+  // 3. Check job.serviceType
+  if (job.serviceType === "wash_iron_hanger") {
+    add("wash_iron_hang");
+  } else if (job.serviceType === "wash_iron_fold") {
+    add("wash_iron");
+  } else if (job.serviceType === "wash_fold") {
+    add("wash_only");
+  }
+
+  return found;
+}
+
+export function detectDefaultTreatment(job?: Job | null): GarmentTreatment {
+  const detected = detectOrderTreatments(job);
+  if (detected.length > 0) return detected[0];
   return "wash_only";
 }
 
@@ -514,6 +634,43 @@ export function detectJobRequiresIroning(job?: Job | null): boolean {
   return false;
 }
 
+export const CUSTOM_GARMENTS_SETTING_KEY = "checklist_custom_garments";
+export const CUSTOM_BRANDS_SETTING_KEY = "checklist_custom_brands";
+
+export function parseCustomGarments(
+  settings: Record<string, string> | null | undefined
+): PresetGarment[] {
+  if (!settings) return [];
+  const raw = settings[CUSTOM_GARMENTS_SETTING_KEY];
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (g: any) => g && typeof g.key === "string" && typeof g.name === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function parseCustomBrands(
+  settings: Record<string, string> | null | undefined
+): string[] {
+  if (!settings) return [];
+  const raw = settings[CUSTOM_BRANDS_SETTING_KEY];
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((b: any) => String(b || "").trim())
+      .filter((b: string) => b.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export function getChecklistSettingKey(jobId: string): string {
   return `job_checklist:${jobId}`;
 }
@@ -537,6 +694,8 @@ export function parseJobChecklist(
           : detectJobRequiresIroning(job),
       items: Array.isArray(parsed.items) ? parsed.items : [],
       discrepancyAlert: parsed.discrepancyAlert || null,
+      activeAssignee: parsed.activeAssignee || null,
+      departmentAssignees: parsed.departmentAssignees || undefined,
       history: Array.isArray(parsed.history) ? parsed.history : [],
       updatedAt: parsed.updatedAt || new Date().toISOString(),
     };
@@ -641,17 +800,57 @@ export function LaundryChecklistWorkspace({
     [job, settings]
   );
 
+  const customGarments = useMemo(() => parseCustomGarments(settings), [settings]);
+  const allPresetGarments = useMemo(() => {
+    const seen = new Set(PRESET_GARMENTS.map((g) => g.name.toLowerCase()));
+    const extras = customGarments.filter((g) => !seen.has(g.name.toLowerCase()));
+    return [...PRESET_GARMENTS, ...extras];
+  }, [customGarments]);
+
+  const customBrands = useMemo(() => parseCustomBrands(settings), [settings]);
+  const allBrands = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of POPULAR_BRANDS) map.set(b.toLowerCase(), b);
+    for (const b of customBrands) {
+      if (!map.has(b.toLowerCase())) map.set(b.toLowerCase(), b);
+    }
+    return Array.from(map.values());
+  }, [customBrands]);
+
   const [draftChecklist, setDraftChecklist] = useState<JobLaundryChecklist | null>(null);
   const [activeTreatment, setActiveTreatment] = useState<GarmentTreatment>(() =>
     detectDefaultTreatment(job)
   );
   const [selectedGroup, setSelectedGroup] = useState<"all" | "tops" | "bottoms" | "innerwear" | "bedding" | "other">("all");
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
+  const [activePieceIndex, setActivePieceIndex] = useState<number>(0);
   const [customItemName, setCustomItemName] = useState("");
   const [discrepancyReason, setDiscrepancyReason] = useState("");
   const [showDiscrepancyBox, setShowDiscrepancyBox] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [onlyUnchecked, setOnlyUnchecked] = useState(false);
+  const [uploadingPhotoKey, setUploadingPhotoKey] = useState<string | null>(null);
+  const [previewPhoto, setPreviewPhoto] = useState<{
+    url: string;
+    title: string;
+    note?: string;
+  } | null>(null);
+
+  // Intercept Escape key in capture phase so ESC closes only the photo lightbox, not the whole dialog
+  useEffect(() => {
+    if (!previewPhoto) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setPreviewPhoto(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [previewPhoto]);
 
   // Sync draft state when opening or switching jobs
   React.useEffect(() => {
@@ -675,11 +874,13 @@ export function LaundryChecklistWorkspace({
     }
     setShowDiscrepancyBox(false);
     setDiscrepancyReason("");
+    setOnlyUnchecked(false);
   }, [job?.id, savedChecklist]);
 
   if (!job || !draftChecklist) return null;
 
-  const defaultJobTreatment = detectDefaultTreatment(job);
+  const orderedTreatments = detectOrderTreatments(job);
+  const defaultJobTreatment = orderedTreatments[0] || "wash_only";
 
   const totalCheckerPieces = draftChecklist.items.reduce(
     (sum, it) => sum + (Number(it.checkerQty) || 0),
@@ -693,11 +894,17 @@ export function LaundryChecklistWorkspace({
       acc[t] = (acc[t] || 0) + qty;
       return acc;
     },
-    { wash_only: 0, wash_iron: 0, iron_only: 0, dry_clean: 0 } as Record<GarmentTreatment, number>
+    { wash_only: 0, wash_iron: 0, wash_iron_hang: 0, iron_only: 0, dry_clean: 0 } as Record<
+      GarmentTreatment,
+      number
+    >
   );
 
   const ironOrDryCleanPieces =
-    treatmentSummary.wash_iron + treatmentSummary.iron_only + treatmentSummary.dry_clean;
+    treatmentSummary.wash_iron +
+    treatmentSummary.wash_iron_hang +
+    treatmentSummary.iron_only +
+    treatmentSummary.dry_clean;
   const anyNeedsIroning = ironOrDryCleanPieces > 0 || draftChecklist.requiresIroning;
   const allAreIronOnly =
     totalCheckerPieces > 0 && treatmentSummary.iron_only === totalCheckerPieces;
@@ -713,6 +920,71 @@ export function LaundryChecklistWorkspace({
       : draftChecklist.stage === "packing_verify"
       ? "packer"
       : null;
+
+  const activeCheckDept: "washer" | "ironer" | "packer" | null =
+    draftChecklist.stage === "washing_verify" || draftChecklist.stage === "washing"
+      ? "washer"
+      : draftChecklist.stage === "ironing_verify" || draftChecklist.stage === "ironing"
+      ? "ironer"
+      : draftChecklist.stage === "packing_verify"
+      ? "packer"
+      : null;
+
+  const getPieceDetailsForRow = (row: ChecklistGarmentLine): ChecklistPieceDetail[] => {
+    const qty = Math.max(1, Number(row.checkerQty) || 1);
+    const base = Array.isArray(row.pieceDetails) ? row.pieceDetails : [];
+    return Array.from({ length: qty }, (_, idx) => {
+      const existing = base[idx];
+      if (existing) return existing;
+      if (idx === 0 && (row.brand || row.color || row.note || (row.photos && row.photos.length > 0))) {
+        return { brand: row.brand, color: row.color, note: row.note, photos: row.photos };
+      }
+      return {};
+    });
+  };
+
+  const isPieceCheckedForDept = (
+    piece: ChecklistPieceDetail,
+    row: ChecklistGarmentLine,
+    dept: "washer" | "ironer" | "packer" | null
+  ): boolean => {
+    if (dept === "washer") {
+      return typeof piece.washerChecked === "boolean"
+        ? piece.washerChecked
+        : Boolean(row.washerChecked);
+    }
+    if (dept === "ironer") {
+      return typeof piece.ironerChecked === "boolean"
+        ? piece.ironerChecked
+        : Boolean(row.ironerChecked);
+    }
+    if (dept === "packer") {
+      return typeof piece.packerChecked === "boolean"
+        ? piece.packerChecked
+        : Boolean(row.packerChecked);
+    }
+    return false;
+  };
+
+  const isRowCheckedForDept = (
+    row: ChecklistGarmentLine,
+    dept: "washer" | "ironer" | "packer" | null
+  ): boolean => {
+    if (!dept) return false;
+    const pieces = getPieceDetailsForRow(row);
+    return pieces.length > 0 && pieces.every((p) => isPieceCheckedForDept(p, row, dept));
+  };
+
+  const checkedPiecesCount = activeCheckDept
+    ? draftChecklist.items.reduce((sum, it) => {
+        const pieces = getPieceDetailsForRow(it);
+        return sum + pieces.filter((p) => isPieceCheckedForDept(p, it, activeCheckDept)).length;
+      }, 0)
+    : 0;
+  const allPiecesChecked =
+    activeCheckDept !== null &&
+    totalCheckerPieces > 0 &&
+    checkedPiecesCount === totalCheckerPieces;
 
   const totalVerifiedPieces = draftChecklist.items.reduce((sum, it) => {
     if (activeVerifyRole === "washer") return sum + (Number(it.washerQty ?? it.checkerQty) || 0);
@@ -733,6 +1005,41 @@ export function LaundryChecklistWorkspace({
       return target !== it.checkerQty;
     });
 
+  /**
+   * Check whether any brand(s) exist in POPULAR_BRANDS or DB customBrands;
+   * if missing, persist them into settingsStore (DB) automatically.
+   */
+  const ensureBrandsSavedInDb = async (rawBrands: (string | undefined)[], showToast = true) => {
+    const existingLower = new Set(allBrands.map((b) => b.toLowerCase()));
+    const toAdd: string[] = [];
+    for (const raw of rawBrands) {
+      const cleaned = String(raw || "").trim();
+      if (cleaned.length < 2) continue;
+      const lower = cleaned.toLowerCase();
+      if (!existingLower.has(lower)) {
+        existingLower.add(lower);
+        toAdd.push(cleaned);
+      }
+    }
+    if (toAdd.length === 0) return;
+    const nextCustomBrands = [...customBrands, ...toAdd];
+    try {
+      await settingsStore.updateSetting(
+        CUSTOM_BRANDS_SETTING_KEY,
+        JSON.stringify(nextCustomBrands)
+      );
+      if (showToast) {
+        toast.success(
+          toAdd.length === 1
+            ? `New brand "${toAdd[0]}" saved to database`
+            : `Saved ${toAdd.length} new brands to database`
+        );
+      }
+    } catch {
+      // Non-blocking
+    }
+  };
+
   const persistChecklist = async (
     next: JobLaundryChecklist,
     syncJobSubStatus?: "billing" | "wash" | "dry" | "iron" | "ready",
@@ -749,6 +1056,15 @@ export function LaundryChecklistWorkspace({
         getChecklistSettingKey(job.id),
         JSON.stringify(payload)
       );
+      // Auto-check & save any newly entered brands (single or per-piece) to database
+      const allEnteredBrands: (string | undefined)[] = [];
+      for (const it of payload.items) {
+        allEnteredBrands.push(it.brand);
+        if (Array.isArray(it.pieceDetails)) {
+          for (const p of it.pieceDetails) allEnteredBrands.push(p?.brand);
+        }
+      }
+      await ensureBrandsSavedInDb(allEnteredBrands, false);
       if (syncJobSubStatus) {
         onSubStatusChange?.(syncJobSubStatus);
         await jobStore.updateJob(job.id, { subStatus: syncJobSubStatus }).catch(() => {});
@@ -761,10 +1077,322 @@ export function LaundryChecklistWorkspace({
     }
   };
 
+  const handleTogglePieceChecked = (rowId: string, pieceIdx: number) => {
+    if (!activeCheckDept) return;
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        if (it.id !== rowId) return it;
+        const pieces = getPieceDetailsForRow(it).map((p, idx) => {
+          const current = isPieceCheckedForDept(p, it, activeCheckDept);
+          const nextVal = idx === pieceIdx ? !current : current;
+          if (activeCheckDept === "washer") return { ...p, washerChecked: nextVal };
+          if (activeCheckDept === "ironer") return { ...p, ironerChecked: nextVal };
+          return { ...p, packerChecked: nextVal };
+        });
+        const allChecked = pieces.every((p) =>
+          activeCheckDept === "washer"
+            ? Boolean(p.washerChecked)
+            : activeCheckDept === "ironer"
+            ? Boolean(p.ironerChecked)
+            : Boolean(p.packerChecked)
+        );
+        return {
+          ...it,
+          pieceDetails: pieces,
+          ...(activeCheckDept === "washer"
+            ? { washerChecked: allChecked }
+            : activeCheckDept === "ironer"
+            ? { ironerChecked: allChecked }
+            : { packerChecked: allChecked }),
+        };
+      });
+      const nextPayload: JobLaundryChecklist = {
+        ...prev,
+        items: nextItems,
+        updatedAt: new Date().toISOString(),
+      };
+      settingsStore
+        .updateSetting(getChecklistSettingKey(job.id), JSON.stringify(nextPayload))
+        .catch(() => {});
+      return nextPayload;
+    });
+  };
+
+  const handleToggleRowChecked = (rowId: string) => {
+    if (!activeCheckDept) return;
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        if (it.id !== rowId) return it;
+        const targetVal = !isRowCheckedForDept(it, activeCheckDept);
+        const pieces = getPieceDetailsForRow(it).map((p) =>
+          activeCheckDept === "washer"
+            ? { ...p, washerChecked: targetVal }
+            : activeCheckDept === "ironer"
+            ? { ...p, ironerChecked: targetVal }
+            : { ...p, packerChecked: targetVal }
+        );
+        return {
+          ...it,
+          pieceDetails: pieces,
+          ...(activeCheckDept === "washer"
+            ? { washerChecked: targetVal }
+            : activeCheckDept === "ironer"
+            ? { ironerChecked: targetVal }
+            : { packerChecked: targetVal }),
+        };
+      });
+      const nextPayload: JobLaundryChecklist = {
+        ...prev,
+        items: nextItems,
+        updatedAt: new Date().toISOString(),
+      };
+      settingsStore
+        .updateSetting(getChecklistSettingKey(job.id), JSON.stringify(nextPayload))
+        .catch(() => {});
+      return nextPayload;
+    });
+  };
+
+  const handleToggleAllChecked = () => {
+    if (!activeCheckDept) return;
+    const targetVal = !allPiecesChecked;
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        const pieces = getPieceDetailsForRow(it).map((p) =>
+          activeCheckDept === "washer"
+            ? { ...p, washerChecked: targetVal }
+            : activeCheckDept === "ironer"
+            ? { ...p, ironerChecked: targetVal }
+            : { ...p, packerChecked: targetVal }
+        );
+        return {
+          ...it,
+          pieceDetails: pieces,
+          ...(activeCheckDept === "washer"
+            ? { washerChecked: targetVal }
+            : activeCheckDept === "ironer"
+            ? { ironerChecked: targetVal }
+            : { packerChecked: targetVal }),
+        };
+      });
+      const nextPayload: JobLaundryChecklist = {
+        ...prev,
+        items: nextItems,
+        updatedAt: new Date().toISOString(),
+      };
+      settingsStore
+        .updateSetting(getChecklistSettingKey(job.id), JSON.stringify(nextPayload))
+        .catch(() => {});
+      return nextPayload;
+    });
+  };
+
+  const updateRowPieceDetail = (
+    rowId: string,
+    pieceIdx: number,
+    patch: Partial<ChecklistPieceDetail>
+  ) => {
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        if (it.id !== rowId) return it;
+        const details = getPieceDetailsForRow(it).map((p, idx) =>
+          idx === pieceIdx ? { ...p, ...patch } : p
+        );
+        if (it.checkerQty <= 1) {
+          return {
+            ...it,
+            brand: details[0]?.brand || "",
+            color: details[0]?.color || "",
+            note: details[0]?.note || "",
+            photos: details[0]?.photos || [],
+            pieceDetails: details,
+          };
+        }
+        return {
+          ...it,
+          brand: "",
+          color: "",
+          note: "",
+          photos: [],
+          pieceDetails: details,
+        };
+      });
+      return {
+        ...prev,
+        requiresIroning: computeRequiresIroningFromItems(nextItems),
+        items: nextItems,
+      };
+    });
+  };
+
+  const handleUploadDefectPhotos = async (
+    rowId: string,
+    pieceIdx: number,
+    files: FileList | null
+  ) => {
+    if (!files || files.length === 0 || !job) return;
+    const key = `${rowId}:${pieceIdx}`;
+    setUploadingPhotoKey(key);
+    try {
+      // Compress all selected photos in parallel to fast digital size (~40-70 KB, 900px max)
+      const compressedList = await Promise.all(
+        Array.from(files).map((rawFile, idx) =>
+          compressRiderImage(rawFile, {
+            maxDimension: 900,
+            quality: 0.65,
+            fileName: `defect-${job.id}-${pieceIdx + 1}-${Date.now()}-${idx}`,
+          })
+        )
+      );
+
+      // Show instant optimistic thumbnails immediately
+      const tempUrls = compressedList.map((c) => c.previewUrl);
+      setDraftChecklist((prev) => {
+        if (!prev) return prev;
+        const nextItems = prev.items.map((it) => {
+          if (it.id !== rowId) return it;
+          const details = getPieceDetailsForRow(it).map((p, idx) =>
+            idx === pieceIdx
+              ? { ...p, photos: [...(p.photos || []), ...tempUrls] }
+              : p
+          );
+          return {
+            ...it,
+            ...(it.checkerQty <= 1 ? { photos: details[0]?.photos || [] } : {}),
+            pieceDetails: details,
+          };
+        });
+        return { ...prev, items: nextItems };
+      });
+
+      // Upload all compressed photos in parallel and swap temp blob URLs with final URLs
+      const results = await Promise.all(
+        compressedList.map(async (c) => {
+          try {
+            const { url } = await uploadRiderPhotoWithFallback({
+              file: c.file,
+              jobId: job.id,
+              subType: "attachments_defect",
+            });
+            return { tempUrl: c.previewUrl, finalUrl: url || null };
+          } catch {
+            return { tempUrl: c.previewUrl, finalUrl: null };
+          }
+        })
+      );
+
+      const urlMap = new Map<string, string | null>();
+      let successCount = 0;
+      for (const r of results) {
+        urlMap.set(r.tempUrl, r.finalUrl);
+        if (r.finalUrl) successCount++;
+      }
+
+      setDraftChecklist((prev) => {
+        if (!prev) return prev;
+        const nextItems = prev.items.map((it) => {
+          if (it.id !== rowId) return it;
+          const details = getPieceDetailsForRow(it).map((p, idx) => {
+            if (idx !== pieceIdx) return p;
+            const replaced = (p.photos || [])
+              .map((u) => (urlMap.has(u) ? urlMap.get(u) : u))
+              .filter((u): u is string => Boolean(u));
+            return { ...p, photos: replaced };
+          });
+          return {
+            ...it,
+            ...(it.checkerQty <= 1 ? { photos: details[0]?.photos || [] } : {}),
+            pieceDetails: details,
+          };
+        });
+        return { ...prev, items: nextItems };
+      });
+
+      // Release temporary blob URLs
+      for (const tempUrl of tempUrls) {
+        if (tempUrl.startsWith("blob:")) {
+          try {
+            URL.revokeObjectURL(tempUrl);
+          } catch {}
+        }
+      }
+
+      if (successCount > 0) {
+        toast.success(
+          successCount === 1
+            ? "Defect photo attached!"
+            : `${successCount} defect photos attached!`
+        );
+      } else {
+        toast.error("Failed to upload defect photo");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to upload defect photo");
+    } finally {
+      setUploadingPhotoKey(null);
+    }
+  };
+
+  const handleRemoveDefectPhoto = (
+    rowId: string,
+    pieceIdx: number,
+    photoUrl: string
+  ) => {
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        if (it.id !== rowId) return it;
+        const details = getPieceDetailsForRow(it).map((p, idx) =>
+          idx === pieceIdx
+            ? { ...p, photos: (p.photos || []).filter((u) => u !== photoUrl) }
+            : p
+        );
+        return {
+          ...it,
+          ...(it.checkerQty <= 1 ? { photos: details[0]?.photos || [] } : {}),
+          pieceDetails: details,
+        };
+      });
+      return { ...prev, items: nextItems };
+    });
+  };
+
+  const applyPieceDetailToAll = (rowId: string, source: ChecklistPieceDetail) => {
+    setDraftChecklist((prev) => {
+      if (!prev) return prev;
+      const nextItems = prev.items.map((it) => {
+        if (it.id !== rowId) return it;
+        const qty = Math.max(1, Number(it.checkerQty) || 1);
+        const details = Array.from({ length: qty }, () => ({
+          brand: source.brand || "",
+          color: source.color || "",
+          note: source.note || "",
+        }));
+        return {
+          ...it,
+          brand: qty === 1 ? source.brand || "" : "",
+          color: qty === 1 ? source.color || "" : "",
+          note: qty === 1 ? source.note || "" : "",
+          pieceDetails: details,
+        };
+      });
+      return {
+        ...prev,
+        items: nextItems,
+      };
+    });
+    if (source.brand?.trim()) ensureBrandsSavedInDb([source.brand]);
+    toast.success("Applied brand/colour to all pieces in this line");
+  };
+
   const computeRequiresIroningFromItems = (items: ChecklistGarmentLine[]) =>
     items.some((it) => {
       const t = it.treatment || defaultJobTreatment;
-      return t === "wash_iron" || t === "iron_only" || t === "dry_clean";
+      return t === "wash_iron" || t === "wash_iron_hang" || t === "iron_only" || t === "dry_clean";
     });
 
   const handleTapPresetGarment = (preset: PresetGarment) => {
@@ -804,29 +1432,57 @@ export function LaundryChecklistWorkspace({
     });
   };
 
-  const handleAddCustomGarment = () => {
+  const handleAddCustomGarment = async () => {
     const trimmed = customItemName.trim();
     if (!trimmed) return;
-    setDraftChecklist((prev) => {
-      if (!prev) return prev;
-      const nextItems: ChecklistGarmentLine[] = [
-        ...prev.items,
-        {
-          id: `custom_${Date.now()}`,
-          garmentKey: "custom",
-          name: trimmed,
-          nameTh: trimmed,
-          treatment: activeTreatment,
-          checkerQty: 1,
-        },
-      ];
-      return {
-        ...prev,
-        requiresIroning: computeRequiresIroningFromItems(nextItems),
-        items: nextItems,
+
+    const existingPreset = allPresetGarments.find(
+      (g) =>
+        g.name.toLowerCase() === trimmed.toLowerCase() ||
+        g.nameTh.toLowerCase() === trimmed.toLowerCase()
+    );
+    const garmentKey =
+      existingPreset?.key ||
+      `custom_${trimmed.toLowerCase().replace(/[^a-z0-9ก-๙]+/g, "_").replace(/^_|_$/g, "") || Date.now()}`;
+
+    if (existingPreset) {
+      handleTapPresetGarment(existingPreset);
+    } else {
+      const newPreset: PresetGarment = {
+        key: garmentKey,
+        name: trimmed,
+        nameTh: trimmed,
+        visualHint: trimmed.toUpperCase(),
+        group: "other",
       };
-    });
+      handleTapPresetGarment(newPreset);
+      // Auto-save custom garment to system database so it appears as a reusable preset
+      const nextCustomGarments = [...customGarments, newPreset];
+      try {
+        await settingsStore.updateSetting(
+          CUSTOM_GARMENTS_SETTING_KEY,
+          JSON.stringify(nextCustomGarments)
+        );
+        toast.success(`Saved "${trimmed}" to system garment list!`);
+      } catch {
+        // Non-blocking; still added to current order
+      }
+    }
     setCustomItemName("");
+  };
+
+  const handleDeleteCustomGarment = async (e: React.MouseEvent, presetKey: string) => {
+    e.stopPropagation();
+    const nextCustomGarments = customGarments.filter((g) => g.key !== presetKey);
+    try {
+      await settingsStore.updateSetting(
+        CUSTOM_GARMENTS_SETTING_KEY,
+        JSON.stringify(nextCustomGarments)
+      );
+      toast.success("Removed custom garment from system presets");
+    } catch {
+      toast.error("Failed to remove custom garment");
+    }
   };
 
   const handleImportInvoiceItems = () => {
@@ -849,15 +1505,8 @@ export function LaundryChecklistWorkspace({
       if (!prev) return prev;
       const nextItems = [...prev.items];
       for (const inv of pieceItems) {
-        const upperName = `${inv.name || ""} ${inv.nameEn || ""}`.toUpperCase();
         const inferredTreatment: GarmentTreatment =
-          upperName.includes("DRY") || upperName.includes("ซักแห้ง")
-            ? "dry_clean"
-            : upperName.includes("IRON") && !upperName.includes("WASH")
-            ? "iron_only"
-            : upperName.includes("IRON") || upperName.includes("HANGER")
-            ? "wash_iron"
-            : activeTreatment;
+          classifyTextToTreatment(`${inv.name || ""} ${inv.nameEn || ""}`) || activeTreatment;
 
         const existingIdx = nextItems.findIndex(
           (x) =>
@@ -1007,7 +1656,17 @@ export function LaundryChecklistWorkspace({
       ...it,
       treatment: it.treatment || defaultJobTreatment,
       washerQty: it.checkerQty,
-      ...(routeDirectToIroning ? { ironerQty: it.checkerQty } : {}),
+      washerChecked: false,
+      ...(routeDirectToIroning ? { ironerQty: it.checkerQty, ironerChecked: false } : {}),
+      ...(Array.isArray(it.pieceDetails)
+        ? {
+            pieceDetails: it.pieceDetails.map((p) => ({
+              ...p,
+              washerChecked: false,
+              ...(routeDirectToIroning ? { ironerChecked: false } : {}),
+            })),
+          }
+        : {}),
     }));
     const completedCheckerAssignee: DepartmentAssignment = {
       ...buildCurrentAssignee(true),
@@ -1151,8 +1810,22 @@ export function LaundryChecklistWorkspace({
     const nextStage: ChecklistStage = sendToIroning ? "ironing_verify" : "packing_verify";
     const nextItems = draftChecklist.items.map((it) =>
       sendToIroning
-        ? { ...it, ironerQty: it.checkerQty }
-        : { ...it, packerQty: it.checkerQty }
+        ? {
+            ...it,
+            ironerQty: it.checkerQty,
+            ironerChecked: false,
+            ...(Array.isArray(it.pieceDetails)
+              ? { pieceDetails: it.pieceDetails.map((p) => ({ ...p, ironerChecked: false })) }
+              : {}),
+          }
+        : {
+            ...it,
+            packerQty: it.checkerQty,
+            packerChecked: false,
+            ...(Array.isArray(it.pieceDetails)
+              ? { pieceDetails: it.pieceDetails.map((p) => ({ ...p, packerChecked: false })) }
+              : {}),
+          }
     );
     const completedWasherAssignee: DepartmentAssignment = {
       ...buildCurrentAssignee(true),
@@ -1228,6 +1901,10 @@ export function LaundryChecklistWorkspace({
     const nextItems = draftChecklist.items.map((it) => ({
       ...it,
       packerQty: it.checkerQty,
+      packerChecked: false,
+      ...(Array.isArray(it.pieceDetails)
+        ? { pieceDetails: it.pieceDetails.map((p) => ({ ...p, packerChecked: false })) }
+        : {}),
     }));
     const completedIronerAssignee: DepartmentAssignment = {
       ...buildCurrentAssignee(true),
@@ -1296,9 +1973,445 @@ export function LaundryChecklistWorkspace({
   };
 
   const stageMeta = getStageMeta(draftChecklist.stage);
-  const filteredPresets = PRESET_GARMENTS.filter(
+  const customGarmentKeys = new Set(customGarments.map((g) => g.key));
+  const filteredPresets = allPresetGarments.filter(
     (g) => selectedGroup === "all" || g.group === selectedGroup
   );
+  const visibleChecklistItems =
+    activeCheckDept && onlyUnchecked
+      ? draftChecklist.items.filter((it) => !isRowCheckedForDept(it, activeCheckDept))
+      : draftChecklist.items;
+
+  const handlePrintChecklistPdf = () => {
+    if (!job || !draftChecklist) return;
+    const esc = (s: unknown) =>
+      String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const billDisplay = job.billNo || formatJobDisplayId(job.id);
+    const printedAt = new Date().toLocaleString("en-GB", {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    const routeText = allAreIronOnly
+      ? "Direct to Ironing Dept → Back to Checker"
+      : anyNeedsIroning
+      ? `Washing → Ironing (${ironOrDryCleanPieces} pcs) → Back to Checker`
+      : "Wash Only → Back to Checker for Delivery Prep";
+
+    const deptBoxes = [
+      { title: "1. Checker Dept", a: draftChecklist.departmentAssignees?.checker },
+      { title: "2. Washing Dept", a: draftChecklist.departmentAssignees?.washing },
+      {
+        title: "3. Ironing Dept",
+        a: draftChecklist.departmentAssignees?.ironing,
+        skipped: !anyNeedsIroning,
+      },
+      { title: "4. Back to Checker", a: draftChecklist.departmentAssignees?.delivery_prep },
+    ]
+      .map((d) => {
+        const timeStr = d.a?.startedAt
+          ? new Date(d.a.startedAt).toLocaleTimeString("en-GB", {
+              hour: "2-digit",
+              minute: "2-digit",
+            })
+          : "";
+        return `
+          <div class="dept-box ${d.skipped ? "skipped" : ""}">
+            <div class="dept-title">${esc(d.title)}</div>
+            <div class="dept-staff">${
+              d.skipped
+                ? "Skipped (No Iron)"
+                : d.a?.staffName
+                ? `${esc(d.a.staffName)}${timeStr ? ` • ${esc(timeStr)}` : ""}`
+                : "Sign: ________________"
+            }</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const treatmentPills = TREATMENT_OPTIONS.map((opt) => {
+      const cnt = treatmentSummary[opt.id] || 0;
+      if (cnt <= 0) return "";
+      return `<span class="pill">${esc(opt.icon)} ${esc(opt.label)} (${esc(opt.labelTh)}): <strong>${cnt} pcs</strong></span>`;
+    }).join("");
+
+    const itemRowsHtml =
+      draftChecklist.items.length === 0
+        ? `<div class="empty">No laundry items recorded yet.</div>`
+        : draftChecklist.items
+            .map((row, rIdx) => {
+              const tMeta = getTreatmentMeta(row.treatment || defaultJobTreatment);
+              const pieces = getPieceDetailsForRow(row);
+              const pieceHtml = pieces
+                .map((p, pIdx) => {
+                  const wChk = isPieceCheckedForDept(p, row, "washer");
+                  const iChk = isPieceCheckedForDept(p, row, "ironer");
+                  const pChk = isPieceCheckedForDept(p, row, "packer");
+                  const detailParts = [
+                    p.brand ? `<strong>Brand:</strong> ${esc(p.brand)}` : "",
+                    p.color ? `<strong>Colour:</strong> ${esc(p.color)}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" &nbsp;|&nbsp; ");
+                  const photosHtml =
+                    p.photos && p.photos.length > 0
+                      ? `<div class="photo-row">${p.photos
+                          .map(
+                            (url, i) =>
+                              `<img src="${esc(url)}" alt="Defect ${i + 1}" class="defect-thumb" />`
+                          )
+                          .join("")}</div>`
+                      : "";
+                  return `
+                    <tr class="piece-row">
+                      <td class="piece-num">#${pIdx + 1}</td>
+                      <td class="piece-info">
+                        <div>${detailParts || '<span class="muted">Standard piece (no brand/colour tagged)</span>'}</div>
+                        ${photosHtml}
+                      </td>
+                      <td class="chk-cell">${wChk ? "☑" : "☐"}</td>
+                      <td class="chk-cell">${anyNeedsIroning ? (iChk ? "☑" : "☐") : "—"}</td>
+                      <td class="chk-cell">${pChk ? "☑" : "☐"}</td>
+                    </tr>
+                  `;
+                })
+                .join("");
+
+              return `
+                <div class="item-card">
+                  <div class="item-header">
+                    <div class="item-title">
+                      <span class="item-index">${rIdx + 1}.</span>
+                      <strong>${esc(row.name)}</strong>
+                      ${row.nameTh && row.nameTh !== row.name ? `<span class="th">(${esc(row.nameTh)})</span>` : ""}
+                      <span class="mode-badge">${esc(tMeta.icon)} ${esc(tMeta.label)} (${esc(tMeta.labelTh)})</span>
+                    </div>
+                    <div class="item-qty">Qty: <strong>${row.checkerQty} pcs</strong></div>
+                  </div>
+                  <table class="piece-table">
+                    <thead>
+                      <tr>
+                        <th style="width:44px;">Pc</th>
+                        <th>Brand / Colour / Defect Photos</th>
+                        <th style="width:52px;text-align:center;">Wash</th>
+                        <th style="width:52px;text-align:center;">Iron</th>
+                        <th style="width:52px;text-align:center;">Final</th>
+                      </tr>
+                    </thead>
+                    <tbody>${pieceHtml}</tbody>
+                  </table>
+                </div>
+              `;
+            })
+            .join("");
+
+    const historyHtml =
+      draftChecklist.history.length > 0
+        ? `
+          <div class="section-title">Handoff & Verification Log</div>
+          <table class="log-table">
+            <thead>
+              <tr><th>Time</th><th>Department</th><th>Action</th><th>Staff</th><th>Pcs</th></tr>
+            </thead>
+            <tbody>
+              ${draftChecklist.history
+                .slice(0, 12)
+                .map(
+                  (h) => `
+                  <tr>
+                    <td>${esc(new Date(h.timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }))}</td>
+                    <td><strong>${esc(h.department)}</strong></td>
+                    <td>${esc(h.action)}${h.note ? `<div class="log-note">${esc(h.note)}</div>` : ""}</td>
+                    <td>${esc(h.actorName)}</td>
+                    <td style="text-align:right;">${h.totalPieces}</td>
+                  </tr>
+                `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        `
+        : "";
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Item Count Sheet — ${esc(billDisplay)}</title>
+  <style>
+    @page { size: A4; margin: 12mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Thai", sans-serif;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .no-print {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 10px 16px;
+      background: #f1f5f9;
+      border-bottom: 1px solid #cbd5e1;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .btn {
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #4f46e5;
+      color: #fff;
+      border-color: #4f46e5;
+    }
+    .sheet { padding: 16px; max-width: 820px; margin: 0 auto; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+      gap: 12px;
+    }
+    .brand { font-size: 18px; font-weight: 900; letter-spacing: -0.02em; }
+    .sub { font-size: 11.5px; color: #475569; margin-top: 2px; }
+    .bill-box { text-align: right; }
+    .bill-no {
+      display: inline-block;
+      font-size: 15px;
+      font-weight: 900;
+      background: #eef2ff;
+      color: #3730a3;
+      border: 1px solid #c7d2fe;
+      padding: 3px 10px;
+      border-radius: 6px;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+    }
+    .meta-label { font-size: 10px; text-transform: uppercase; font-weight: 800; color: #64748b; }
+    .meta-val { font-size: 12.5px; font-weight: 800; color: #0f172a; }
+    .dept-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .dept-box {
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 6px 8px;
+      background: #fff;
+    }
+    .dept-box.skipped { background: #f1f5f9; opacity: 0.65; }
+    .dept-title { font-size: 10.5px; font-weight: 900; color: #334155; }
+    .dept-staff { font-size: 11px; color: #0f172a; margin-top: 3px; font-weight: 600; }
+    .summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .pill {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+    }
+    .route-pill {
+      margin-left: auto;
+      font-weight: 700;
+      background: #eef2ff;
+      color: #3730a3;
+      border-color: #c7d2fe;
+    }
+    .item-card {
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      margin-bottom: 10px;
+      overflow: hidden;
+      break-inside: avoid;
+    }
+    .item-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 10px;
+      background: #f8fafc;
+      border-bottom: 1px solid #e2e8f0;
+      gap: 8px;
+    }
+    .item-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+    .item-index { color: #4f46e5; font-weight: 900; }
+    .th { color: #64748b; font-size: 11.5px; }
+    .mode-badge {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #e0e7ff;
+      color: #3730a3;
+    }
+    .item-qty { font-size: 12.5px; white-space: nowrap; }
+    .piece-table, .log-table { width: 100%; border-collapse: collapse; }
+    .piece-table th, .log-table th {
+      text-align: left;
+      font-size: 10px;
+      text-transform: uppercase;
+      color: #64748b;
+      background: #fff;
+      padding: 4px 8px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .piece-table td, .log-table td {
+      padding: 5px 8px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: top;
+      font-size: 11.5px;
+    }
+    .piece-num { font-weight: 900; color: #4f46e5; }
+    .chk-cell { text-align: center; font-size: 15px; line-height: 1; }
+    .muted { color: #94a3b8; font-style: italic; }
+    .photo-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+    .defect-thumb {
+      width: 68px;
+      height: 68px;
+      object-fit: cover;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+    }
+    .section-title {
+      font-size: 11.5px;
+      font-weight: 900;
+      text-transform: uppercase;
+      color: #334155;
+      margin: 14px 0 6px;
+    }
+    .log-note { font-size: 10.5px; color: #b91c1c; }
+    .sig-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 24px;
+      margin-top: 22px;
+      padding-top: 12px;
+      border-top: 1px dashed #cbd5e1;
+      break-inside: avoid;
+    }
+    .sig-line { margin-top: 26px; border-top: 1px solid #475569; padding-top: 4px; font-size: 11px; color: #475569; }
+    .empty { text-align: center; padding: 24px; color: #94a3b8; }
+    @media print {
+      .no-print { display: none !important; }
+      .sheet { padding: 0; max-width: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="no-print">
+    <button class="btn" onclick="window.close()">Close</button>
+    <button class="btn btn-primary" onclick="window.print()">🖨️ Print / Save as PDF</button>
+  </div>
+  <div class="sheet">
+    <div class="header">
+      <div>
+        <div class="brand">That Laundry Shop — Item Count &amp; Department Handoff</div>
+        <div class="sub">ใบตรวจนับผ้าและส่งต่อแผนก • Printed: ${esc(printedAt)}</div>
+      </div>
+      <div class="bill-box">
+        <div class="bill-no">${esc(billDisplay)}</div>
+        <div class="sub">${esc(stageMeta.labelTh)}</div>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div>
+        <div class="meta-label">Customer</div>
+        <div class="meta-val">${esc(job.customerName || "Walk-in")}</div>
+      </div>
+      <div>
+        <div class="meta-label">Phone</div>
+        <div class="meta-val">${esc(job.customerPhone || "—")}</div>
+      </div>
+      <div>
+        <div class="meta-label">Weight</div>
+        <div class="meta-val">${job.weight ? `${esc(job.weight)} kg` : "—"}</div>
+      </div>
+      <div>
+        <div class="meta-label">Total Counted</div>
+        <div class="meta-val">${draftChecklist.items.length} lines • ${totalCheckerPieces} pcs</div>
+      </div>
+    </div>
+
+    <div class="dept-grid">${deptBoxes}</div>
+
+    <div class="summary-bar">
+      ${treatmentPills}
+      <span class="pill route-pill">${esc(routeText)}</span>
+    </div>
+
+    ${itemRowsHtml}
+    ${historyHtml}
+
+    <div class="sig-row">
+      <div>
+        <div class="meta-label">Checker Verification (ผู้ตรวจนับ)</div>
+        <div class="sig-line">Signature / Date</div>
+      </div>
+      <div>
+        <div class="meta-label">Final QC &amp; Delivery Prep (ตรวจนับก่อนส่ง)</div>
+        <div class="sig-line">Signature / Date</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const printWin = window.open("", "_blank", "width=960,height=900");
+    if (!printWin) {
+      toast.error("Please allow pop-ups to open the Print / PDF view.");
+      return;
+    }
+    printWin.document.open();
+    printWin.document.write(html);
+    printWin.document.close();
+    printWin.focus();
+    setTimeout(() => {
+      try {
+        printWin.print();
+      } catch {}
+    }, 450);
+  };
 
   return (
     <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden bg-slate-50">
@@ -1321,13 +2434,13 @@ export function LaundryChecklistWorkspace({
               <ClipboardCheck size={20} />
             </div>
             <div>
-              <h2 className="text-base font-black text-slate-900 flex flex-wrap items-center gap-2">
-                <span>Laundry Item Count & Department Handoff</span>
-                <span className="text-xs font-extrabold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+              <h2 className="text-base sm:text-lg font-black text-slate-900 flex flex-wrap items-center gap-2">
+                <span>Laundry Item Count &amp; Department Handoff</span>
+                <span className="text-xs sm:text-sm font-extrabold px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
                   {job.billNo || formatJobDisplayId(job.id)}
                 </span>
               </h2>
-              <p className="text-xs text-slate-500 font-medium">
+              <p className="text-xs sm:text-sm text-slate-500 font-medium">
                 Customer: <strong className="text-slate-800">{job.customerName || "Walk-in"}</strong>
                 {job.weight ? ` • Weight: ${job.weight} kg` : ""}
                 {" • "}Total Counted:{" "}
@@ -1336,18 +2449,29 @@ export function LaundryChecklistWorkspace({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className={`text-xs font-bold px-3 py-1 rounded-full border ${stageMeta.badgeClass}`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`text-xs sm:text-[13px] font-bold px-3 py-1 rounded-full border ${stageMeta.badgeClass}`}>
               {stageMeta.labelTh}
             </span>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setShowHistory((v) => !v)}
-              className="h-8 text-xs font-bold gap-1.5"
+              onClick={handlePrintChecklistPdf}
+              className="h-9 text-xs sm:text-[13px] font-bold gap-1.5 border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+              title="Open Print / Save as PDF layout with full item & photo details"
             >
-              <History size={14} />
+              <Printer size={15} />
+              <span>Print / PDF</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setShowHistory((v) => !v)}
+              className="h-9 text-xs sm:text-[13px] font-bold gap-1.5"
+            >
+              <History size={15} />
               <span>Log ({draftChecklist.history.length})</span>
             </Button>
             {!isStandalonePage && (
@@ -1355,10 +2479,10 @@ export function LaundryChecklistWorkspace({
                 href={`/item-check?jobId=${encodeURIComponent(job.id)}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-bold transition-colors"
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs sm:text-[13px] font-bold transition-colors"
                 title="Open Standalone APK Page (/item-check)"
               >
-                <ExternalLink size={13} />
+                <ExternalLink size={14} />
                 <span className="hidden sm:inline">APK Page</span>
               </a>
             )}
@@ -1508,640 +2632,1280 @@ export function LaundryChecklistWorkspace({
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {/* Discrepancy Alert Banner if Returned to Checker */}
-          {draftChecklist.discrepancyAlert && (
-            <div className="p-3.5 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-950 flex items-start justify-between gap-3 shadow-xs">
-              <div className="flex items-start gap-2.5">
-                <AlertTriangle className="text-rose-600 shrink-0 mt-0.5" size={20} />
-                <div>
-                  <p className="text-xs font-black uppercase tracking-wide text-rose-700">
-                    ⚠️ Returned to Checker for Recount ({draftChecklist.discrepancyAlert.department.toUpperCase()} DEPT)
-                  </p>
-                  <p className="text-xs font-bold mt-0.5">{draftChecklist.discrepancyAlert.reason}</p>
-                  <p className="text-[11px] text-rose-700 mt-0.5">
-                    Expected: <strong>{draftChecklist.discrepancyAlert.expectedTotal} pcs</strong> • Counted by{" "}
-                    {draftChecklist.discrepancyAlert.reportedBy}:{" "}
-                    <strong>{draftChecklist.discrepancyAlert.countedTotal} pcs</strong>
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* History Log Drawer (Collapsible) */}
-          {showHistory && (
-            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
-              <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                <History size={14} className="text-indigo-600" />
-                <span>Department Handoff & Verification Log</span>
-              </p>
-              {draftChecklist.history.length === 0 ? (
-                <p className="text-xs text-slate-400 italic">No handoff events recorded yet.</p>
-              ) : (
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                  {draftChecklist.history.map((h) => (
-                    <div
-                      key={h.id}
-                      className="text-xs flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100"
-                    >
-                      <div>
-                        <span className="font-bold text-indigo-700">[{h.department}]</span>{" "}
-                        <span className="font-semibold text-slate-800">{h.action}</span>
-                        {h.note && <p className="text-[11px] text-rose-600 font-medium">Note: {h.note}</p>}
-                      </div>
-                      <div className="text-[11px] text-slate-500 font-medium">
-                        {h.totalPieces} pcs • by {h.actorName} •{" "}
-                        {new Date(h.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                      </div>
+        {/* Main Workspace Body — Split-Pane on Desktop for Checker, Full Spacious List for Departments */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden p-3.5 gap-3">
+          {/* Top Alert / History / Stage 4 Banners (non-shrinking) */}
+          {(draftChecklist.discrepancyAlert || showHistory || draftChecklist.stage === "packing_verify") && (
+            <div className="shrink-0 space-y-2.5">
+              {/* Discrepancy Alert Banner if Returned to Checker */}
+              {draftChecklist.discrepancyAlert && (
+                <div className="p-3 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-950 flex items-start justify-between gap-3 shadow-xs">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="text-rose-600 shrink-0 mt-0.5" size={18} />
+                    <div>
+                      <p className="text-xs font-black uppercase tracking-wide text-rose-700">
+                        ⚠️ Returned to Checker for Recount ({draftChecklist.discrepancyAlert.department.toUpperCase()} DEPT)
+                      </p>
+                      <p className="text-xs font-bold mt-0.5">{draftChecklist.discrepancyAlert.reason}</p>
+                      <p className="text-[11px] text-rose-700 mt-0.5">
+                        Expected: <strong>{draftChecklist.discrepancyAlert.expectedTotal} pcs</strong> • Counted by{" "}
+                        {draftChecklist.discrepancyAlert.reportedBy}:{" "}
+                        <strong>{draftChecklist.discrepancyAlert.countedTotal} pcs</strong>
+                      </p>
                     </div>
-                  ))}
+                  </div>
+                </div>
+              )}
+
+              {/* History Log Drawer (Collapsible) */}
+              {showHistory && (
+                <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                  <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                    <History size={14} className="text-indigo-600" />
+                    <span>Department Handoff & Verification Log</span>
+                  </p>
+                  {draftChecklist.history.length === 0 ? (
+                    <p className="text-xs text-slate-400 italic">No handoff events recorded yet.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                      {draftChecklist.history.map((h) => (
+                        <div
+                          key={h.id}
+                          className="text-xs flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100"
+                        >
+                          <div>
+                            <span className="font-bold text-indigo-700">[{h.department}]</span>{" "}
+                            <span className="font-semibold text-slate-800">{h.action}</span>
+                            {h.note && <p className="text-[11px] text-rose-600 font-medium">Note: {h.note}</p>}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-medium">
+                            {h.totalPieces} pcs • by {h.actorName} •{" "}
+                            {new Date(h.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Stage 4 Banner: Returned to Checker for Final Consolidation & Delivery Prep */}
+              {draftChecklist.stage === "packing_verify" && (
+                <div className="p-3 rounded-xl bg-teal-50 border-2 border-teal-300 text-teal-950 flex items-start justify-between gap-3 shadow-xs">
+                  <div className="flex items-start gap-2.5">
+                    <PackageCheck className="text-teal-700 shrink-0 mt-0.5" size={18} />
+                    <div>
+                      <p className="text-xs font-black uppercase tracking-wide text-teal-800">
+                        🔄 Step 4: Returned to Checker — Prepare Order for Delivery (ผ้าทุกแผนกเสร็จแล้ว • ส่งกลับ Checker เตรียมส่งไรเดอร์)
+                      </p>
+                      <p className="text-xs font-semibold text-teal-900 mt-0.5">
+                        Tick off each garment below as you verify the final count, pack the order, and mark it ready for the Delivery Rider.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
           )}
 
-          {/* Quick-Tap Garment Buttons (Shown during Checker stage or when adding items) */}
-          {isCheckerEditable && (
-            <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3 shadow-2xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h4 className="text-xs font-black uppercase tracking-wider text-slate-700">
-                    Step 1: Select Service Mode & Tap Garments to Count (เลือกประเภทบริการแล้วกดนับชิ้นผ้า)
-                  </h4>
-                  <p className="text-[11px] text-slate-500">
-                    Select how the items should be processed below, then tap garments. You can also change treatment per item row.
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleImportInvoiceItems}
-                  className="h-7 text-[11px] font-bold gap-1 border-indigo-200 text-indigo-700 bg-indigo-50/60 hover:bg-indigo-100"
-                >
-                  <Sparkles size={12} />
-                  <span>Import Piece Items from Invoice</span>
-                </Button>
-              </div>
+          {/* Split-Pane Grid (Checker) or Full-Height Container (Departments) */}
+          <div
+            className={
+              isCheckerEditable
+                ? "flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 gap-3.5 lg:overflow-hidden"
+                : "flex-1 min-h-0 flex flex-col overflow-hidden"
+            }
+          >
+            {/* LEFT PANE: Quick-Tap Garment Buttons (Shown during Checker stage) */}
+            {isCheckerEditable && (
+              <div className="lg:col-span-7 flex flex-col min-h-0 bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
+                {/* Pinned Picker Header & Mode Selector */}
+                <div className="p-3 border-b border-slate-100 space-y-2.5 shrink-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
+                        Step 1: Select Service Mode & Tap Garments (เลือกประเภทบริการแล้วกดนับ)
+                      </h4>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleImportInvoiceItems}
+                      className="h-7 text-[11px] font-bold gap-1 border-indigo-200 text-indigo-700 bg-indigo-50/60 hover:bg-indigo-100"
+                    >
+                      <Sparkles size={12} />
+                      <span>Import Piece Items from Invoice</span>
+                    </Button>
+                  </div>
 
-              {/* Active Service Treatment Mode Selector */}
-              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/90 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500">
-                    Active Service Mode for Next Taps (โหมดบริการสำหรับรายการที่กดนับ):
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {TREATMENT_OPTIONS.map((opt) => {
-                    const isActive = activeTreatment === opt.id;
-                    const countInMode = treatmentSummary[opt.id] || 0;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setActiveTreatment(opt.id)}
-                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
-                          isActive
-                            ? opt.activeBtnClass
-                            : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-base leading-none">{opt.icon}</span>
-                          <div className="min-w-0">
-                            <p className="text-xs font-black leading-tight truncate">{opt.label}</p>
-                            <p
-                              className={`text-[10px] font-semibold truncate ${
-                                isActive ? "text-white/85" : "text-slate-500"
-                              }`}
-                            >
-                              {opt.labelTh}
-                            </p>
-                          </div>
-                        </div>
-                        {countInMode > 0 && (
-                          <span
-                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-black shrink-0 ${
-                              isActive ? "bg-white/25 text-white" : "bg-slate-100 text-slate-700"
+                  {/* Smart Order Service Detection Banner */}
+                  {orderedTreatments.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-50/70 border border-indigo-200/80 text-[11px]">
+                      <span className="font-extrabold text-indigo-800">Order Services Detected:</span>
+                      {orderedTreatments.map((tId) => {
+                        const meta = getTreatmentMeta(tId);
+                        const isSelected = activeTreatment === tId;
+                        return (
+                          <button
+                            key={tId}
+                            type="button"
+                            onClick={() => setActiveTreatment(tId)}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-black border transition-all cursor-pointer ${
+                              isSelected
+                                ? meta.activeBtnClass
+                                : `${meta.badgeClass} hover:opacity-85`
                             }`}
                           >
-                            {countInMode}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                            <span>{meta.icon}</span>
+                            <span>{meta.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
-              {/* Category Filter Pills */}
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { id: "all", label: "All Items (ทั้งหมด)" },
-                  { id: "tops", label: "Tops / Shirts (เสื้อ)" },
-                  { id: "bottoms", label: "Bottoms / Pants (กางเกง/กระโปรง)" },
-                  { id: "innerwear", label: "Innerwear / Socks (ชุดชั้นใน/ถุงเท้า)" },
-                  { id: "bedding", label: "Towels & Bedding (ผ้าขนหนู/เครื่องนอน)" },
-                  { id: "other", label: "Accessories (อื่นๆ)" },
-                ].map((grp) => (
-                  <button
-                    key={grp.id}
-                    type="button"
-                    onClick={() => setSelectedGroup(grp.id as any)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                      selectedGroup === grp.id
-                        ? "bg-indigo-600 text-white shadow-2xs"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                    }`}
-                  >
-                    {grp.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Garment Visual Quick-Tap Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-[220px] overflow-y-auto pr-1">
-                {filteredPresets.map((preset) => {
-                  const totalForPreset = draftChecklist.items
-                    .filter((it) => it.garmentKey === preset.key)
-                    .reduce((s, it) => s + (it.checkerQty || 0), 0);
-                  return (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      onClick={() => handleTapPresetGarment(preset)}
-                      className={`relative flex items-center gap-2.5 p-2 rounded-xl border text-left transition-all cursor-pointer ${
-                        totalForPreset > 0
-                          ? "bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-500/20"
-                          : "bg-white border-slate-200 hover:border-indigo-300 hover:bg-slate-50"
-                      }`}
-                    >
-                      <ServiceItemVisual
-                        name={preset.visualHint}
-                        sizeClass="w-9 h-9"
-                        selected={totalForPreset > 0}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-extrabold text-slate-900 leading-tight truncate">
-                          {preset.name}
-                        </p>
-                        <p className="text-[10.5px] font-semibold text-slate-500 truncate">
-                          {preset.nameTh}
-                        </p>
-                      </div>
-                      {totalForPreset > 0 && (
-                        <span className="px-2 py-0.5 rounded-full text-xs font-black bg-indigo-600 text-white shrink-0">
-                          ×{totalForPreset}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Custom Garment Input */}
-              <div className="flex items-center gap-2 pt-1">
-                <Input
-                  value={customItemName}
-                  onChange={(e) => setCustomItemName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      handleAddCustomGarment();
-                    }
-                  }}
-                  placeholder="Other garment type (e.g., Curtain, Handkerchief, Baby Romper)..."
-                  className="h-8 text-xs bg-slate-50"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleAddCustomGarment}
-                  className="h-8 text-xs font-bold gap-1 shrink-0"
-                >
-                  <Plus size={14} />
-                  <span>Add Custom Item</span>
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {/* Stage 4 Banner: Returned to Checker for Final Consolidation & Delivery Prep */}
-          {draftChecklist.stage === "packing_verify" && (
-            <div className="p-3.5 rounded-xl bg-teal-50 border-2 border-teal-300 text-teal-950 flex items-start justify-between gap-3 shadow-xs">
-              <div className="flex items-start gap-2.5">
-                <PackageCheck className="text-teal-700 shrink-0 mt-0.5" size={20} />
-                <div>
-                  <p className="text-xs font-black uppercase tracking-wide text-teal-800">
-                    🔄 Step 4: Returned to Checker — Prepare Order for Delivery (ผ้าทุกแผนกเสร็จแล้ว • ส่งกลับ Checker เตรียมส่งไรเดอร์)
-                  </p>
-                  <p className="text-xs font-semibold text-teal-900 mt-0.5">
-                    All processing departments have finished. Checker: consolidate all garments (Wash, Iron, Dry Clean), verify the final piece count below, pack the order, and mark it ready for the Delivery Rider.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Item Checklist Table & Brand/Colour Tagging */}
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3 shadow-2xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
-                  Recorded Laundry Items ({draftChecklist.items.length} lines • {totalCheckerPieces} pieces)
-                </h4>
-                {/* Treatment Breakdown Summary Pills */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {TREATMENT_OPTIONS.map((opt) => {
-                    const cnt = treatmentSummary[opt.id] || 0;
-                    if (cnt <= 0) return null;
-                    return (
-                      <span
-                        key={opt.id}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-extrabold border ${opt.badgeClass}`}
-                      >
-                        <span>{opt.icon}</span>
-                        <span>
-                          {opt.label}: {cnt} pcs
-                        </span>
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700">
-                <Shirt size={13} className={anyNeedsIroning ? "text-indigo-600" : "text-slate-400"} />
-                <span>
-                  {allAreIronOnly
-                    ? "Auto-Route: Direct to Ironing Dept → Back to Checker"
-                    : anyNeedsIroning
-                    ? `Auto-Route: Wash → Ironing Dept (${ironOrDryCleanPieces} pcs) → Back to Checker`
-                    : "Auto-Route: Wash Only → Back to Checker for Delivery Prep"}
-                </span>
-              </div>
-            </div>
-
-            {draftChecklist.items.length === 0 ? (
-              <div className="py-8 text-center text-slate-400 text-xs font-medium">
-                No items counted yet. Tap the garment buttons above (e.g. Polo, Shorts, Bra) as you pour out the laundry bag.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {draftChecklist.items.map((row) => {
-                  const isExpanded = expandedRowId === row.id;
-                  const rowTreatment: GarmentTreatment = row.treatment || defaultJobTreatment;
-                  const tMeta = getTreatmentMeta(rowTreatment);
-                  const verifyQty =
-                    activeVerifyRole === "washer"
-                      ? row.washerQty ?? row.checkerQty
-                      : activeVerifyRole === "ironer"
-                      ? row.ironerQty ?? row.checkerQty
-                      : activeVerifyRole === "packer"
-                      ? row.packerQty ?? row.checkerQty
-                      : row.checkerQty;
-                  const rowMismatch = activeVerifyRole !== null && verifyQty !== row.checkerQty;
-
-                  const isWashingStage =
-                    draftChecklist.stage === "washing_verify" || draftChecklist.stage === "washing";
-                  const isIroningStage =
-                    draftChecklist.stage === "ironing_verify" || draftChecklist.stage === "ironing";
-
-                  return (
-                    <div
-                      key={row.id}
-                      className={`rounded-xl border transition-all ${
-                        rowMismatch
-                          ? "border-rose-400 bg-rose-50/50"
-                          : isIroningStage && rowTreatment === "wash_only"
-                          ? "border-slate-200 bg-slate-100/50 opacity-75"
-                          : "border-slate-200 bg-slate-50/60"
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 p-2.5">
-                        {/* Left: Icon + Name + Treatment + Brand/Colour badges */}
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          <ServiceItemVisual name={row.name} sizeClass="w-9 h-9" />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-sm font-black text-slate-900">{row.name}</span>
-                              {row.nameTh && row.nameTh !== row.name && (
-                                <span className="text-xs font-semibold text-slate-500">
-                                  ({row.nameTh})
-                                </span>
-                              )}
-
-                              {/* Treatment Badge / Selector */}
-                              {isCheckerEditable ? (
-                                <select
-                                  value={rowTreatment}
-                                  onChange={(e) =>
-                                    updateRowField(row.id, {
-                                      treatment: e.target.value as GarmentTreatment,
-                                    })
-                                  }
-                                  className={`text-[11px] font-extrabold px-2 py-0.5 rounded-full border cursor-pointer outline-none ${tMeta.badgeClass}`}
-                                  title="Change service treatment for this item"
-                                >
-                                  {TREATMENT_OPTIONS.map((opt) => (
-                                    <option key={opt.id} value={opt.id}>
-                                      {opt.icon} {opt.label} ({opt.labelTh})
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <span
-                                  className={`inline-flex items-center gap-1 text-[10.5px] font-extrabold px-2 py-0.5 rounded-full border ${tMeta.badgeClass}`}
-                                >
-                                  <span>{tMeta.icon}</span>
-                                  <span>
-                                    {tMeta.label} ({tMeta.labelTh})
-                                  </span>
-                                </span>
-                              )}
-
-                              {/* Department-Specific Safety Warnings */}
-                              {isWashingStage && rowTreatment === "dry_clean" && (
-                                <span className="text-[10.5px] font-black px-2 py-0.5 rounded-md bg-purple-600 text-white">
-                                  ⚠️ DRY CLEAN — ห้ามซักน้ำปกติ!
-                                </span>
-                              )}
-                              {isWashingStage && rowTreatment === "iron_only" && (
-                                <span className="text-[10.5px] font-black px-2 py-0.5 rounded-md bg-amber-500 text-white">
-                                  🔥 IRON ONLY — ข้ามขั้นตอนซัก
-                                </span>
-                              )}
-                              {isIroningStage && rowTreatment === "wash_only" && (
-                                <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-md bg-slate-200 text-slate-700">
-                                  🧺 Wash Only — ไม่ต้องรีด
-                                </span>
-                              )}
-
-                              {row.brand && (
-                                <Badge variant="secondary" className="text-[10.5px] font-bold bg-indigo-100 text-indigo-800 border-indigo-200">
-                                  🏷️ {row.brand}
-                                </Badge>
-                              )}
-                              {row.color && (
-                                <Badge variant="secondary" className="text-[10.5px] font-bold bg-white text-slate-800 border border-slate-300">
-                                  🎨 {row.color}
-                                </Badge>
-                              )}
-                              {row.note && (
-                                <Badge variant="outline" className="text-[10.5px] font-semibold text-amber-800 bg-amber-50 border-amber-200">
-                                  📝 {row.note}
-                                </Badge>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Right: Quantity Controls + Brand/Colour Toggle */}
-                        <div className="flex items-center gap-2">
-                          {/* Checker Qty Control */}
-                          {isCheckerEditable ? (
-                            <div className="flex items-center gap-1 bg-white px-1.5 py-1 rounded-lg border border-slate-200">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateRowField(row.id, { checkerQty: Math.max(0, row.checkerQty - 1) })
-                                }
-                                className="w-7 h-7 rounded-md bg-slate-100 hover:bg-slate-200 flex items-center justify-center font-black text-slate-700 cursor-pointer"
-                              >
-                                <Minus size={13} />
-                              </button>
-                              <input
-                                type="number"
-                                min={1}
-                                value={row.checkerQty}
-                                onChange={(e) =>
-                                  updateRowField(row.id, {
-                                    checkerQty: Math.max(1, parseInt(e.target.value, 10) || 1),
-                                  })
-                                }
-                                className="w-12 text-center font-black text-sm text-indigo-700 bg-transparent focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => updateRowField(row.id, { checkerQty: row.checkerQty + 1 })}
-                                className="w-7 h-7 rounded-md bg-indigo-50 hover:bg-indigo-100 flex items-center justify-center font-black text-indigo-700 cursor-pointer"
-                              >
-                                <Plus size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => updateRowField(row.id, { checkerQty: row.checkerQty + 5 })}
-                                className="px-1.5 h-7 rounded-md bg-indigo-100/80 hover:bg-indigo-200 text-[10px] font-black text-indigo-800 cursor-pointer"
-                                title="Add +5"
-                              >
-                                +5
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-700">
-                              Checker: <strong className="text-indigo-700 text-sm">×{row.checkerQty}</strong>
-                            </div>
-                          )}
-
-                          {/* Department Counter-Check Control (Washer / Ironer / Packer) */}
-                          {activeVerifyRole && (
-                            <div
-                              className={`flex items-center gap-1 px-2 py-1 rounded-lg border ${
-                                rowMismatch
-                                  ? "bg-rose-100 border-rose-400 text-rose-900"
-                                  : "bg-emerald-50 border-emerald-300 text-emerald-900"
+                  {/* Active Service Treatment Mode Selector — Flexible wrap so no label is ever cut off */}
+                  <div className="flex flex-wrap gap-2">
+                    {TREATMENT_OPTIONS.map((opt) => {
+                      const isActive = activeTreatment === opt.id;
+                      const isInOrder = orderedTreatments.includes(opt.id);
+                      const countInMode = treatmentSummary[opt.id] || 0;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setActiveTreatment(opt.id)}
+                          className={`relative flex-1 min-w-[140px] sm:min-w-[155px] flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            isActive
+                              ? opt.activeBtnClass
+                              : isInOrder
+                              ? "bg-indigo-50/50 text-slate-800 border-indigo-300 ring-1 ring-indigo-400/30 hover:bg-indigo-50"
+                              : "bg-slate-50/80 text-slate-700 border-slate-200 hover:bg-slate-100"
+                          }`}
+                        >
+                          {isInOrder && (
+                            <span
+                              className={`absolute -top-2 right-2 px-1.5 py-0 rounded-full text-[9.5px] font-black uppercase tracking-tight border ${
+                                isActive
+                                  ? "bg-white text-indigo-700 border-indigo-200 shadow-2xs"
+                                  : "bg-indigo-600 text-white border-indigo-600"
                               }`}
                             >
-                              <span className="text-[10px] font-bold uppercase mr-1">
-                                {activeVerifyRole === "washer"
-                                  ? "Wash Count:"
-                                  : activeVerifyRole === "ironer"
-                                  ? "Iron Count:"
-                                  : "Checker Final:"}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const nextVal = Math.max(0, verifyQty - 1);
-                                  if (activeVerifyRole === "washer") updateRowField(row.id, { washerQty: nextVal });
-                                  if (activeVerifyRole === "ironer") updateRowField(row.id, { ironerQty: nextVal });
-                                  if (activeVerifyRole === "packer") updateRowField(row.id, { packerQty: nextVal });
-                                }}
-                                className="w-6 h-6 rounded bg-white hover:bg-slate-100 flex items-center justify-center font-bold cursor-pointer"
-                              >
-                                <Minus size={12} />
-                              </button>
-                              <span className="w-8 text-center font-black text-sm">{verifyQty}</span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const nextVal = verifyQty + 1;
-                                  if (activeVerifyRole === "washer") updateRowField(row.id, { washerQty: nextVal });
-                                  if (activeVerifyRole === "ironer") updateRowField(row.id, { ironerQty: nextVal });
-                                  if (activeVerifyRole === "packer") updateRowField(row.id, { packerQty: nextVal });
-                                }}
-                                className="w-6 h-6 rounded bg-white hover:bg-slate-100 flex items-center justify-center font-bold cursor-pointer"
-                              >
-                                <Plus size={12} />
-                              </button>
-                            </div>
+                              In Order
+                            </span>
                           )}
-
-                          {isCheckerEditable && (
-                            <>
-                              {/* Brand & Colour Button (Checker Only) */}
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={() => setExpandedRowId(isExpanded ? null : row.id)}
-                                className={`h-8 text-[11px] font-bold gap-1 ${
-                                  row.brand || row.color
-                                    ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                                    : "text-slate-600"
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-base leading-none shrink-0">{opt.icon}</span>
+                            <div className="min-w-0">
+                              <p className="text-xs sm:text-[13px] font-black leading-tight whitespace-nowrap">
+                                {opt.label}
+                              </p>
+                              <p
+                                className={`text-[11px] font-semibold whitespace-nowrap ${
+                                  isActive ? "text-white/90" : "text-slate-500"
                                 }`}
                               >
-                                <Palette size={13} />
-                                <span className="hidden sm:inline">Brand / Colour</span>
-                              </Button>
-
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => handleDuplicateVariantRow(row)}
-                                className="h-8 px-2 text-xs text-indigo-600 hover:bg-indigo-50"
-                                title="Split / Add another Brand or Colour of this item"
-                              >
-                                <Copy size={13} />
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => removeRow(row.id)}
-                                className="h-8 px-2 text-xs text-rose-500 hover:bg-rose-50"
-                                title="Remove line"
-                              >
-                                <Trash2 size={13} />
-                              </Button>
-                            </>
+                                {opt.labelTh}
+                              </p>
+                            </div>
+                          </div>
+                          {countInMode > 0 && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-black shrink-0 ${
+                                isActive ? "bg-white/25 text-white" : "bg-slate-200 text-slate-700"
+                              }`}
+                            >
+                              {countInMode}
+                            </span>
                           )}
-                        </div>
-                      </div>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                      {/* Expandable Brand, Colour & Condition Drawer (Checker Only) */}
-                      {isCheckerEditable && isExpanded && (
-                        <div className="px-3 pb-3 pt-2 border-t border-slate-200/80 bg-white rounded-b-xl space-y-2.5">
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <div>
-                              <label className="text-[10.5px] font-bold text-slate-500 uppercase">
-                                Brand (ยี่ห้อ)
-                              </label>
-                              <Input
-                                value={row.brand || ""}
-                                onChange={(e) => updateRowField(row.id, { brand: e.target.value })}
-                                placeholder="e.g. Uniqlo, Nike, Zara..."
-                                className="h-8 text-xs mt-0.5"
-                              />
-                            </div>
-                            <div>
-                              <label className="text-[10.5px] font-bold text-slate-500 uppercase">
-                                Colour (สีผ้า)
-                              </label>
-                              <Input
-                                value={row.color || ""}
-                                onChange={(e) => updateRowField(row.id, { color: e.target.value })}
-                                placeholder="e.g. White, Black, Navy..."
-                                className="h-8 text-xs mt-0.5"
-                              />
-                            </div>
-                            <div>
-                              <label className="text-[10.5px] font-bold text-slate-500 uppercase">
-                                Defect / Note (ตำหนิ/หมายเหตุ)
-                              </label>
-                              <Input
-                                value={row.note || ""}
-                                onChange={(e) => updateRowField(row.id, { note: e.target.value })}
-                                placeholder="e.g. Collar stain, missing button..."
-                                className="h-8 text-xs mt-0.5"
-                              />
-                            </div>
+                  {/* Category Filter Pills */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: "all", label: "All Items (ทั้งหมด)" },
+                      { id: "tops", label: "Tops / Shirts" },
+                      { id: "bottoms", label: "Bottoms / Pants" },
+                      { id: "innerwear", label: "Innerwear / Socks" },
+                      { id: "bedding", label: "Linens & Bedding" },
+                      { id: "other", label: `Accessories & Custom (${customGarments.length + 2})` },
+                    ].map((grp) => (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        onClick={() => setSelectedGroup(grp.id as any)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          selectedGroup === grp.id
+                            ? "bg-indigo-600 text-white shadow-2xs"
+                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                        }`}
+                      >
+                        {grp.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Independently Scrollable Garment Grid (Full Height on Desktop, Readable & Unclipped!) */}
+                <div className="flex-1 min-h-0 overflow-y-auto p-3 max-h-[340px] lg:max-h-none">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 2xl:grid-cols-4 gap-2.5">
+                    {filteredPresets.map((preset) => {
+                      const totalForPreset = draftChecklist.items
+                        .filter((it) => it.garmentKey === preset.key)
+                        .reduce((s, it) => s + (it.checkerQty || 0), 0);
+                      const isCustomSaved = customGarmentKeys.has(preset.key);
+                      return (
+                        <button
+                          key={preset.key}
+                          type="button"
+                          onClick={() => handleTapPresetGarment(preset)}
+                          className={`group relative flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            totalForPreset > 0
+                              ? "bg-indigo-50/90 border-indigo-400 ring-1 ring-indigo-500/20"
+                              : "bg-white border-slate-200 hover:border-indigo-300 hover:bg-slate-50"
+                          }`}
+                        >
+                          <ServiceItemVisual
+                            name={preset.visualHint}
+                            sizeClass="w-9 h-9"
+                            selected={totalForPreset > 0}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[13px] sm:text-sm font-extrabold text-slate-900 leading-snug">
+                              {preset.name}
+                            </p>
+                            <p className="text-[11.5px] font-semibold text-slate-500 leading-snug">
+                              {isCustomSaved ? "Saved Custom" : preset.nameTh}
+                            </p>
                           </div>
-
-                          {/* Quick Colour Swatches */}
-                          <div className="space-y-1">
-                            <span className="text-[10px] font-bold text-slate-400 uppercase">
-                              Quick Colour Tap:
+                          {totalForPreset > 0 && (
+                            <span className="px-2 py-0.5 rounded-full text-xs font-black bg-indigo-600 text-white shrink-0">
+                              ×{totalForPreset}
                             </span>
-                            <div className="flex flex-wrap gap-1.5">
-                              {COLOR_SWATCHES.map((sw) => {
-                                const active = row.color === sw.label;
-                                return (
-                                  <button
-                                    key={sw.label}
-                                    type="button"
-                                    onClick={() =>
-                                      updateRowField(row.id, {
-                                        color: active ? "" : sw.label,
-                                      })
-                                    }
-                                    className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-bold border transition-all cursor-pointer ${
-                                      active
-                                        ? "bg-indigo-600 text-white border-indigo-600"
-                                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                                    }`}
-                                  >
-                                    <span className={`w-3 h-3 rounded-full shrink-0 ${sw.dotClass}`} />
-                                    <span>{sw.label} ({sw.labelTh})</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          {/* Quick Brand Chips */}
-                          <div className="space-y-1">
-                            <span className="text-[10px] font-bold text-slate-400 uppercase">
-                              Quick Brand Tap:
+                          )}
+                          {isCustomSaved && (
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={(e) => handleDeleteCustomGarment(e, preset.key)}
+                              title="Remove saved custom preset"
+                              className="opacity-0 group-hover:opacity-100 absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center shadow-xs hover:bg-rose-600 transition-opacity"
+                            >
+                              ×
                             </span>
-                            <div className="flex flex-wrap gap-1">
-                              {POPULAR_BRANDS.map((b) => {
-                                const active = row.brand === b;
-                                return (
-                                  <button
-                                    key={b}
-                                    type="button"
-                                    onClick={() =>
-                                      updateRowField(row.id, { brand: active ? "" : b })
-                                    }
-                                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold border transition-all cursor-pointer ${
-                                      active
-                                        ? "bg-indigo-600 text-white border-indigo-600"
-                                        : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
-                                    }`}
-                                  >
-                                    {b}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Pinned Custom Garment Input (Auto-Saves to System DB) */}
+                <div className="p-2.5 border-t border-slate-100 bg-slate-50/90 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={customItemName}
+                      onChange={(e) => setCustomItemName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddCustomGarment();
+                        }
+                      }}
+                      placeholder="Add custom garment (e.g., Curtain, Baby Romper) — auto-saves to system..."
+                      className="h-8 text-xs bg-white"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleAddCustomGarment}
+                      className="h-8 text-xs font-bold gap-1 shrink-0 bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+                    >
+                      <Plus size={14} />
+                      <span>Add & Save</span>
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
+
+            {/* RIGHT PANE (Checker) / FULL CANVAS (Departments): Recorded Laundry Items */}
+            <div
+              className={`${
+                isCheckerEditable ? "lg:col-span-5" : "flex-1"
+              } flex flex-col min-h-0 bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden`}
+            >
+              {/* Sticky List Header + Department Checkbox Progress Bar */}
+              <div className="p-3 border-b border-slate-100 space-y-2 shrink-0 bg-white">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h4 className="text-xs sm:text-sm font-black uppercase tracking-wider text-slate-800">
+                      Recorded Items ({draftChecklist.items.length} lines • {totalCheckerPieces} pcs)
+                    </h4>
+                    {/* Treatment Breakdown Summary Pills */}
+                    {TREATMENT_OPTIONS.map((opt) => {
+                      const cnt = treatmentSummary[opt.id] || 0;
+                      if (cnt <= 0) return null;
+                      return (
+                        <span
+                          key={opt.id}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${opt.badgeClass}`}
+                        >
+                          <span>{opt.icon}</span>
+                          <span>{cnt}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 text-[10.5px] font-bold px-2 py-1 rounded-lg bg-slate-100 text-slate-700">
+                    <Shirt size={12} className={anyNeedsIroning ? "text-indigo-600" : "text-slate-400"} />
+                    <span>
+                      {allAreIronOnly
+                        ? "Route: Ironing → Checker"
+                        : anyNeedsIroning
+                        ? `Route: Wash → Iron (${ironOrDryCleanPieces}) → Checker`
+                        : "Route: Wash Only → Checker"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Department Check-Off Progress & Filter Bar */}
+                {activeCheckDept && draftChecklist.items.length > 0 && (
+                  <div className="p-2 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-black border ${
+                            allPiecesChecked
+                              ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                              : "bg-amber-100 text-amber-900 border-amber-300"
+                          }`}
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>
+                            Checked: {checkedPiecesCount} / {totalCheckerPieces} pcs
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-slate-500 font-semibold hidden sm:inline">
+                          Tick each piece checkbox below as you check/handle the garment
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setOnlyUnchecked(false)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                            !onlyUnchecked
+                              ? "bg-slate-800 text-white"
+                              : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          All ({totalCheckerPieces})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOnlyUnchecked(true)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                            onlyUnchecked
+                              ? "bg-amber-600 text-white"
+                              : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          Remaining ({Math.max(0, totalCheckerPieces - checkedPiecesCount)})
+                        </button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={handleToggleAllChecked}
+                          className="h-6 px-2 text-[11px] font-bold bg-white border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                        >
+                          {allPiecesChecked ? "Uncheck All" : "✓ Check All"}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.round(
+                            (checkedPiecesCount / Math.max(1, totalCheckerPieces)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Independently Scrollable Items List */}
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+                {draftChecklist.items.length === 0 ? (
+                  <div className="py-10 text-center text-slate-400 text-xs font-medium">
+                    No items counted yet. Tap the garment buttons on the left as you pour out the laundry bag.
+                  </div>
+                ) : visibleChecklistItems.length === 0 ? (
+                  <div className="py-10 text-center space-y-2">
+                    <p className="text-emerald-700 text-sm font-black flex items-center justify-center gap-1.5">
+                      <CheckCircle2 size={18} />
+                      <span>All {draftChecklist.items.length} items checked!</span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setOnlyUnchecked(false)}
+                      className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
+                    >
+                      Show all checked items
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {visibleChecklistItems.map((row) => {
+                      const isExpanded = expandedRowId === row.id;
+                      const rowTreatment: GarmentTreatment = row.treatment || defaultJobTreatment;
+                      const tMeta = getTreatmentMeta(rowTreatment);
+                      const verifyQty =
+                        activeVerifyRole === "washer"
+                          ? row.washerQty ?? row.checkerQty
+                          : activeVerifyRole === "ironer"
+                          ? row.ironerQty ?? row.checkerQty
+                          : activeVerifyRole === "packer"
+                          ? row.packerQty ?? row.checkerQty
+                          : row.checkerQty;
+                      const rowMismatch = activeVerifyRole !== null && verifyQty !== row.checkerQty;
+                      const rowChecked = isRowCheckedForDept(row, activeCheckDept);
+
+                      const isWashingStage =
+                        draftChecklist.stage === "washing_verify" || draftChecklist.stage === "washing";
+                      const isIroningStage =
+                        draftChecklist.stage === "ironing_verify" || draftChecklist.stage === "ironing";
+                      const pieceDetails = getPieceDetailsForRow(row);
+                      const hasMultiplePieces = pieceDetails.length > 1;
+                      const safeActivePieceIdx = isExpanded
+                        ? Math.min(activePieceIndex, pieceDetails.length - 1)
+                        : 0;
+                      const activePiece = pieceDetails[safeActivePieceIdx] || {};
+                      const taggedPiecesCount = pieceDetails.filter(
+                        (p) => p.brand || p.color || p.note || (p.photos && p.photos.length > 0)
+                      ).length;
+                      const isNewBrandNotInDb =
+                        Boolean(activePiece.brand?.trim()) &&
+                        activePiece.brand!.trim().length >= 2 &&
+                        !allBrands.some(
+                          (b) => b.toLowerCase() === activePiece.brand!.trim().toLowerCase()
+                        );
+
+                      return (
+                        <div
+                          key={row.id}
+                          className={`rounded-xl border transition-all ${
+                            rowMismatch
+                              ? "border-rose-400 bg-rose-50/60"
+                              : activeCheckDept && rowChecked
+                              ? "border-emerald-300 bg-emerald-50/60"
+                              : isIroningStage && rowTreatment === "wash_only"
+                              ? "border-slate-200 bg-slate-100/50 opacity-75"
+                              : "border-slate-200 bg-slate-50/60 hover:border-slate-300"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2 p-2.5">
+                            {/* Left: Department Checkbox + Icon + Name + Treatment + Brand/Colour badges */}
+                            <div className="flex items-start gap-2.5 min-w-[200px] flex-1">
+                              {activeCheckDept && (
+                                <button
+                                  type="button"
+                                  role="checkbox"
+                                  aria-checked={rowChecked}
+                                  onClick={() => handleToggleRowChecked(row.id)}
+                                  title={rowChecked ? "Mark as unchecked" : "Check off this item"}
+                                  className={`w-7 h-7 rounded-lg border-2 flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+                                    rowChecked
+                                      ? "bg-emerald-600 border-emerald-600 text-white shadow-xs"
+                                      : "bg-white border-slate-300 hover:border-indigo-500 text-transparent"
+                                  }`}
+                                >
+                                  <Check size={16} strokeWidth={3} />
+                                </button>
+                              )}
+                              {draftChecklist.stage === "ready_for_delivery" && (
+                                <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
+                              )}
+
+                              <ServiceItemVisual name={row.name} sizeClass="w-8 h-8" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`text-sm sm:text-[15px] font-black ${
+                                      activeCheckDept && rowChecked
+                                        ? "text-emerald-900 line-through decoration-emerald-500/60"
+                                        : "text-slate-900"
+                                    }`}
+                                  >
+                                    {row.name}
+                                  </span>
+                                  {row.nameTh && row.nameTh !== row.name && (
+                                    <span className="text-xs sm:text-[13px] font-semibold text-slate-500">
+                                      ({row.nameTh})
+                                    </span>
+                                  )}
+
+                                  {activeCheckDept && rowChecked && (
+                                    <span className="inline-flex items-center gap-0.5 text-[10px] font-black px-1.5 py-0.5 rounded-full bg-emerald-600 text-white">
+                                      ✓ Checked
+                                    </span>
+                                  )}
+
+                                  {/* Treatment Badge / Selector */}
+                                  {isCheckerEditable ? (
+                                    <select
+                                      value={rowTreatment}
+                                      onChange={(e) =>
+                                        updateRowField(row.id, {
+                                          treatment: e.target.value as GarmentTreatment,
+                                        })
+                                      }
+                                      className={`max-w-full text-[10.5px] font-extrabold px-2 py-0.5 rounded-full border cursor-pointer outline-none ${tMeta.badgeClass}`}
+                                      title="Change service treatment for this item"
+                                    >
+                                      {TREATMENT_OPTIONS.map((opt) => (
+                                        <option key={opt.id} value={opt.id}>
+                                          {opt.icon} {opt.label} ({opt.labelTh})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <span
+                                      className={`inline-flex items-center gap-1 text-[10.5px] font-extrabold px-2 py-0.5 rounded-full border ${tMeta.badgeClass}`}
+                                    >
+                                      <span>{tMeta.icon}</span>
+                                      <span>
+                                        {tMeta.label} ({tMeta.labelTh})
+                                      </span>
+                                    </span>
+                                  )}
+
+                                  {/* Department-Specific Safety Warnings */}
+                                  {isWashingStage && rowTreatment === "dry_clean" && (
+                                    <span className="text-[10.5px] font-black px-2 py-0.5 rounded-md bg-purple-600 text-white">
+                                      ⚠️ DRY CLEAN — ห้ามซักน้ำปกติ!
+                                    </span>
+                                  )}
+                                  {isWashingStage && rowTreatment === "iron_only" && (
+                                    <span className="text-[10.5px] font-black px-2 py-0.5 rounded-md bg-amber-500 text-white">
+                                      🔥 IRON ONLY — ข้ามขั้นตอนซัก
+                                    </span>
+                                  )}
+                                  {isIroningStage && rowTreatment === "wash_iron_hang" && (
+                                    <span className="text-[10.5px] font-black px-2 py-0.5 rounded-md bg-teal-600 text-white">
+                                      🧥 HANGER — รีดใส่ไม้แขวน
+                                    </span>
+                                  )}
+                                  {isIroningStage && rowTreatment === "wash_only" && (
+                                    <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-md bg-slate-200 text-slate-700">
+                                      🧺 Wash Only — ไม่ต้องรีด
+                                    </span>
+                                  )}
+
+                                  {!hasMultiplePieces && activePiece.brand && (
+                                    <Badge variant="secondary" className="text-[10.5px] font-bold bg-indigo-100 text-indigo-800 border-indigo-200">
+                                      🏷️ {activePiece.brand}
+                                    </Badge>
+                                  )}
+                                  {!hasMultiplePieces && activePiece.color && (
+                                    <Badge variant="secondary" className="text-[10.5px] font-bold bg-white text-slate-800 border border-slate-300">
+                                      🎨 {activePiece.color}
+                                    </Badge>
+                                  )}
+                                  {!hasMultiplePieces && activePiece.note && (
+                                    <Badge variant="outline" className="text-[10.5px] font-semibold text-amber-800 bg-amber-50 border-amber-200">
+                                      📝 {activePiece.note}
+                                    </Badge>
+                                  )}
+                                  {!hasMultiplePieces && activePiece.photos && activePiece.photos.length > 0 && (
+                                    <div className="inline-flex items-center gap-1">
+                                      {activePiece.photos.map((url, photoIdx) => (
+                                        <button
+                                          key={url + photoIdx}
+                                          type="button"
+                                          onClick={() =>
+                                            setPreviewPhoto({
+                                              url,
+                                              title: `${row.name} — Defect/Stain Photo`,
+                                              note: activePiece.note,
+                                            })
+                                          }
+                                          className="relative w-6 h-6 rounded-md overflow-hidden border border-amber-300 shadow-2xs hover:ring-2 hover:ring-indigo-400 cursor-pointer shrink-0"
+                                          title="View defect / stain / damage photo"
+                                        >
+                                          <img
+                                            src={url}
+                                            alt="Defect"
+                                            className="w-full h-full object-cover"
+                                          />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {isCheckerEditable && hasMultiplePieces && taggedPiecesCount > 0 && (
+                                    <div className="w-full flex flex-wrap gap-1 pt-0.5">
+                                      {pieceDetails.map((p, pIdx) => {
+                                        const photoCount = p.photos?.length || 0;
+                                        if (!p.brand && !p.color && !p.note && photoCount === 0) return null;
+                                        const swatch = COLOR_SWATCHES.find((sw) => sw.label === p.color);
+                                        return (
+                                          <button
+                                            key={pIdx}
+                                            type="button"
+                                            onClick={() => {
+                                              if (isCheckerEditable) {
+                                                setExpandedRowId(row.id);
+                                                setActivePieceIndex(pIdx);
+                                              } else if (p.photos && p.photos.length > 0) {
+                                                setPreviewPhoto({
+                                                  url: p.photos[0],
+                                                  title: `${row.name} #${pIdx + 1} — Defect/Stain Photo`,
+                                                  note: p.note,
+                                                });
+                                              }
+                                            }}
+                                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold border bg-white border-slate-200 text-slate-700 ${
+                                              isCheckerEditable || photoCount > 0
+                                                ? "hover:border-indigo-300 cursor-pointer"
+                                                : "cursor-default"
+                                            }`}
+                                          >
+                                            <span className="text-indigo-700 font-black">#{pIdx + 1}</span>
+                                            {swatch && (
+                                              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${swatch.dotClass}`} />
+                                            )}
+                                            {p.brand && <span>{p.brand}</span>}
+                                            {p.color && <span className="text-slate-500">({p.color})</span>}
+                                            {p.note && <span className="text-amber-700">📝 {p.note}</span>}
+                                            {photoCount > 0 && (
+                                              <span className="inline-flex items-center gap-0.5 text-rose-600 font-black">
+                                                📷{photoCount}
+                                              </span>
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Right: Quantity Controls + Brand/Colour Toggle */}
+                            <div className="flex items-center gap-1.5">
+                              {/* Checker Qty Control */}
+                              {isCheckerEditable ? (
+                                <div className="flex items-center gap-1 bg-white px-1 py-0.5 rounded-lg border border-slate-200">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateRowField(row.id, { checkerQty: Math.max(0, row.checkerQty - 1) })
+                                    }
+                                    className="w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 flex items-center justify-center font-black text-slate-700 cursor-pointer"
+                                  >
+                                    <Minus size={12} />
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={row.checkerQty}
+                                    onChange={(e) =>
+                                      updateRowField(row.id, {
+                                        checkerQty: Math.max(1, parseInt(e.target.value, 10) || 1),
+                                      })
+                                    }
+                                    className="w-10 text-center font-black text-sm text-indigo-700 bg-transparent focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => updateRowField(row.id, { checkerQty: row.checkerQty + 1 })}
+                                    className="w-6 h-6 rounded-md bg-indigo-50 hover:bg-indigo-100 flex items-center justify-center font-black text-indigo-700 cursor-pointer"
+                                  >
+                                    <Plus size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateRowField(row.id, { checkerQty: row.checkerQty + 5 })}
+                                    className="px-1.5 h-6 rounded-md bg-indigo-100/80 hover:bg-indigo-200 text-[10px] font-black text-indigo-800 cursor-pointer"
+                                    title="Add +5"
+                                  >
+                                    +5
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-700">
+                                  Checker: <strong className="text-indigo-700 text-sm">×{row.checkerQty}</strong>
+                                </div>
+                              )}
+
+                              {/* Department Counter-Check Control (Washer / Ironer / Packer) */}
+                              {activeVerifyRole && (
+                                <div
+                                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border ${
+                                    rowMismatch
+                                      ? "bg-rose-100 border-rose-400 text-rose-900"
+                                      : "bg-emerald-50 border-emerald-300 text-emerald-900"
+                                  }`}
+                                >
+                                  <span className="text-[10px] font-bold uppercase mr-1">
+                                    {activeVerifyRole === "washer"
+                                      ? "Wash:"
+                                      : activeVerifyRole === "ironer"
+                                      ? "Iron:"
+                                      : "Final:"}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextVal = Math.max(0, verifyQty - 1);
+                                      if (activeVerifyRole === "washer") updateRowField(row.id, { washerQty: nextVal });
+                                      if (activeVerifyRole === "ironer") updateRowField(row.id, { ironerQty: nextVal });
+                                      if (activeVerifyRole === "packer") updateRowField(row.id, { packerQty: nextVal });
+                                    }}
+                                    className="w-6 h-6 rounded bg-white hover:bg-slate-100 flex items-center justify-center font-bold cursor-pointer"
+                                  >
+                                    <Minus size={12} />
+                                  </button>
+                                  <span className="w-7 text-center font-black text-sm">{verifyQty}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextVal = verifyQty + 1;
+                                      if (activeVerifyRole === "washer") updateRowField(row.id, { washerQty: nextVal });
+                                      if (activeVerifyRole === "ironer") updateRowField(row.id, { ironerQty: nextVal });
+                                      if (activeVerifyRole === "packer") updateRowField(row.id, { packerQty: nextVal });
+                                    }}
+                                    className="w-6 h-6 rounded bg-white hover:bg-slate-100 flex items-center justify-center font-bold cursor-pointer"
+                                  >
+                                    <Plus size={12} />
+                                  </button>
+                                </div>
+                              )}
+
+                              {isCheckerEditable && (
+                                <>
+                                  {/* Brand & Colour Button (Checker Only) */}
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      if (isExpanded) {
+                                        setExpandedRowId(null);
+                                      } else {
+                                        setExpandedRowId(row.id);
+                                        setActivePieceIndex(0);
+                                      }
+                                    }}
+                                    className={`h-7 px-2 text-[11px] font-bold gap-1 ${
+                                      taggedPiecesCount > 0
+                                        ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                                        : "text-slate-600"
+                                    }`}
+                                    title="Brand, Colour & Defect Note"
+                                  >
+                                    <Palette size={12} />
+                                    <span className="hidden xl:inline">Brand / Colour</span>
+                                    {hasMultiplePieces && (
+                                      <span className="px-1 py-0 rounded bg-indigo-100 text-indigo-700 text-[10px] font-black">
+                                        {taggedPiecesCount}/{pieceDetails.length}
+                                      </span>
+                                    )}
+                                  </Button>
+
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => handleDuplicateVariantRow(row)}
+                                    className="h-7 px-1.5 text-xs text-indigo-600 hover:bg-indigo-50"
+                                    title="Split / Add another Brand or Colour of this item"
+                                  >
+                                    <Copy size={12} />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => removeRow(row.id)}
+                                    className="h-7 px-1.5 text-xs text-rose-500 hover:bg-rose-50"
+                                    title="Remove line"
+                                  >
+                                    <Trash2 size={12} />
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Department Per-Piece Breakdown & Individual Checkboxes when Qty > 1 */}
+                          {!isCheckerEditable && hasMultiplePieces && (
+                            <div className="px-3 pb-3 pt-2 border-t border-slate-200/80 bg-white/90 rounded-b-xl">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {pieceDetails.map((p, pIdx) => {
+                                  const pieceChecked = isPieceCheckedForDept(p, row, activeCheckDept);
+                                  if (activeCheckDept && onlyUnchecked && pieceChecked) return null;
+                                  const swatch = COLOR_SWATCHES.find((sw) => sw.label === p.color);
+                                  const photos = p.photos || [];
+                                  return (
+                                    <div
+                                      key={pIdx}
+                                      onClick={() => {
+                                        if (activeCheckDept) handleTogglePieceChecked(row.id, pIdx);
+                                      }}
+                                      className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-all ${
+                                        activeCheckDept ? "cursor-pointer" : ""
+                                      } ${
+                                        activeCheckDept && pieceChecked
+                                          ? "bg-emerald-50/90 border-emerald-300"
+                                          : "bg-slate-50/80 border-slate-200 hover:border-indigo-300 hover:bg-white"
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                                        {activeCheckDept && (
+                                          <button
+                                            type="button"
+                                            role="checkbox"
+                                            aria-checked={pieceChecked}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleTogglePieceChecked(row.id, pIdx);
+                                            }}
+                                            className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+                                              pieceChecked
+                                                ? "bg-emerald-600 border-emerald-600 text-white shadow-2xs"
+                                                : "bg-white border-slate-300 hover:border-indigo-500 text-transparent"
+                                            }`}
+                                          >
+                                            <Check size={14} strokeWidth={3} />
+                                          </button>
+                                        )}
+                                        {draftChecklist.stage === "ready_for_delivery" && (
+                                          <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                                        )}
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex flex-wrap items-center gap-1">
+                                            <span
+                                              className={`text-xs font-black ${
+                                                activeCheckDept && pieceChecked
+                                                  ? "text-emerald-900 line-through decoration-emerald-500/60"
+                                                  : "text-slate-900"
+                                              }`}
+                                            >
+                                              #{pIdx + 1} {row.name}
+                                            </span>
+                                            {p.brand && (
+                                              <span className="px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                                                🏷️ {p.brand}
+                                              </span>
+                                            )}
+                                            {p.color && (
+                                              <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-bold">
+                                                {swatch && (
+                                                  <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${swatch.dotClass}`} />
+                                                )}
+                                                <span>{p.color}</span>
+                                              </span>
+                                            )}
+                                            {!p.brand && !p.color && (
+                                              <span className="text-[10px] text-slate-400 font-medium">
+                                                No brand/colour
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      {/* Clickable Defect / Stain Photo Thumbnails */}
+                                      {photos.length > 0 && (
+                                        <div
+                                          className="flex items-center gap-1 shrink-0"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          {photos.map((photoUrl, pPhotoIdx) => (
+                                            <button
+                                              key={photoUrl + pPhotoIdx}
+                                              type="button"
+                                              onClick={() =>
+                                                setPreviewPhoto({
+                                                  url: photoUrl,
+                                                  title: `${row.name} #${pIdx + 1} — Defect / Stain Photo`,
+                                                  note: [p.brand, p.color].filter(Boolean).join(" • ") || undefined,
+                                                })
+                                              }
+                                              className="w-8 h-8 rounded-md overflow-hidden border border-amber-300 shadow-2xs hover:ring-2 hover:ring-indigo-400 cursor-pointer shrink-0"
+                                              title="Click to inspect defect/stain photo"
+                                            >
+                                              <img
+                                                src={photoUrl}
+                                                alt={`Defect #${pIdx + 1}`}
+                                                className="w-full h-full object-cover"
+                                              />
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Expandable Brand, Colour & Condition Drawer (Checker Only) */}
+                          {isCheckerEditable && isExpanded && (
+                            <div className="px-3 pb-3 pt-2.5 border-t border-slate-200/80 bg-white rounded-b-xl space-y-2.5">
+                              {/* Auto-Generated Per-Piece Selector when Qty > 1 */}
+                              {hasMultiplePieces && (
+                                <div className="p-2 rounded-xl bg-slate-50 border border-slate-200/90 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[10.5px] font-black uppercase tracking-wide text-slate-600">
+                                      Select Piece to Tag ({taggedPiecesCount}/{pieceDetails.length} tagged):
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      {(activePiece.brand || activePiece.color || activePiece.note) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => applyPieceDetailToAll(row.id, activePiece)}
+                                          className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
+                                          title="Copy current piece's Brand/Colour/Note to all pieces"
+                                        >
+                                          Apply #{safeActivePieceIdx + 1} to All {pieceDetails.length}
+                                        </button>
+                                      )}
+                                      {safeActivePieceIdx < pieceDetails.length - 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setActivePieceIndex(safeActivePieceIdx + 1)}
+                                          className="px-2 py-0.5 rounded-md text-[10px] font-black bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                                        >
+                                          Next #{safeActivePieceIdx + 2} →
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                                    {pieceDetails.map((p, idx) => {
+                                      const isPieceActive = idx === safeActivePieceIdx;
+                                      const photoCount = p.photos?.length || 0;
+                                      const hasTag = Boolean(p.brand || p.color || p.note || photoCount > 0);
+                                      const swatch = COLOR_SWATCHES.find((sw) => sw.label === p.color);
+                                      return (
+                                        <button
+                                          key={idx}
+                                          type="button"
+                                          onClick={() => setActivePieceIndex(idx)}
+                                          className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
+                                            isPieceActive
+                                              ? "bg-indigo-600 text-white border-indigo-600 shadow-xs ring-2 ring-indigo-500/20"
+                                              : hasTag
+                                              ? "bg-emerald-50/80 text-emerald-950 border-emerald-300 hover:bg-emerald-100/70"
+                                              : "bg-white text-slate-700 border-slate-200 hover:border-indigo-300 hover:bg-slate-50"
+                                          }`}
+                                        >
+                                          <div className="flex items-center gap-1.5 min-w-0">
+                                            <span
+                                              className={`text-[11px] font-black shrink-0 ${
+                                                isPieceActive ? "text-indigo-100" : "text-indigo-700"
+                                              }`}
+                                            >
+                                              #{idx + 1}
+                                            </span>
+                                            {swatch && (
+                                              <span
+                                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${swatch.dotClass}`}
+                                              />
+                                            )}
+                                            <span className="text-[11px] font-bold truncate">
+                                              {hasTag
+                                                ? [p.brand, p.color].filter(Boolean).join(" • ") ||
+                                                  p.note ||
+                                                  (photoCount > 0 ? `${photoCount} photo(s)` : "")
+                                                : `${row.name} #${idx + 1}`}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            {photoCount > 0 && (
+                                              <span
+                                                className={`text-[10px] font-black ${
+                                                  isPieceActive ? "text-amber-200" : "text-rose-600"
+                                                }`}
+                                              >
+                                                📷{photoCount}
+                                              </span>
+                                            )}
+                                            {hasTag && (
+                                              <Check
+                                                size={12}
+                                                strokeWidth={3}
+                                                className={
+                                                  isPieceActive
+                                                    ? "text-white shrink-0"
+                                                    : "text-emerald-600 shrink-0"
+                                                }
+                                              />
+                                            )}
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                                <div className="flex flex-col justify-end">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <label className="text-[10.5px] font-bold text-slate-500 uppercase truncate">
+                                      {hasMultiplePieces
+                                        ? `#${safeActivePieceIdx + 1} Brand (ยี่ห้อ)`
+                                        : "Brand (ยี่ห้อ)"}
+                                    </label>
+                                    {isNewBrandNotInDb && (
+                                      <span className="text-[9.5px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded shrink-0">
+                                        + Auto-saves
+                                      </span>
+                                    )}
+                                  </div>
+                                  <Input
+                                    value={activePiece.brand || ""}
+                                    onChange={(e) =>
+                                      updateRowPieceDetail(row.id, safeActivePieceIdx, {
+                                        brand: e.target.value,
+                                      })
+                                    }
+                                    onBlur={() => {
+                                      if (activePiece.brand?.trim()) {
+                                        ensureBrandsSavedInDb([activePiece.brand]);
+                                      }
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter" && activePiece.brand?.trim()) {
+                                        e.preventDefault();
+                                        ensureBrandsSavedInDb([activePiece.brand]);
+                                      }
+                                    }}
+                                    placeholder="e.g. Uniqlo, Nike, Zara..."
+                                    className="h-8 text-xs mt-0.5"
+                                  />
+                                </div>
+                                <div className="flex flex-col justify-end">
+                                  <label className="text-[10.5px] font-bold text-slate-500 uppercase truncate">
+                                    {hasMultiplePieces
+                                      ? `#${safeActivePieceIdx + 1} Colour (สีผ้า)`
+                                      : "Colour (สีผ้า)"}
+                                  </label>
+                                  <Input
+                                    value={activePiece.color || ""}
+                                    onChange={(e) =>
+                                      updateRowPieceDetail(row.id, safeActivePieceIdx, {
+                                        color: e.target.value,
+                                      })
+                                    }
+                                    placeholder="e.g. White, Black, Navy..."
+                                    className="h-8 text-xs mt-0.5"
+                                  />
+                                </div>
+                                <div className="flex flex-col justify-end">
+                                  <label className="text-[10.5px] font-bold text-slate-500 uppercase truncate">
+                                    {hasMultiplePieces
+                                      ? `#${safeActivePieceIdx + 1} Defect / Stain Photo`
+                                      : "Defect / Stain Photo (รูปตำหนิ)"}
+                                  </label>
+                                  <div className="flex items-center gap-1.5 mt-0.5">
+                                    {/* Camera Capture Button (opens rear camera on mobile/tablet) */}
+                                    <label
+                                      className={`flex-1 inline-flex items-center justify-center gap-1 h-8 px-2.5 rounded-lg text-[11px] font-black border transition-colors ${
+                                        uploadingPhotoKey === `${row.id}:${safeActivePieceIdx}`
+                                          ? "bg-slate-100 text-slate-400 border-slate-200 cursor-wait"
+                                          : "bg-amber-600 hover:bg-amber-700 text-white border-amber-700 cursor-pointer shadow-2xs"
+                                      }`}
+                                      title="Take photo of stain, defect, or damage"
+                                    >
+                                      {uploadingPhotoKey === `${row.id}:${safeActivePieceIdx}` ? (
+                                        <Loader2 size={13} className="animate-spin" />
+                                      ) : (
+                                        <Camera size={13} />
+                                      )}
+                                      <span className="truncate">Take Photo</span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        capture="environment"
+                                        disabled={uploadingPhotoKey === `${row.id}:${safeActivePieceIdx}`}
+                                        onChange={(e) => {
+                                          handleUploadDefectPhotos(
+                                            row.id,
+                                            safeActivePieceIdx,
+                                            e.target.files
+                                          );
+                                          e.target.value = "";
+                                        }}
+                                        className="hidden"
+                                      />
+                                    </label>
+
+                                    {/* Gallery / File Picker Button */}
+                                    <label
+                                      className={`inline-flex items-center justify-center gap-1 h-8 px-2 rounded-lg text-[11px] font-bold border transition-colors shrink-0 ${
+                                        uploadingPhotoKey === `${row.id}:${safeActivePieceIdx}`
+                                          ? "bg-slate-100 text-slate-400 border-slate-200 cursor-wait"
+                                          : "bg-white hover:bg-amber-50 text-amber-900 border-amber-300 cursor-pointer"
+                                      }`}
+                                      title="Upload photo from gallery/files"
+                                    >
+                                      <ImagePlus size={13} />
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        multiple
+                                        disabled={uploadingPhotoKey === `${row.id}:${safeActivePieceIdx}`}
+                                        onChange={(e) => {
+                                          handleUploadDefectPhotos(
+                                            row.id,
+                                            safeActivePieceIdx,
+                                            e.target.files
+                                          );
+                                          e.target.value = "";
+                                        }}
+                                        className="hidden"
+                                      />
+                                    </label>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Attached Defect / Stain / Damage Photo Thumbnails */}
+                              {activePiece.photos && activePiece.photos.length > 0 && (
+                                <div className="flex flex-wrap gap-2 p-2 rounded-xl bg-amber-50/60 border border-amber-200/80">
+                                  {activePiece.photos.map((photoUrl, pPhotoIdx) => (
+                                    <div
+                                      key={photoUrl + pPhotoIdx}
+                                      className="group relative w-16 h-16 rounded-lg overflow-hidden border border-amber-300 bg-white shadow-2xs"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPreviewPhoto({
+                                            url: photoUrl,
+                                            title: hasMultiplePieces
+                                              ? `${row.name} #${safeActivePieceIdx + 1} — Defect Photo`
+                                              : `${row.name} — Defect Photo`,
+                                          })
+                                        }
+                                        className="w-full h-full block cursor-pointer"
+                                        title="Click to zoom"
+                                      >
+                                        <img
+                                          src={photoUrl}
+                                          alt={`Defect ${pPhotoIdx + 1}`}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRemoveDefectPhoto(
+                                            row.id,
+                                            safeActivePieceIdx,
+                                            photoUrl
+                                          )
+                                        }
+                                        title="Remove photo"
+                                        className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-rose-600/90 hover:bg-rose-700 text-white flex items-center justify-center shadow-xs cursor-pointer"
+                                      >
+                                        <X size={11} strokeWidth={3} />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Quick Colour Swatches */}
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase">
+                                  Quick Colour Tap{hasMultiplePieces ? ` (for #${safeActivePieceIdx + 1})` : ""}:
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {COLOR_SWATCHES.map((sw) => {
+                                    const active = activePiece.color === sw.label;
+                                    return (
+                                      <button
+                                        key={sw.label}
+                                        type="button"
+                                        onClick={() =>
+                                          updateRowPieceDetail(row.id, safeActivePieceIdx, {
+                                            color: active ? "" : sw.label,
+                                          })
+                                        }
+                                        className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-bold border transition-all cursor-pointer ${
+                                          active
+                                            ? "bg-indigo-600 text-white border-indigo-600"
+                                            : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                                        }`}
+                                      >
+                                        <span className={`w-3 h-3 rounded-full shrink-0 ${sw.dotClass}`} />
+                                        <span>{sw.label} ({sw.labelTh})</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Quick Brand Chips (Presets + DB-Saved Brands) */}
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase">
+                                  Quick Brand Tap{hasMultiplePieces ? ` (for #${safeActivePieceIdx + 1})` : ""} ({allBrands.length} in database):
+                                </span>
+                                <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto pr-1">
+                                  {allBrands.map((b) => {
+                                    const active = activePiece.brand?.toLowerCase() === b.toLowerCase();
+                                    return (
+                                      <button
+                                        key={b}
+                                        type="button"
+                                        onClick={() =>
+                                          updateRowPieceDetail(row.id, safeActivePieceIdx, {
+                                            brand: active ? "" : b,
+                                          })
+                                        }
+                                        className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold border transition-all cursor-pointer ${
+                                          active
+                                            ? "bg-indigo-600 text-white border-indigo-600"
+                                            : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                                        }`}
+                                      >
+                                        {b}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Discrepancy Return Reason Box */}
           {showDiscrepancyBox && activeVerifyRole && (
-            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 space-y-2.5">
+            <div className="shrink-0 p-3.5 rounded-xl bg-rose-50 border border-rose-300 space-y-2.5">
               <p className="text-xs font-black text-rose-800 flex items-center gap-1.5">
                 <AlertTriangle size={15} />
                 <span>Return Laundry Basket & Checklist to Checker for Recheck</span>
@@ -2186,21 +3950,34 @@ export function LaundryChecklistWorkspace({
         </div>
 
         {/* Footer Department Action Bar */}
-        <div className="px-5 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2">
+        <div className="px-3.5 sm:px-5 py-3 bg-white border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="sm"
               disabled={isSaving}
               onClick={() => persistChecklist(draftChecklist, undefined, "Checklist progress saved")}
-              className="text-xs font-bold"
+              className="h-9 text-xs sm:text-[13px] font-bold"
             >
               Save Draft
             </Button>
-            <span className="text-xs text-slate-500 font-semibold">
+            <span className="text-xs sm:text-sm text-slate-600 font-semibold">
               Total:{" "}
               <strong className="text-slate-900 font-black">{totalCheckerPieces} items</strong>
+              {activeCheckDept && totalCheckerPieces > 0 && (
+                <>
+                  {" "}
+                  • Checked:{" "}
+                  <strong
+                    className={
+                      allPiecesChecked ? "text-emerald-600 font-black" : "text-amber-600 font-black"
+                    }
+                  >
+                    {checkedPiecesCount}/{totalCheckerPieces} pcs
+                  </strong>
+                </>
+              )}
               {activeVerifyRole && (
                 <>
                   {" "}
@@ -2369,6 +4146,45 @@ export function LaundryChecklistWorkspace({
             )}
           </div>
         </div>
+
+        {/* Full-Screen Defect / Stain / Damage Photo Lightbox */}
+        {previewPhoto && (
+          <div
+            className="fixed inset-0 z-[100] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setPreviewPhoto(null)}
+          >
+            <div
+              className="relative max-w-3xl w-full bg-slate-900 rounded-2xl overflow-hidden border border-slate-700 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-900/95 border-b border-slate-800">
+                <div className="min-w-0">
+                  <p className="text-sm font-black text-white truncate">{previewPhoto.title}</p>
+                  {previewPhoto.note && (
+                    <p className="text-xs font-semibold text-amber-300 truncate">
+                      📝 {previewPhoto.note}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewPhoto(null)}
+                  className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center cursor-pointer shrink-0"
+                  title="Close preview"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="bg-black flex items-center justify-center max-h-[78vh] overflow-auto">
+                <img
+                  src={previewPhoto.url}
+                  alt={previewPhoto.title}
+                  className="max-w-full max-h-[78vh] object-contain"
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
   );
 }
@@ -2391,7 +4207,7 @@ export function LaundryChecklistDialog({
   if (!job) return null;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl w-[96vw] max-h-[92vh] flex flex-col p-0 overflow-hidden bg-slate-50 border-slate-200 rounded-2xl">
+      <DialogContent className="w-[100vw] max-w-[100vw] h-[100dvh] max-h-[100dvh] rounded-none sm:w-[98vw] sm:max-w-[98vw] 2xl:max-w-[1600px] sm:h-[95vh] sm:max-h-[95vh] sm:rounded-2xl flex flex-col p-0 overflow-hidden bg-slate-50 border-slate-200">
         <DialogHeader className="sr-only">
           <DialogTitle>Laundry Item Count & Department Handoff</DialogTitle>
         </DialogHeader>
