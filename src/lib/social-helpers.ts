@@ -1,6 +1,42 @@
 import { SocialChannel } from '@/types/social-inbox';
 
 /**
+ * Matches Meta WhatsApp Business-Scoped User IDs (BSUIDs) such as
+ * `BD.13491208655302741918` or parent BSUIDs like `US.ENT.1234567890`.
+ */
+export function isWhatsAppBsuid(val?: string | null): boolean {
+  const trimmed = String(val || '').trim();
+  return /^[A-Z]{2}\.[A-Za-z0-9._-]{6,}$/.test(trimmed);
+}
+
+/**
+ * Matches internal WhatsApp Linked Identity IDs stored as `lid:<digits>` or `<digits>(:<dev>)?@lid`.
+ */
+export function isWhatsAppLidId(val?: string | null): boolean {
+  const trimmed = String(val || '').trim();
+  return /^lid:\d{6,}$/i.test(trimmed) || /^\d{6,}(?::\d+)?@lid$/i.test(trimmed);
+}
+
+export function isWhatsAppNonPhoneId(val?: string | null): boolean {
+  return isWhatsAppBsuid(val) || isWhatsAppLidId(val);
+}
+
+export function extractWhatsAppLidDigits(val?: string | null): string {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return '';
+  return trimmed
+    .replace(/^lid:/i, '')
+    .split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
+}
+
+export function normalizeWhatsAppLidContactId(val?: string | null): string {
+  const digits = extractWhatsAppLidDigits(val);
+  return digits.length >= 6 ? `lid:${digits}` : '';
+}
+
+/**
  * Formats a phone number into clean international E.164 digits (without '+') suitable for WhatsApp (wa.me / Cloud API).
  * Example:
  *  - ("081-234-5678", "66") -> "66812345678"
@@ -68,7 +104,7 @@ export function formatPhoneForWhatsApp(rawPhone: string, defaultCountryCode = '6
  * Example: "66812345678" -> "+66 81 234 5678"
  */
 export function formatDisplayPhone(rawPhone?: string | null, defaultCountryCode = '66'): string {
-  if (!rawPhone) return '';
+  if (!rawPhone || isWhatsAppNonPhoneId(rawPhone)) return '';
   const e164 = formatPhoneForWhatsApp(rawPhone, defaultCountryCode);
   if (!e164) return rawPhone;
 
@@ -90,6 +126,7 @@ export function buildWhatsAppUrl(
   messageText?: string,
   defaultCountryCode = '66'
 ): string {
+  if (isWhatsAppNonPhoneId(rawPhone)) return 'https://web.whatsapp.com/';
   const e164 = formatPhoneForWhatsApp(rawPhone, defaultCountryCode);
   if (!e164) return 'https://web.whatsapp.com/';
   const baseUrl = `https://wa.me/${e164}`;
@@ -108,6 +145,7 @@ export function buildWhatsAppWebUrl(
   messageText?: string,
   defaultCountryCode = '66'
 ): string {
+  if (isWhatsAppNonPhoneId(rawPhone)) return 'https://web.whatsapp.com/';
   const e164 = formatPhoneForWhatsApp(rawPhone, defaultCountryCode);
   if (!e164) return 'https://web.whatsapp.com/';
   const params = new URLSearchParams({ phone: e164 });
@@ -125,6 +163,7 @@ export function buildWhatsAppProtocolUrl(
   messageText?: string,
   defaultCountryCode = '66'
 ): string {
+  if (isWhatsAppNonPhoneId(rawPhone)) return 'whatsapp://';
   const e164 = formatPhoneForWhatsApp(rawPhone, defaultCountryCode);
   if (!e164) return 'whatsapp://';
   const params = new URLSearchParams({ phone: e164 });

@@ -1,4 +1,8 @@
 import { prisma } from "@/lib/prisma";
+import {
+  isLiveMessagingDisabled,
+  getLiveMessagingDisabledReason,
+} from "@/lib/messaging-env-guard";
 import { invalidateDbCache, primeCustomerCache } from "@/lib/db-cache";
 import { publishOrderEvent } from "@/lib/realtime-bus";
 import { formatJobDisplayId, isValidPhoneNumber } from "@/lib/utils";
@@ -178,7 +182,235 @@ export function invalidateLineContactsCache(): void {
   cachedEnrichedContactsAt = 0;
 }
 
+const globalForLineContactSchema = globalThis as unknown as {
+  __tlsLineContactInitPromise?: Promise<void> | null;
+  __tlsLineContactReady?: boolean;
+};
+
+function parseValidDateOrDefault(raw?: string | Date | null, fallback?: Date): Date {
+  if (raw instanceof Date && !isNaN(raw.getTime())) return raw;
+  if (raw) {
+    const parsed = new Date(raw);
+    if (!isNaN(parsed.getTime())) return parsed;
+  }
+  return fallback || new Date();
+}
+
+function parseOptionalDate(raw?: string | Date | null): Date | null {
+  if (!raw) return null;
+  const parsed = raw instanceof Date ? raw : new Date(raw);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function mapLineContactRow(row: any): LineContactRecord {
+  return {
+    userId: String(row.userId),
+    displayName: row.displayName || "LINE User",
+    pictureUrl: row.pictureUrl || undefined,
+    statusMessage: row.statusMessage || undefined,
+    lastInteractionAt:
+      row.lastInteractionAt instanceof Date
+        ? row.lastInteractionAt.toISOString()
+        : row.lastInteractionAt
+        ? new Date(row.lastInteractionAt).toISOString()
+        : new Date().toISOString(),
+    followedAt: row.followedAt
+      ? row.followedAt instanceof Date
+        ? row.followedAt.toISOString()
+        : new Date(row.followedAt).toISOString()
+      : undefined,
+    lastMessageText: row.lastMessageText || undefined,
+    linkedCustomerId: row.linkedCustomerId ?? null,
+    linkedCustomerName: row.linkedCustomerName ?? null,
+    linkedCustomerPhone: row.linkedCustomerPhone ?? null,
+  };
+}
+
+export async function ensureLineContactTableAndMigrate(): Promise<void> {
+  if (globalForLineContactSchema.__tlsLineContactReady) return;
+  if (globalForLineContactSchema.__tlsLineContactInitPromise) {
+    return globalForLineContactSchema.__tlsLineContactInitPromise;
+  }
+
+  globalForLineContactSchema.__tlsLineContactInitPromise = (async () => {
+    try {
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "LineContact" (
+          "userId" TEXT NOT NULL,
+          "displayName" TEXT NOT NULL DEFAULT 'LINE User',
+          "pictureUrl" TEXT,
+          "statusMessage" TEXT,
+          "lastInteractionAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "followedAt" TIMESTAMP(3),
+          "lastMessageText" TEXT,
+          "linkedCustomerId" TEXT,
+          "linkedCustomerName" TEXT,
+          "linkedCustomerPhone" TEXT,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "LineContact_pkey" PRIMARY KEY ("userId")
+        );
+      `);
+      await prisma.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "LineContact_lastInteractionAt_idx" ON "LineContact" ("lastInteractionAt" DESC);`
+      );
+      await prisma.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "LineContact_linkedCustomerId_idx" ON "LineContact" ("linkedCustomerId");`
+      );
+
+      const existingCount = await prisma.lineContact.count();
+      if (existingCount === 0) {
+        const legacySetting = await prisma.setting.findUnique({
+          where: { key: "lineOaContacts" },
+        });
+        if (legacySetting?.value) {
+          let parsed: LineContactRecord[] = [];
+          try {
+            const raw = JSON.parse(legacySetting.value);
+            if (Array.isArray(raw)) parsed = raw;
+          } catch {}
+
+          if (parsed.length > 0) {
+            const now = new Date();
+            const deduped = new Map<string, LineContactRecord>();
+            for (const item of parsed) {
+              if (!item?.userId || !String(item.userId).trim()) continue;
+              const uid = String(item.userId).trim();
+              if (!deduped.has(uid)) {
+                deduped.set(uid, { ...item, userId: uid });
+              }
+            }
+            const rowsToInsert = Array.from(deduped.values()).map((c) => ({
+              userId: c.userId,
+              displayName: String(c.displayName || "LINE User"),
+              pictureUrl: c.pictureUrl || null,
+              statusMessage: c.statusMessage || null,
+              lastInteractionAt: parseValidDateOrDefault(c.lastInteractionAt, now),
+              followedAt: parseOptionalDate(c.followedAt),
+              lastMessageText: c.lastMessageText || null,
+              linkedCustomerId: c.linkedCustomerId || null,
+              linkedCustomerName: c.linkedCustomerName || null,
+              linkedCustomerPhone: c.linkedCustomerPhone || null,
+              createdAt: now,
+              updatedAt: now,
+            }));
+
+            const chunkSize = 250;
+            for (let i = 0; i < rowsToInsert.length; i += chunkSize) {
+              await prisma.lineContact.createMany({
+                data: rowsToInsert.slice(i, i + chunkSize),
+                skipDuplicates: true,
+              });
+            }
+          }
+        }
+      }
+
+      globalForLineContactSchema.__tlsLineContactReady = true;
+    } catch (err) {
+      globalForLineContactSchema.__tlsLineContactInitPromise = null;
+      throw err;
+    }
+  })();
+
+  return globalForLineContactSchema.__tlsLineContactInitPromise;
+}
+
+export async function getLineContactsFromDb(limit?: number): Promise<LineContactRecord[]> {
+  await ensureLineContactTableAndMigrate();
+  const rows = await prisma.lineContact.findMany({
+    orderBy: { lastInteractionAt: "desc" },
+    ...(typeof limit === "number" && limit > 0 ? { take: limit } : { take: 20000 }),
+  });
+  return rows.map(mapLineContactRow);
+}
+
+export async function getLineContactsByUserIdsFromDb(
+  userIds: string[]
+): Promise<LineContactRecord[]> {
+  if (!userIds || userIds.length === 0) return [];
+  await ensureLineContactTableAndMigrate();
+  const rows = await prisma.lineContact.findMany({
+    where: { userId: { in: userIds } },
+  });
+  return rows.map(mapLineContactRow);
+}
+
+export async function upsertLineContactInDb(record: LineContactRecord): Promise<void> {
+  if (!record?.userId) return;
+  await ensureLineContactTableAndMigrate();
+  const now = new Date();
+  const interactionDate = parseValidDateOrDefault(record.lastInteractionAt, now);
+  const followedDate = parseOptionalDate(record.followedAt);
+
+  await prisma.lineContact.upsert({
+    where: { userId: record.userId },
+    create: {
+      userId: record.userId,
+      displayName: record.displayName || "LINE User",
+      pictureUrl: record.pictureUrl || null,
+      statusMessage: record.statusMessage || null,
+      lastInteractionAt: interactionDate,
+      followedAt: followedDate,
+      lastMessageText: record.lastMessageText || null,
+      linkedCustomerId: record.linkedCustomerId || null,
+      linkedCustomerName: record.linkedCustomerName || null,
+      linkedCustomerPhone: record.linkedCustomerPhone || null,
+      updatedAt: now,
+    },
+    update: {
+      displayName: record.displayName || "LINE User",
+      ...(record.pictureUrl !== undefined ? { pictureUrl: record.pictureUrl || null } : {}),
+      ...(record.statusMessage !== undefined ? { statusMessage: record.statusMessage || null } : {}),
+      lastInteractionAt: interactionDate,
+      ...(followedDate !== null ? { followedAt: followedDate } : {}),
+      ...(record.lastMessageText !== undefined
+        ? { lastMessageText: record.lastMessageText || null }
+        : {}),
+      ...(record.linkedCustomerId !== undefined
+        ? { linkedCustomerId: record.linkedCustomerId || null }
+        : {}),
+      ...(record.linkedCustomerName !== undefined
+        ? { linkedCustomerName: record.linkedCustomerName || null }
+        : {}),
+      ...(record.linkedCustomerPhone !== undefined
+        ? { linkedCustomerPhone: record.linkedCustomerPhone || null }
+        : {}),
+      updatedAt: now,
+    },
+  });
+}
+
+export async function getLineContactsFromLiveDbOrSetting(
+  roLiveDb: any,
+  limit = 20000
+): Promise<LineContactRecord[]> {
+  if (!roLiveDb) return [];
+  try {
+    const rows = await roLiveDb.lineContact.findMany({
+      orderBy: { lastInteractionAt: "desc" },
+      take: limit,
+    });
+    if (Array.isArray(rows) && rows.length > 0) {
+      return rows.map(mapLineContactRow);
+    }
+  } catch {
+    // Fallback if roLiveDb does not have the LineContact table yet
+  }
+  try {
+    const row = await roLiveDb.setting.findUnique({ where: { key: "lineOaContacts" } });
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      if (Array.isArray(parsed)) {
+        return limit > 0 ? parsed.slice(0, limit) : parsed;
+      }
+    }
+  } catch {}
+  return [];
+}
+
 function ensureBackgroundLineFollowerSyncLoop(): void {
+  if (isLiveMessagingDisabled()) return;
   if (isBackgroundFollowerSyncRunning) return;
   isBackgroundFollowerSyncRunning = true;
   (async () => {
@@ -213,6 +445,15 @@ export async function syncLineOaFollowersInternal(
   contacts: LineContactRecord[];
   error?: string;
 }> {
+  if (isLiveMessagingDisabled()) {
+    return {
+      success: false,
+      syncedCount: 0,
+      linkedCustomerCount: 0,
+      contacts: [],
+      error: getLiveMessagingDisabledReason("LINE"),
+    };
+  }
   try {
     const settings = await getStoredLineOaSettings("that_laundry_shop");
     if (!settings.channelAccessToken) {
@@ -225,14 +466,7 @@ export async function syncLineOaFollowersInternal(
       };
     }
 
-    const row = await prisma.setting.findUnique({ where: { key: "lineOaContacts" } });
-    let existingContacts: LineContactRecord[] = [];
-    if (row?.value) {
-      try {
-        const parsed = JSON.parse(row.value);
-        if (Array.isArray(parsed)) existingContacts = parsed;
-      } catch {}
-    }
+    const existingContacts = await getLineContactsFromDb();
     const existingById = new Map(existingContacts.map((c) => [c.userId, c]));
 
     const followerIds: string[] = [];
@@ -278,6 +512,7 @@ export async function syncLineOaFollowersInternal(
 
     let linkedCustomerCount = 0;
     const nowIso = new Date().toISOString();
+    const newlySyncedRecords: LineContactRecord[] = [];
 
     const batchSize = 60;
     for (let i = 0; i < idsToFetch.length; i += batchSize) {
@@ -329,7 +564,7 @@ export async function syncLineOaFollowersInternal(
           linkedCustomerCount++;
         }
 
-        existingById.set(prof.userId, {
+        const newRec: LineContactRecord = {
           userId: prof.userId,
           displayName: prof.displayName || "LINE User",
           pictureUrl: prof.pictureUrl,
@@ -338,17 +573,39 @@ export async function syncLineOaFollowersInternal(
           linkedCustomerId: matchedCust?.id || null,
           linkedCustomerName: matchedCust?.name || null,
           linkedCustomerPhone: isValidPhoneNumber(matchedCust?.phone) ? matchedCust!.phone : null,
-        });
+        };
+        existingById.set(prof.userId, newRec);
+        newlySyncedRecords.push(newRec);
       }
     }
 
     const mergedContacts = Array.from(existingById.values()).slice(0, 20000);
-    if (idsToFetch.length > 0 || linkedCustomerCount > 0) {
-      await prisma.setting.upsert({
-        where: { key: "lineOaContacts" },
-        update: { value: JSON.stringify(mergedContacts) },
-        create: { key: "lineOaContacts", value: JSON.stringify(mergedContacts) },
-      });
+    if (newlySyncedRecords.length > 0) {
+      const now = new Date();
+      const rows = newlySyncedRecords.map((c) => ({
+        userId: c.userId,
+        displayName: c.displayName || "LINE User",
+        pictureUrl: c.pictureUrl || null,
+        statusMessage: c.statusMessage || null,
+        lastInteractionAt: now,
+        followedAt: null,
+        lastMessageText: c.lastMessageText || null,
+        linkedCustomerId: c.linkedCustomerId || null,
+        linkedCustomerName: c.linkedCustomerName || null,
+        linkedCustomerPhone: c.linkedCustomerPhone || null,
+        createdAt: now,
+        updatedAt: now,
+      }));
+      const chunkSize = 250;
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        await prisma.lineContact.createMany({
+          data: rows.slice(i, i + chunkSize),
+          skipDuplicates: true,
+        });
+      }
+      cachedEnrichedContacts = mergedContacts;
+      cachedEnrichedContactsAt = Date.now();
+    } else if (linkedCustomerCount > 0) {
       cachedEnrichedContacts = mergedContacts;
       cachedEnrichedContactsAt = Date.now();
     }
@@ -402,18 +659,7 @@ export async function getLineOaContactsInternal(): Promise<{
       };
     }
 
-    const row = await prisma.setting.findUnique({
-      where: { key: "lineOaContacts" },
-    });
-    let contacts: LineContactRecord[] = [];
-    if (row?.value) {
-      try {
-        const parsed = JSON.parse(row.value);
-        if (Array.isArray(parsed)) {
-          contacts = parsed;
-        }
-      } catch {}
-    }
+    let contacts = await getLineContactsFromDb();
 
     if (contacts.length === 0) {
       const syncRes = await syncLineOaFollowersInternal(300);
@@ -481,30 +727,29 @@ export async function updateCachedLineContactsAfterLink(
   updatedCustomer: { id: string; name: string; phone: string | null }
 ): Promise<void> {
   try {
-    const row = await prisma.setting.findUnique({ where: { key: "lineOaContacts" } });
-    if (row?.value) {
-      const list: LineContactRecord[] = JSON.parse(row.value);
-      if (Array.isArray(list)) {
-        const next = list.map((c) =>
-          c.userId === lineUserId
-            ? {
-                ...c,
-                linkedCustomerId: updatedCustomer.id,
-                linkedCustomerName: updatedCustomer.name,
-                linkedCustomerPhone: isValidPhoneNumber(updatedCustomer.phone)
-                  ? updatedCustomer.phone
-                  : null,
-              }
-            : c
-        );
-        await prisma.setting.upsert({
-          where: { key: "lineOaContacts" },
-          update: { value: JSON.stringify(next) },
-          create: { key: "lineOaContacts", value: JSON.stringify(next) },
-        });
-        cachedEnrichedContacts = next;
-        cachedEnrichedContactsAt = Date.now();
-      }
+    await ensureLineContactTableAndMigrate();
+    const validPhone = isValidPhoneNumber(updatedCustomer.phone) ? updatedCustomer.phone : null;
+    await prisma.lineContact.updateMany({
+      where: { userId: lineUserId },
+      data: {
+        linkedCustomerId: updatedCustomer.id,
+        linkedCustomerName: updatedCustomer.name,
+        linkedCustomerPhone: validPhone,
+        updatedAt: new Date(),
+      },
+    });
+    if (cachedEnrichedContacts) {
+      cachedEnrichedContacts = cachedEnrichedContacts.map((c) =>
+        c.userId === lineUserId
+          ? {
+              ...c,
+              linkedCustomerId: updatedCustomer.id,
+              linkedCustomerName: updatedCustomer.name,
+              linkedCustomerPhone: validPhone,
+            }
+          : c
+      );
+      cachedEnrichedContactsAt = Date.now();
     }
   } catch {}
 }

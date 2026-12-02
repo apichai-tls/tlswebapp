@@ -29,7 +29,11 @@ import {
   LineMessageObject,
   LineContactRecord,
 } from '@/lib/line';
-import { getStoredLineOaSettings } from '@/lib/line-internal';
+import {
+  getStoredLineOaSettings,
+  getLineContactsFromDb,
+  getLineContactsFromLiveDbOrSetting,
+} from '@/lib/line-internal';
 import {
   markGmailEmailsAsReadBySender,
   resolveGmailCredentials,
@@ -58,6 +62,7 @@ import {
   ensureSocialInboxSchemaAndMigrate,
   loadSocialChannelConfig,
   querySocialConversations,
+  queryDeltaSocialConversations,
   queryConversationMessages,
   queryRecentSocialMessages,
   queryDeltaSocialMessages,
@@ -82,6 +87,10 @@ import {
   type WhatsAppQrState,
 } from '@/lib/whatsapp-qr-manager';
 import {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  normalizeWhatsAppLidContactId,
   resolveWhatsAppCloudCredentials,
   verifyWhatsAppCloudConnection,
   sendWhatsAppCloudApiMessage,
@@ -663,47 +672,40 @@ export async function getSocialInboxDataAction() {
     }
     const allCustomers = Array.from(customerMapById.values());
 
-    // Pull synced LINE OA contacts (merge local + live DB contacts read-only)
-    const [lineContactsRow, liveLineContactsRow, liveSocialMsgsRow] = await Promise.all([
-      prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-      roLiveDb
-        ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-        : Promise.resolve(null),
+    // Pull synced LINE OA contacts (merge local LineContact table + live DB contacts read-only)
+    const [localLineContacts, liveLineContacts, liveSocialMsgsRow] = await Promise.all([
+      getLineContactsFromDb(),
+      getLineContactsFromLiveDbOrSetting(roLiveDb),
       roLiveDb
         ? roLiveDb.setting.findUnique({ where: { key: SOCIAL_MESSAGES_KEY } }).catch(() => null)
         : Promise.resolve(null),
     ]);
 
     const mergedContactsMap = new Map<string, LineContactRecord>();
-    const ingestContactsJson = (raw?: string | null) => {
-      if (!raw) return;
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed as LineContactRecord[]) {
-            if (!item?.userId) continue;
-            const prev = mergedContactsMap.get(item.userId);
-            if (!prev) {
-              mergedContactsMap.set(item.userId, item);
-            } else {
-              mergedContactsMap.set(item.userId, {
-                ...prev,
-                ...item,
-                lastMessageText: item.lastMessageText || prev.lastMessageText,
-                lastInteractionAt:
-                  item.lastInteractionAt && prev.lastInteractionAt
-                    ? new Date(item.lastInteractionAt) > new Date(prev.lastInteractionAt)
-                      ? item.lastInteractionAt
-                      : prev.lastInteractionAt
-                    : item.lastInteractionAt || prev.lastInteractionAt,
-              });
-            }
-          }
+    const ingestContactsList = (parsed?: LineContactRecord[] | null) => {
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (!item?.userId) continue;
+        const prev = mergedContactsMap.get(item.userId);
+        if (!prev) {
+          mergedContactsMap.set(item.userId, item);
+        } else {
+          mergedContactsMap.set(item.userId, {
+            ...prev,
+            ...item,
+            lastMessageText: item.lastMessageText || prev.lastMessageText,
+            lastInteractionAt:
+              item.lastInteractionAt && prev.lastInteractionAt
+                ? new Date(item.lastInteractionAt) > new Date(prev.lastInteractionAt)
+                  ? item.lastInteractionAt
+                  : prev.lastInteractionAt
+                : item.lastInteractionAt || prev.lastInteractionAt,
+          });
         }
-      } catch {}
+      }
     };
-    ingestContactsJson(lineContactsRow?.value);
-    ingestContactsJson(liveLineContactsRow?.value);
+    ingestContactsList(localLineContacts);
+    ingestContactsList(liveLineContacts);
     const lineContacts = Array.from(mergedContactsMap.values());
 
     let didMutate = false;
@@ -1334,20 +1336,28 @@ export async function createWhatsAppChatAction(input: {
     });
 
     const countryCode = input.countryCode || '66';
-    const e164Phone = formatPhoneForWhatsApp(input.phone, countryCode);
+    const rawPhoneOrId = (input.phone || '').trim();
+    const targetIsBsuid = isWhatsAppBsuid(rawPhoneOrId);
+    const targetIsLid = isWhatsAppLidId(rawPhoneOrId);
+    const targetIsNonPhone = targetIsBsuid || targetIsLid;
+    const e164Phone = targetIsBsuid
+      ? rawPhoneOrId
+      : targetIsLid
+      ? normalizeWhatsAppLidContactId(rawPhoneOrId)
+      : formatPhoneForWhatsApp(rawPhoneOrId, countryCode);
 
-    if (!e164Phone || e164Phone.length < 7) {
+    if (!e164Phone || (!targetIsNonPhone && e164Phone.length < 7)) {
       return {
         success: false,
-        error: 'Please enter a valid phone number for WhatsApp.',
+        error: 'Please enter a valid phone number or WhatsApp ID.',
       };
     }
 
-    const displayPhone = formatDisplayPhone(e164Phone, countryCode);
+    const displayPhone = targetIsNonPhone ? '' : formatDisplayPhone(e164Phone, countryCode);
     const config = await loadSocialChannelConfig();
 
     // Check if phone matches an existing CRM customer
-    const phoneKey = normalizePhoneKey(e164Phone);
+    const phoneKey = targetIsNonPhone ? '' : normalizePhoneKey(e164Phone);
     const allCustomers = await prisma.customer.findMany({
       select: {
         id: true,
@@ -1362,10 +1372,12 @@ export async function createWhatsAppChatAction(input: {
 
     let matchedCustomer = input.customerId
       ? allCustomers.find((c) => c.id === input.customerId)
-      : allCustomers.find((c) => normalizePhoneKey(c.phone) === phoneKey);
+      : phoneKey
+      ? allCustomers.find((c) => normalizePhoneKey(c.phone) === phoneKey)
+      : undefined;
 
     // Optionally create a new CRM customer if requested and not found
-    if (!matchedCustomer && input.createCrmCustomerIfNew && input.contactName?.trim()) {
+    if (!matchedCustomer && !targetIsNonPhone && input.createCrmCustomerIfNew && input.contactName?.trim()) {
       const localPhone = e164Phone.startsWith('66') ? `0${e164Phone.slice(2)}` : `+${e164Phone}`;
       const createdCust = await prisma.customer.create({
         data: {
@@ -1391,13 +1403,13 @@ export async function createWhatsAppChatAction(input: {
       input.contactName?.trim() ||
       matchedCustomer?.name ||
       displayPhone ||
-      `WhatsApp +${e164Phone}`;
+      (targetIsNonPhone ? e164Phone : `WhatsApp +${e164Phone}`);
 
-    // Check if a WhatsApp conversation already exists for this phone or customer
+    // Check if a WhatsApp conversation already exists for this phone/ID or customer
     const existingConv = await findSocialConversationForContact({
       channel: 'whatsapp',
       externalContactId: e164Phone,
-      contactPhone: displayPhone,
+      contactPhone: displayPhone || undefined,
       customerId: matchedCustomer?.id,
     });
 
@@ -1408,8 +1420,10 @@ export async function createWhatsAppChatAction(input: {
         ...existingConv,
         externalContactId: e164Phone,
         contactName: resolvedName || existingConv.contactName,
-        contactPhone: displayPhone,
-        contactHandle: `+${e164Phone}`,
+        contactPhone: displayPhone || existingConv.contactPhone,
+        contactHandle: targetIsNonPhone
+          ? existingConv.contactHandle || e164Phone
+          : `+${e164Phone}`,
         customerId: matchedCustomer?.id || existingConv.customerId || null,
         customerName: matchedCustomer?.name || existingConv.customerName || null,
         customerMemberId:
@@ -1426,7 +1440,7 @@ export async function createWhatsAppChatAction(input: {
         externalContactId: e164Phone,
         contactName: resolvedName,
         contactPhone: displayPhone,
-        contactHandle: `+${e164Phone}`,
+        contactHandle: targetIsNonPhone ? e164Phone : `+${e164Phone}`,
         customerId: matchedCustomer?.id || null,
         customerName: matchedCustomer?.name || null,
         customerMemberId: matchedCustomer?.memberId || null,
@@ -1455,49 +1469,37 @@ export async function createWhatsAppChatAction(input: {
       let externalError: string | undefined;
 
       const waCreds = resolveWhatsAppCloudCredentials(config.whatsapp);
-      const preferCloudApi = config.whatsapp.mode === 'cloud_api' && waCreds.isConfigured;
+      const waQr = await getWhatsAppQrStatusAsync(true);
+      let qrUncertain = false;
 
-      // Priority 1: If Meta WhatsApp Business Cloud API is active and configured, dispatch via Official Graph API
-      if (preferCloudApi) {
-        const cloudSend = await sendWhatsAppCloudApiMessage({
-          phoneNumberId: waCreds.phoneNumberId,
-          accessToken: waCreds.accessToken,
-          toPhoneE164: e164Phone,
-          customerName: conversation.customerName || conversation.contactName,
+      // Priority 1: Direct WhatsApp QR Link (Linked Devices) so outbound messages also appear on WhatsApp Web & Mobile App!
+      if (waQr.status === 'connected' || waQr.status === 'connecting') {
+        const qrSendRes = await sendDirectWhatsAppQrMessage({
+          phone: e164Phone,
+          countryCode,
           text: msgText,
         });
-        if (cloudSend.delivered) {
-          deliveryMethod = 'whatsapp_cloud_api';
+        if (qrSendRes.ok) {
+          deliveryMethod = 'whatsapp_gateway_api';
           status = 'delivered';
-          externalMessageId = cloudSend.externalMessageId;
+          externalError = undefined;
         } else {
-          externalError = cloudSend.error;
-        }
-      }
-
-      // Priority 2: If Direct WhatsApp QR Link (Linked Devices) is connected and message not yet delivered, send directly!
-      if (status !== 'delivered') {
-        const waQr = await getWhatsAppQrStatusAsync();
-        if (waQr.status === 'connected' || waQr.status === 'connecting') {
-          const qrSendRes = await sendDirectWhatsAppQrMessage({
-            phone: e164Phone,
-            countryCode,
-            text: msgText,
-          });
-          if (qrSendRes.ok) {
+          externalError = qrSendRes.error;
+          if (qrSendRes.uncertain) {
+            // QR holder may already have delivered it — never resend via Cloud API (duplicate risk)
+            qrUncertain = true;
             deliveryMethod = 'whatsapp_gateway_api';
-            status = 'delivered';
-            externalError = undefined;
           }
         }
       }
 
-      // Priority 3: Fallback to Cloud API if configured even if mode was not explicitly set to cloud_api
-      if (status !== 'delivered' && !preferCloudApi && waCreds.isConfigured) {
+      // Priority 2: Automatic fallback to Official Meta WhatsApp Business Cloud API if QR is unlinked or failed
+      if (status !== 'delivered' && !qrUncertain && !targetIsLid && waCreds.isConfigured) {
         const cloudSend = await sendWhatsAppCloudApiMessage({
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
           toPhoneE164: e164Phone,
+          toBsuid: targetIsBsuid ? e164Phone : undefined,
           customerName: conversation.customerName || conversation.contactName,
           text: msgText,
         });
@@ -1506,6 +1508,8 @@ export async function createWhatsAppChatAction(input: {
           status = 'delivered';
           externalMessageId = cloudSend.externalMessageId;
           externalError = undefined;
+        } else {
+          externalError = cloudSend.error;
         }
       }
 
@@ -1774,28 +1778,24 @@ export async function sendSocialMessageAction(input: {
         : text;
 
     const waCreds = resolveWhatsAppCloudCredentials(config.whatsapp);
-    // Always check QR Linked Device status even when Cloud API is active so Dual-Sync
-    // (Cloud API + Linked WhatsApp QR Bridge) works seamlessly without disabling QR!
+    // Always check QR Linked Device status so Dual-Sync keeps Omni Chat & WhatsApp Web 100% synced in both directions!
     const waQr =
       conv.channel === 'whatsapp'
         ? await getWhatsAppQrStatusAsync(true)
         : { status: 'disconnected' as const };
-    const useWaCloudApi =
-      conv.channel === 'whatsapp' &&
-      waCreds.isConfigured &&
-      (config.whatsapp.mode === 'cloud_api' ||
-        !(waQr.status === 'connected' || waQr.status === 'connecting'));
-
     const hasQrLinked =
       conv.channel === 'whatsapp' &&
-      !useWaCloudApi &&
       (waQr.status === 'connected' || waQr.status === 'connecting');
+    const useWaCloudApi =
+      conv.channel === 'whatsapp' &&
+      !hasQrLinked &&
+      waCreds.isConfigured;
 
-    // Resolve public HTTPS URLs for any image, video & file attachments when needed by external HTTP APIs
+    // Resolve public HTTPS URLs for any image, video & file attachments when needed by external HTTP APIs (including Cloud API fallback)
     const resolvedImageUrls: string[] = [];
     const resolvedVideoAttachments: Array<{ url: string; previewUrl?: string; name?: string }> = [];
     const resolvedFileAttachments: Array<{ url: string; name?: string }> = [];
-    if ((!hasQrLinked || useWaCloudApi) && attachments.length > 0) {
+    if ((conv.channel !== 'whatsapp' || waCreds.isConfigured || !hasQrLinked) && attachments.length > 0) {
       for (const att of attachments) {
         if (att.type === 'image' && att.url) {
           const httpsUrl = await resolvePublicHttpsImageUrl(att.url);
@@ -1830,7 +1830,6 @@ export async function sendSocialMessageAction(input: {
     let whatsappUrl: string | undefined;
     let whatsappWebUrl: string | undefined;
     let whatsappProtocolUrl: string | undefined;
-    let pendingWaQrPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
     // 1. Real LINE OA API Delivery (@thatlaundryshop & @050ehvzb)
     if (conv.channel === 'line') {
@@ -1875,6 +1874,7 @@ export async function sendSocialMessageAction(input: {
             if (pushRes.ok) {
               status = 'delivered';
             } else {
+              status = 'failed';
               externalError = pushRes.error;
             }
           }
@@ -1883,9 +1883,12 @@ export async function sendSocialMessageAction(input: {
     }
     // 2. WhatsApp Live Delivery (Cloud API, Self-Hosted/QR Gateway API, or Live Web/App Bridge)
     else if (conv.channel === 'whatsapp') {
-      const targetPhone = conv.externalContactId || conv.contactPhone || '';
+      const targetRaw = (conv.externalContactId || conv.contactPhone || '').trim();
+      const targetIsBsuid = isWhatsAppBsuid(targetRaw);
+      const targetIsLid = isWhatsAppLidId(targetRaw);
+      const targetIsNonPhone = isWhatsAppNonPhoneId(targetRaw);
       const cc = config.whatsapp.defaultCountryCode || '66';
-      const e164 = formatPhoneForWhatsApp(targetPhone, cc);
+      const e164 = targetIsNonPhone ? targetRaw : formatPhoneForWhatsApp(targetRaw, cc);
       const waBody =
         resolvedImageUrls.length > 0 && outboundTextWithQuote
           ? `${outboundTextWithQuote}\n\n📷 Photo: ${resolvedImageUrls.join('\n')}`
@@ -1893,12 +1896,40 @@ export async function sendSocialMessageAction(input: {
           ? `📷 Photo: ${resolvedImageUrls.join('\n')}`
           : outboundTextWithQuote;
 
-      whatsappUrl = buildWhatsAppUrl(targetPhone, waBody, cc);
-      whatsappWebUrl = buildWhatsAppWebUrl(targetPhone, waBody, cc);
-      whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetPhone, waBody, cc);
+      if (!targetIsNonPhone) {
+        whatsappUrl = buildWhatsAppUrl(targetRaw, waBody, cc);
+        whatsappWebUrl = buildWhatsAppWebUrl(targetRaw, waBody, cc);
+        whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetRaw, waBody, cc);
+      }
 
-      // Mode A: Official Meta WhatsApp Business Cloud API (Priority when cloud_api is selected or configured)
-      if (useWaCloudApi) {
+      // Priority 1: Built-in Direct WhatsApp QR Link (Linked Devices — 100% synced onto WhatsApp Web & Mobile App!)
+      let waQrSendUncertain = false;
+      if (hasQrLinked) {
+        const qrRes = await sendDirectWhatsAppQrMessage({
+          phone: targetRaw,
+          countryCode: cc,
+          text: outboundTextWithQuote,
+          attachments,
+        });
+        if (qrRes.ok) {
+          deliveryMethod = 'whatsapp_gateway_api';
+          status = 'delivered';
+          externalError = undefined;
+        } else {
+          deliveryMethod = 'whatsapp_gateway_api';
+          externalError = qrRes.error || 'WhatsApp QR send failed';
+          if (qrRes.uncertain) {
+            // QR holder claimed it and may already have delivered it — never resend via Cloud API (duplicate risk)
+            waQrSendUncertain = true;
+          } else if (targetIsLid || !waCreds.isConfigured) {
+            // @lid cannot fall back to Cloud API (or Cloud API is unconfigured): surface failure instead of leaving "sent"
+            status = 'failed';
+          }
+        }
+      }
+
+      // Priority 2: Official Meta WhatsApp Business Cloud API (Primary when QR is unlinked, or instant automatic fallback if QR send failed)
+      if (status !== 'delivered' && !waQrSendUncertain && !targetIsLid && waCreds.isConfigured) {
         deliveryMethod = 'whatsapp_cloud_api';
         const targetReplyMsg = input.replyTo?.messageId
           ? await prisma.socialMessage.findUnique({
@@ -1914,6 +1945,7 @@ export async function sendSocialMessageAction(input: {
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
           toPhoneE164: e164,
+          toBsuid: targetIsBsuid ? targetRaw : undefined,
           customerName: conv.customerName || conv.contactName,
           text: replyWamid ? text : outboundTextWithQuote,
           resolvedImageUrls,
@@ -1925,51 +1957,18 @@ export async function sendSocialMessageAction(input: {
         if (cloudSend.delivered) {
           status = 'delivered';
           externalMessageId = cloudSend.externalMessageId;
+          externalError = cloudSend.error || undefined;
         } else {
-          externalError = cloudSend.error;
-        }
-      }
-
-      // Mode 0: Built-in Direct WhatsApp QR Link (Linked Devices — 100% Free & 2-Way Sync)
-      if (
-        status !== 'delivered' &&
-        (hasQrLinked || (waQr.status === 'connected' || waQr.status === 'connecting'))
-      ) {
-        deliveryMethod = 'whatsapp_gateway_api';
-        status = 'delivered';
-        externalError = undefined;
-        // Launch WhatsApp socket send concurrently with DB save below for minimum latency
-        pendingWaQrPromise = sendDirectWhatsAppQrMessage({
-          phone: targetPhone,
-          countryCode: cc,
-          text: outboundTextWithQuote,
-          attachments,
-        });
-      }
-
-      // Fallback to Cloud API if QR was attempted first and Cloud API is available
-      if (status !== 'delivered' && !useWaCloudApi && waCreds.isConfigured) {
-        deliveryMethod = 'whatsapp_cloud_api';
-        const cloudSend = await sendWhatsAppCloudApiMessage({
-          phoneNumberId: waCreds.phoneNumberId,
-          accessToken: waCreds.accessToken,
-          toPhoneE164: e164,
-          text: outboundTextWithQuote,
-          resolvedImageUrls,
-          videoAttachments: resolvedVideoAttachments,
-          fileAttachments: resolvedFileAttachments,
-        });
-        if (cloudSend.delivered) {
-          status = 'delivered';
-          externalMessageId = cloudSend.externalMessageId;
-        } else {
+          // Both QR (if attempted) and Cloud API failed — mark failed so staff see the red retry state
           externalError = cloudSend.error;
           deliveryMethod = 'whatsapp_web_bridge';
+          status = 'failed';
         }
       }
       // Mode B: Custom WhatsApp QR / REST Gateway API (WAHA / Evolution / Baileys / UltraMsg)
       else if (
         status !== 'delivered' &&
+        !waQrSendUncertain &&
         config.whatsapp.mode === 'gateway_api' &&
         config.whatsapp.gatewayUrl?.trim() &&
         isSafeExternalHttpUrl(config.whatsapp.gatewayUrl)
@@ -2002,17 +2001,17 @@ export async function sendSocialMessageAction(input: {
             status = 'delivered';
           } else {
             deliveryMethod = 'whatsapp_web_bridge';
-            status = 'delivered';
+            status = externalError ? 'failed' : 'delivered';
           }
         } catch {
           deliveryMethod = 'whatsapp_web_bridge';
-          status = 'delivered';
+          status = externalError ? 'failed' : 'delivered';
         }
       }
       // Mode C: Live WhatsApp Web / Native App Bridge (only if QR is NOT linked and not already delivered)
       else if (status !== 'delivered' && !hasQrLinked) {
         deliveryMethod = 'whatsapp_web_bridge';
-        status = 'delivered';
+        status = externalError ? 'failed' : 'delivered';
       }
     }
     // 3. Facebook Messenger & Instagram Direct Live Delivery via Meta Graph API
@@ -2073,6 +2072,14 @@ export async function sendSocialMessageAction(input: {
     // 5. Gmail / Email Live Delivery via SMTP
     else if (conv.channel === 'email') {
       deliveryMethod = 'gmail_smtp';
+      const targetEmail = (conv.externalContactId || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        return {
+          success: false,
+          error:
+            'รายการ Booking นี้ไม่มีอีเมลลูกค้า กรุณาติดต่อลูกค้าทาง WhatsApp หรือโทรศัพท์แทน',
+        };
+      }
       const customSubj = (input.emailSubject || '').trim();
       const rawLastSubj = (conv.lastMessageText || '').match(/^📧\s+([^\n]+)/)?.[1]?.trim();
       const replySubject = customSubj
@@ -2184,27 +2191,11 @@ export async function sendSocialMessageAction(input: {
       updatedAt: nowIso,
     };
 
-    let committed = await insertSocialMessageAndTouchConversation({
+    const committed = await insertSocialMessageAndTouchConversation({
       message: newMsg,
       conversation: updatedConv,
       incrementUnread: false,
     });
-
-    if (pendingWaQrPromise) {
-      const qrRes = await pendingWaQrPromise;
-      if (!qrRes.ok) {
-        await prisma.socialMessage.update({
-          where: { id: committed.message.id },
-          data: { status: 'failed', externalError: qrRes.error || 'WhatsApp QR send failed' },
-        });
-        const v = await bumpSocialStoreVersion();
-        committed = {
-          ...committed,
-          message: { ...committed.message, status: 'failed', externalError: qrRes.error },
-          version: v,
-        };
-      }
-    }
 
     try {
       const { publishOrderEvent } = await import('@/lib/realtime-bus');
@@ -2647,81 +2638,27 @@ export async function saveSocialChannelConfigAction(newConfig: SocialChannelConf
 
 const globalForExternalPoll = globalThis as unknown as {
   __tlsLastExternalSocialPollAt?: number;
+  __tlsExternalSocialSyncInFlight?: boolean;
 };
 
-/**
- * Ultra-fast live polling action:
- * - Checks a 20-byte version stamp first; if nothing changed, returns `{ unchanged: true }` in <20ms (zero 4MB blob download!).
- * - Throttles slow external Telegram/LINE-contact sync to once every 12s so live UI sync never stalls.
- * - Supports delta message delivery (`deltaMessages`) so the browser doesn't re-download 5,000 old messages.
- */
-export async function pollLiveChannelUpdatesAction(opts?: {
-  clientVersion?: string;
-  lastMsgTimestamp?: string;
-  forceFull?: boolean;
-}) {
+async function runExternalSocialChannelSyncInBackground(): Promise<void> {
+  if (globalForExternalPoll.__tlsExternalSocialSyncInFlight) return;
+  globalForExternalPoll.__tlsExternalSocialSyncInFlight = true;
   try {
-    await assertServerActionAuthorized({ forbidRoles: ['rider'] });
-    return await pollLiveChannelUpdatesInternal(opts);
-  } catch (err: any) {
-    console.error('[pollLiveChannelUpdatesAction] Error:', err);
-    return {
-      success: false,
-      error: err?.message || 'Failed to poll live channels',
-    };
-  }
-}
-
-async function pollLiveChannelUpdatesInternal(opts?: {
-  clientVersion?: string;
-  lastMsgTimestamp?: string;
-  forceFull?: boolean;
-}) {
-  try {
-    const nowMs = Date.now();
-    const lastExtPoll = globalForExternalPoll.__tlsLastExternalSocialPollAt || 0;
-    const shouldRunExternalPoll = Boolean(opts?.forceFull) || nowMs - lastExtPoll >= 12_000;
-
-    // Always force fresh DB version check on poll so multi-instance Cloud Run stays 100% in sync
-    const dbVersion = await getSocialStoreVersion(true);
-    if (
-      !opts?.forceFull &&
-      opts?.clientVersion &&
-      dbVersion !== '0' &&
-      opts.clientVersion === dbVersion
-    ) {
-      // If external poll (Telegram) is due, fire internal non-auth helper asynchronously in background
-      // so this poll returns in ~1ms instead of blocking 500ms waiting on api.telegram.org!
-      if (shouldRunExternalPoll) {
-        globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
-        void pollLiveChannelUpdatesInternal({ forceFull: true }).catch(() => {});
-      }
-      return {
-        success: true,
-        unchanged: true,
-        version: dbVersion,
-        serverTime: new Date().toISOString(),
-      };
-    }
-
     await ensureSocialInboxSchemaAndMigrate();
     const config = await loadSocialChannelConfig();
-    let currentVersion = dbVersion;
-    let didMutate = false;
     let configMutated = false;
 
-    if (shouldRunExternalPoll) {
-      globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
-      void processPendingSocialMediaJobs().catch(() => {});
-      const gmailCreds = resolveGmailCredentials(config.email);
-      if (config.email?.enabled && gmailCreds.isConfigured) {
-        void syncGmailInboxMessages(config.email, { force: false, limit: 20 }).catch(() => {});
-      }
+    await processPendingSocialMediaJobs().catch(() => {});
+
+    const gmailCreds = resolveGmailCredentials(config.email);
+    if (config.email?.enabled && gmailCreds.isConfigured) {
+      await syncGmailInboxMessages(config.email, { force: false, limit: 20 }).catch(() => {});
     }
 
-    // 1. Live Telegram Bot API Polling (throttled every 12s so it never blocks 2s UI sync)
+    // 1. Live Telegram Bot API Polling (runs asynchronously so UI polls & message sends NEVER stall)
     const botToken = config.telegram.botToken?.trim();
-    if (shouldRunExternalPoll && config.telegram.enabled && botToken) {
+    if (config.telegram.enabled && botToken) {
       try {
         const offset = (config.telegram.lastUpdateId || 0) + 1;
         const tgRes = await fetch(
@@ -2750,7 +2687,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                 externalContactId: mChatId,
               });
               if (!existingGroup) {
-                const upserted = await upsertSocialConversationRow(
+                await upsertSocialConversationRow(
                   {
                     id: `conv_tg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
                     channel: 'telegram',
@@ -2767,8 +2704,6 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                   },
                   true
                 );
-                if (upserted.version) currentVersion = upserted.version;
-                didMutate = true;
               }
               continue;
             }
@@ -2891,7 +2826,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
                 : `📎 [Sent a file: ${attachments[0]?.name || 'Document'}]`);
             const previewText = isGroupChat ? `${senderName}: ${displayBody}` : displayBody;
 
-            const rec = await recordInboundSocialMessageInternal({
+            await recordInboundSocialMessageInternal({
               channel: 'telegram',
               externalContactId: chatId,
               contactName: threadContactName,
@@ -2901,9 +2836,6 @@ async function pollLiveChannelUpdatesInternal(opts?: {
               deliveryMethod: 'telegram_bot_api',
               createdAt: nowIso,
             });
-            if (rec.success && !(rec as any).deduped) {
-              didMutate = true;
-            }
           }
 
           if (maxUpdateId > (config.telegram.lastUpdateId || 0)) {
@@ -2911,7 +2843,7 @@ async function pollLiveChannelUpdatesInternal(opts?: {
             configMutated = true;
           }
         }
-      } catch (e) {
+      } catch {
         // Ignore transient Telegram polling errors
       }
     }
@@ -2925,96 +2857,171 @@ async function pollLiveChannelUpdatesInternal(opts?: {
       invalidateSocialStoreCache();
     }
 
-    // Sync any newly arrived LINE OA webhook messages from lineOaContacts (throttled every 12s)
-    if (shouldRunExternalPoll) try {
+    // 2. Batched LINE OA webhook contact backfill (single batched conversation lookup instead of 60 N+1 queries)
+    try {
       const roLiveDb = getReadOnlyLiveLineDb();
-      const [localLineRow, liveLineRow] = await Promise.all([
-        prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-        roLiveDb
-          ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-          : Promise.resolve(null),
+      const [localRecentContacts, liveRecentContacts] = await Promise.all([
+        getLineContactsFromDb(30),
+        getLineContactsFromLiveDbOrSetting(roLiveDb, 30),
       ]);
 
-      for (const raw of [localLineRow?.value, liveLineRow?.value]) {
-        if (!raw) continue;
-        const contacts: LineContactRecord[] = JSON.parse(raw);
+      const mergedByUid = new Map<string, (typeof localRecentContacts)[number]>();
+      for (const contacts of [localRecentContacts, liveRecentContacts]) {
         if (!Array.isArray(contacts)) continue;
         for (const lc of contacts.slice(0, 30)) {
           if (!lc?.userId || !lc.lastMessageText || lc.lastMessageText === '[Followed LINE OA]') {
             continue;
           }
-          const ts = lc.lastInteractionAt || new Date().toISOString();
-          const msgId = `msg_line_wh_${lc.userId.slice(-8)}_${new Date(ts).getTime()}`;
-          const existingConv = await findSocialConversationForContact({
+          const prev = mergedByUid.get(lc.userId);
+          if (
+            !prev ||
+            new Date(lc.lastInteractionAt || 0).getTime() >=
+              new Date(prev.lastInteractionAt || 0).getTime()
+          ) {
+            mergedByUid.set(lc.userId, lc);
+          }
+        }
+      }
+
+      const userIds = Array.from(mergedByUid.keys());
+      if (userIds.length > 0) {
+        const existingConvRows = await prisma.socialConversation.findMany({
+          where: {
             channel: 'line',
-            externalContactId: lc.userId,
+            externalContactId: { in: userIds },
+          },
+          select: {
+            id: true,
+            externalContactId: true,
+            contactName: true,
+            lastMessageText: true,
+            lastMessageDirection: true,
+            lastMessageAt: true,
+          },
+        });
+        const convByUid = new Map(existingConvRows.map((c) => [c.externalContactId, c]));
+
+        for (const lc of mergedByUid.values()) {
+          const lineText = lc.lastMessageText;
+          if (!lineText) continue;
+          const existingConv = convByUid.get(lc.userId);
+          if (!existingConv) continue;
+          if (existingConv.lastMessageText === lineText) continue;
+          const lcMs = new Date(lc.lastInteractionAt || 0).getTime();
+          const convMs = new Date(existingConv.lastMessageAt || 0).getTime();
+          if (existingConv.lastMessageDirection === 'outbound' && lcMs <= convMs) {
+            continue;
+          }
+
+          const hasSameText = await prisma.socialMessage.findFirst({
+            where: {
+              conversationId: existingConv.id,
+              text: lineText,
+            },
+            select: { id: true },
           });
-          if (existingConv && existingConv.lastMessageText !== lc.lastMessageText) {
-            const hasSameText = await prisma.socialMessage.findFirst({
-              where: {
-                conversationId: existingConv.id,
-                text: lc.lastMessageText,
-              },
-              select: { id: true },
+          if (!hasSameText) {
+            const ts = lc.lastInteractionAt || new Date().toISOString();
+            const msgId = `msg_line_wh_${lc.userId.slice(-8)}_${new Date(ts).getTime()}`;
+            await recordInboundSocialMessageInternal({
+              channel: 'line',
+              externalContactId: lc.userId,
+              contactName: lc.displayName || existingConv.contactName,
+              text: lineText,
+              messageId: msgId,
+              deliveryMethod: 'line_api',
+              createdAt: ts,
             });
-            if (!hasSameText) {
-              const rec = await recordInboundSocialMessageInternal({
-                channel: 'line',
-                externalContactId: lc.userId,
-                contactName: lc.displayName || existingConv.contactName,
-                text: lc.lastMessageText,
-                messageId: msgId,
-                deliveryMethod: 'line_api',
-                createdAt: ts,
-              });
-              if (rec.success && !(rec as any).deduped) {
-                didMutate = true;
-              }
-            }
           }
         }
       }
     } catch {}
+  } finally {
+    globalForExternalPoll.__tlsExternalSocialSyncInFlight = false;
+  }
+}
 
-    currentVersion = await getSocialStoreVersion(true);
+/**
+ * Ultra-fast live polling action:
+ * - Checks a 20-byte version stamp first; if nothing changed, returns `{ unchanged: true }` in <20ms!
+ * - Offloads external Telegram/Gmail/LINE-contact sync asynchronously every 15s so live UI sync never stalls.
+ * - Supports delta conversation + delta message delivery (`deltaConversations`, `deltaMessages`) so 1,000+ rows are never re-downloaded on every poll.
+ */
+export async function pollLiveChannelUpdatesAction(opts?: {
+  clientVersion?: string;
+  lastMsgTimestamp?: string;
+  forceFull?: boolean;
+}) {
+  try {
+    await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    return await pollLiveChannelUpdatesInternal(opts);
+  } catch (err: any) {
+    console.error('[pollLiveChannelUpdatesAction] Error:', err);
+    return {
+      success: false,
+      error: err?.message || 'Failed to poll live channels',
+    };
+  }
+}
 
+async function pollLiveChannelUpdatesInternal(opts?: {
+  clientVersion?: string;
+  lastMsgTimestamp?: string;
+  forceFull?: boolean;
+}) {
+  try {
+    const nowMs = Date.now();
+    const lastExtPoll = globalForExternalPoll.__tlsLastExternalSocialPollAt || 0;
+    const shouldRunExternalPoll = Boolean(opts?.forceFull) || nowMs - lastExtPoll >= 15_000;
+    if (shouldRunExternalPoll && !globalForExternalPoll.__tlsExternalSocialSyncInFlight) {
+      globalForExternalPoll.__tlsLastExternalSocialPollAt = nowMs;
+      void runExternalSocialChannelSyncInBackground().catch(() => {});
+    }
+
+    // Always force fresh DB version check on poll so multi-instance Cloud Run stays 100% in sync
+    const dbVersion = await getSocialStoreVersion(true);
     if (
-      !didMutate &&
       !opts?.forceFull &&
       opts?.clientVersion &&
-      opts.clientVersion === currentVersion
+      dbVersion !== '0' &&
+      opts.clientVersion === dbVersion
     ) {
       return {
         success: true,
         unchanged: true,
-        version: currentVersion,
+        version: dbVersion,
         serverTime: new Date().toISOString(),
       };
     }
 
-    const conversations = await querySocialConversations(1000);
-
-    // Delta message delivery when client already has history loaded
+    // Delta conversation + delta message delivery when client already has history loaded
     if (opts?.lastMsgTimestamp && !opts?.forceFull) {
       const cutoffMs = new Date(opts.lastMsgTimestamp).getTime() - 10_000;
       if (Number.isFinite(cutoffMs)) {
-        const deltaMessages = await queryDeltaSocialMessages(new Date(cutoffMs), 500);
+        const sinceDate = new Date(cutoffMs);
+        const [deltaConversations, deltaMessages] = await Promise.all([
+          queryDeltaSocialConversations(sinceDate, 150),
+          queryDeltaSocialMessages(sinceDate, 500),
+        ]);
         return {
           success: true,
           unchanged: false,
-          version: currentVersion,
-          conversations,
+          version: dbVersion,
+          deltaConversations,
           deltaMessages,
           serverTime: new Date().toISOString(),
         };
       }
     }
 
-    const messages = await queryRecentSocialMessages(500);
+    const [conversations, messages] = await Promise.all([
+      querySocialConversations(1000),
+      queryRecentSocialMessages(500),
+    ]);
     return {
       success: true,
       unchanged: false,
-      version: currentVersion,
+      version: dbVersion,
       conversations,
       messages,
       serverTime: new Date().toISOString(),
@@ -3350,8 +3357,8 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
     };
 
     const [
-      localLineRow,
-      liveLineRow,
+      localLineContacts,
+      liveLineContacts,
       localFollowMsgs,
       liveFollowMsgs,
       localCustomers,
@@ -3359,10 +3366,8 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
       localJobs,
       liveJobs,
     ] = await Promise.all([
-      prisma.setting.findUnique({ where: { key: 'lineOaContacts' } }),
-      roLiveDb
-        ? roLiveDb.setting.findUnique({ where: { key: 'lineOaContacts' } }).catch(() => null)
-        : Promise.resolve(null),
+      getLineContactsFromDb(),
+      getLineContactsFromLiveDbOrSetting(roLiveDb),
       prisma.socialMessage.findMany({
         where: {
           channel: 'line',
@@ -3522,28 +3527,24 @@ export async function getLineFollowersMarketingReportAction(): Promise<{
     }
 
     const contactByUid = new Map<string, LineContactRecord>();
-    for (const raw of [liveLineRow?.value, localLineRow?.value]) {
-      if (!raw) continue;
-      try {
-        const parsed: LineContactRecord[] = JSON.parse(raw);
-        if (!Array.isArray(parsed)) continue;
-        for (const c of parsed) {
-          if (!c?.userId) continue;
-          const existing = contactByUid.get(c.userId);
-          if (!existing) {
-            contactByUid.set(c.userId, c);
-          } else {
-            contactByUid.set(c.userId, {
-              ...existing,
-              ...c,
-              followedAt: c.followedAt || existing.followedAt,
-              linkedCustomerId: c.linkedCustomerId || existing.linkedCustomerId,
-              linkedCustomerName: c.linkedCustomerName || existing.linkedCustomerName,
-              linkedCustomerPhone: c.linkedCustomerPhone || existing.linkedCustomerPhone,
-            });
-          }
+    for (const parsed of [liveLineContacts, localLineContacts]) {
+      if (!Array.isArray(parsed)) continue;
+      for (const c of parsed) {
+        if (!c?.userId) continue;
+        const existing = contactByUid.get(c.userId);
+        if (!existing) {
+          contactByUid.set(c.userId, c);
+        } else {
+          contactByUid.set(c.userId, {
+            ...existing,
+            ...c,
+            followedAt: c.followedAt || existing.followedAt,
+            linkedCustomerId: c.linkedCustomerId || existing.linkedCustomerId,
+            linkedCustomerName: c.linkedCustomerName || existing.linkedCustomerName,
+            linkedCustomerPhone: c.linkedCustomerPhone || existing.linkedCustomerPhone,
+          });
         }
-      } catch {}
+      }
     }
 
     const allContacts = Array.from(contactByUid.values());

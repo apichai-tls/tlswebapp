@@ -6,7 +6,13 @@ const config: CapacitorConfig = {
   webDir: 'public',
   server: {
     url: 'https://app.thatlaundryshop.com/rider',
-    cleartext: true
+    cleartext: false,
+    errorPath: 'rider-offline.html'
+  },
+  plugins: {
+    CapacitorCookies: {
+      enabled: true
+    }
   },
   android: {
     useLegacyBridge: true

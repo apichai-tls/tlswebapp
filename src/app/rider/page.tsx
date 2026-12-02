@@ -67,7 +67,9 @@ import {
   Paperclip,
   AlertTriangle,
   RotateCcw,
-  Download
+  Download,
+  Search,
+  Sparkles
 } from "lucide-react";
 import { toast } from "sonner";
 import Link from "next/link";
@@ -109,6 +111,11 @@ const cardVariants = {
 import { useRiders } from "@/lib/use-riders";
 import { riderStore, shopStore, realtimeStore } from "@/lib/store";
 import { api } from "@/lib/api";
+import {
+  initRiderLocalNotifications,
+  dispatchRiderJobNotification,
+  isAfter10AmBangkok,
+} from "@/lib/rider-notifications";
 import { useCustomers } from "@/lib/use-customers";
 import { useSyncExternalStore } from "react";
 
@@ -680,7 +687,25 @@ export default function RiderPage() {
   const capturedPhotosRef = useRef<Record<string, CapturedPhotoEntry[]>>({});
   const photoSeqRef = useRef<Record<string, number>>({});
   const [isNativeApp, setIsNativeApp] = useState(false);
+  const [nativeAppVersion, setNativeAppVersion] = useState<string | null>(null);
   const [showOnlinePopup, setShowOnlinePopup] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const addCapturedPhotoRef = useRef<
+    ((captureKey: string, rawInput: File | Blob, fileBaseName: string) => Promise<void>) | null
+  >(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(typeof navigator !== "undefined" ? navigator.onLine !== false : true);
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
 
   useEffect(() => {
     capturedPhotosRef.current = capturedPhotos;
@@ -719,9 +744,100 @@ export default function RiderPage() {
   const [isCancellingJob, setIsCancellingJob] = useState(false);
   const [historyDate, setHistoryDate] = useState<Date>(new Date());
   const [historyMode, setHistoryMode] = useState<"daily" | "monthly">("daily");
+  const [riderSearchQuery, setRiderSearchQuery] = useState("");
+  const riderSearchInputRef = useRef<HTMLInputElement>(null);
   const [riderNoteInput, setRiderNoteInput] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [previewChatImage, setPreviewChatImage] = useState<string | null>(null);
+
+  const selectedJobRef = useRef<RiderTask | null>(null);
+  const showOnlinePopupRef = useRef(false);
+  const activeTabRef = useRef("myjobs");
+  const lastBackPressRef = useRef(0);
+  selectedJobRef.current = selectedJob;
+  showOnlinePopupRef.current = showOnlinePopup;
+  activeTabRef.current = activeTab;
+
+  // Backward-compatible @capacitor/app listeners (only active when native APK includes App plugin)
+  useEffect(() => {
+    let isDisposed = false;
+    const handles: Array<{ remove: () => Promise<void> }> = [];
+
+    (async () => {
+      try {
+        const { Capacitor } = await import("@capacitor/core");
+        if (!Capacitor.isNativePlatform() || !Capacitor.isPluginAvailable("App")) return;
+
+        const { App } = await import("@capacitor/app");
+        if (isDisposed) return;
+
+        try {
+          const info = await App.getInfo();
+          if (!isDisposed && info?.version) {
+            setNativeAppVersion(info.version);
+          }
+        } catch {}
+
+        const stateHandle = await App.addListener("appStateChange", ({ isActive }) => {
+          if (isActive) {
+            api.reconcileDelta().catch(() => {});
+          }
+        });
+        handles.push(stateHandle);
+
+        const backHandle = await App.addListener("backButton", () => {
+          if (selectedJobRef.current) {
+            setSelectedJob(null);
+            return;
+          }
+          if (showOnlinePopupRef.current) {
+            setShowOnlinePopup(false);
+            return;
+          }
+          if (activeTabRef.current !== "myjobs") {
+            setActiveTab("myjobs");
+            return;
+          }
+          const now = Date.now();
+          if (now - lastBackPressRef.current < 2000) {
+            App.minimizeApp().catch(() => {});
+          } else {
+            lastBackPressRef.current = now;
+            toast("กดย้อนกลับอีกครั้งเพื่อพับแอป");
+          }
+        });
+        handles.push(backHandle);
+
+        const restoredHandle = await App.addListener("appRestoredResult", async (event: any) => {
+          if (event?.pluginId !== "Camera" || !event?.success || !event?.data) return;
+          let pendingTaskId: string | null = null;
+          try {
+            pendingTaskId = sessionStorage.getItem("rider_pending_camera_task_id");
+            sessionStorage.removeItem("rider_pending_camera_task_id");
+          } catch {}
+          if (!pendingTaskId) return;
+
+          const rawBlob = await readNativePhotoAsBlob(event.data);
+          if (!rawBlob || !addCapturedPhotoRef.current) return;
+
+          await addCapturedPhotoRef.current(pendingTaskId, rawBlob, `${pendingTaskId}-proof`);
+          toast.success("กู้คืนรูปถ่ายเรียบร้อย ✅");
+        });
+        handles.push(restoredHandle);
+
+        if (isDisposed) {
+          handles.forEach((h) => h.remove().catch(() => {}));
+        }
+      } catch (err) {
+        console.warn("[CapacitorApp] Optional native App listeners skipped:", err);
+      }
+    })();
+
+    return () => {
+      isDisposed = true;
+      handles.forEach((h) => h.remove().catch(() => {}));
+    };
+  }, []);
 
   // Sync selectedJob with background database updates (real-time chat/notes sync)
   useEffect(() => {
@@ -1025,6 +1141,47 @@ export default function RiderPage() {
     realtimeStore.getSnapshot
   );
 
+  // Local Notification tracking refs for newly assigned & cancelled/moved rider tasks
+  type TrackedTaskSnapshot = {
+    taskId: string;
+    jobId: string;
+    legType: "pickup" | "delivery";
+    customerName: string;
+    location: string;
+    timeLabel: string;
+  };
+  const prevActiveTaskMapRef = useRef<Map<string, TrackedTaskSnapshot> | null>(null);
+  const prevNotifRiderIdRef = useRef<string | null>(null);
+  const selfActionTaskIdsRef = useRef<Set<string>>(new Set());
+  const myJobsRef = useRef<RiderTask[]>([]);
+
+  const markSelfTaskAction = (taskId: string) => {
+    selfActionTaskIdsRef.current.add(taskId);
+    setTimeout(() => {
+      selfActionTaskIdsRef.current.delete(taskId);
+    }, 15000);
+  };
+
+  useEffect(() => {
+    if (!activeRider?.id) return;
+    let cleanup: (() => void) | undefined;
+    let cancelled = false;
+    initRiderLocalNotifications((jobId) => {
+      setActiveTab("myjobs");
+      const target = myJobsRef.current.find((t) => t.job.id === jobId);
+      if (target) {
+        setSelectedJob(target);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else cleanup = fn;
+    });
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
+  }, [activeRider?.id]);
+
   // User Activity Tracking Ref for Smart Reconciliation (Mobile Touch Detection)
   const lastActiveTime = useRef(Date.now());
 
@@ -1054,7 +1211,7 @@ export default function RiderPage() {
       if (currentRiderId && Date.now() - lastActiveTime.current < 60000) {
         fetch('/api/rider-location', {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
           body: JSON.stringify({ riderId: currentRiderId, heartbeat: true }),
         }).catch(() => {});
       }
@@ -1157,23 +1314,26 @@ export default function RiderPage() {
       if (isNative) {
         try {
           const { CapacitorHttp } = await import('@capacitor/core');
-          await CapacitorHttp.patch({
+          const res = await CapacitorHttp.patch({
             url: `${window.location.origin}/api/rider-location`,
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
             data: { riderId, lat, lng },
           });
+          if (res.status >= 400) {
+            throw new Error(`HTTP ${res.status}`);
+          }
         } catch (err) {
           console.error('[BackgroundGPS] Native PATCH error, falling back to fetch:', err);
           fetch('/api/rider-location', {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
             body: JSON.stringify({ riderId, lat, lng }),
           }).catch(e => console.error('[BackgroundGPS] Fetch fallback error:', e));
         }
       } else {
         fetch('/api/rider-location', {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
           body: JSON.stringify({ riderId, lat, lng }),
         }).catch(err => console.error('[GPS] Failed to persist location:', err));
       }
@@ -1418,6 +1578,140 @@ export default function RiderPage() {
         return a.scheduledAt.getTime() - b.scheduledAt.getTime();
       });
   }, [allTasks]);
+
+  useEffect(() => {
+    myJobsRef.current = myJobs;
+  }, [myJobs]);
+
+  // Detect newly assigned tasks (notify only >= 10:00 AM BKK post Auto-Assign) & cancelled/moved tasks (notify anytime)
+  useEffect(() => {
+    if (!activeRider?.id || isDemoPreviewMode || !realtimeState.lastSyncAt) {
+      return;
+    }
+
+    if (prevNotifRiderIdRef.current !== activeRider.id) {
+      prevNotifRiderIdRef.current = activeRider.id;
+      prevActiveTaskMapRef.current = null;
+    }
+
+    const currMap = new Map<string, TrackedTaskSnapshot>();
+    for (const t of myJobs) {
+      currMap.set(t.taskId, {
+        taskId: t.taskId,
+        jobId: t.job.id,
+        legType: t.legType,
+        customerName: t.job.customerName || "ลูกค้า",
+        location: t.targetLocation || "-",
+        timeLabel: format(t.scheduledAt, "HH:mm"),
+      });
+    }
+
+    const prevMap = prevActiveTaskMapRef.current;
+    prevActiveTaskMapRef.current = currMap;
+
+    if (!prevMap) {
+      // Initial baseline snapshot after sync — do not spam on app open/reload
+      return;
+    }
+
+    const addedTasks: TrackedTaskSnapshot[] = [];
+    for (const [taskId, snap] of currMap.entries()) {
+      if (!prevMap.has(taskId)) {
+        addedTasks.push(snap);
+      }
+    }
+
+    const removedTasks: Array<{ snap: TrackedTaskSnapshot; reasonType: "cancelled" | "moved" | "rescheduled" }> = [];
+    for (const [taskId, snap] of prevMap.entries()) {
+      if (currMap.has(taskId)) continue;
+      if (selfActionTaskIdsRef.current.has(taskId)) continue;
+
+      const latestJob = jobs.find((j) => j.id === snap.jobId);
+      const taskNow = allTasks.find((t) => t.taskId === taskId);
+
+      // Ignore tasks that transitioned to normal completion (unless cancelled)
+      if (taskNow?.isCompleted && latestJob?.status !== "cancel") {
+        continue;
+      }
+
+      if (latestJob?.status === "cancel") {
+        removedTasks.push({ snap, reasonType: "cancelled" });
+      } else if (!taskNow) {
+        removedTasks.push({ snap, reasonType: "moved" });
+      } else {
+        removedTasks.push({ snap, reasonType: "rescheduled" });
+      }
+    }
+
+    // 1. Notify newly assigned jobs ONLY at/after 10:00 AM Bangkok time (after 09:50 Auto-Assign batch)
+    if (addedTasks.length > 0 && isAfter10AmBangkok()) {
+      if (addedTasks.length <= 3) {
+        for (const t of addedTasks) {
+          const isPickup = t.legType === "pickup";
+          const title = isPickup
+            ? `📦 งานรับผ้าใหม่ #${t.jobId}`
+            : `🚚 งานส่งผ้าใหม่ #${t.jobId}`;
+          const body = `${t.customerName} (${t.timeLabel} น.) • ${t.location}`;
+          toast.info(`${title} — ${t.customerName}`);
+          void dispatchRiderJobNotification({
+            title,
+            body,
+            kind: "assigned",
+            jobId: t.jobId,
+          });
+        }
+      } else {
+        const title = `📦 มีงานใหม่เพิ่ม ${addedTasks.length} งาน`;
+        const body = addedTasks
+          .slice(0, 3)
+          .map((t) => `#${t.jobId} ${t.customerName}`)
+          .join(", ");
+        toast.info(title);
+        void dispatchRiderJobNotification({
+          title,
+          body,
+          kind: "assigned",
+          jobId: addedTasks[0].jobId,
+        });
+      }
+    }
+
+    // 2. Notify cancelled / reassigned / rescheduled tasks anytime
+    if (removedTasks.length > 0) {
+      if (removedTasks.length <= 3) {
+        for (const { snap, reasonType } of removedTasks) {
+          const legLabel = snap.legType === "pickup" ? "ขารับ" : "ขาส่ง";
+          const title =
+            reasonType === "cancelled"
+              ? `❌ งานถูกยกเลิก #${snap.jobId}`
+              : reasonType === "moved"
+                ? `🔄 งานถูกย้ายออก (${legLabel}) #${snap.jobId}`
+                : `⏸️ งานถูกเลื่อน/พัก (${legLabel}) #${snap.jobId}`;
+          const body = `${snap.customerName} (${snap.timeLabel} น.) • ${snap.location}`;
+          toast.warning(`${title} — ${snap.customerName}`);
+          void dispatchRiderJobNotification({
+            title,
+            body,
+            kind: "removed",
+            jobId: snap.jobId,
+          });
+        }
+      } else {
+        const title = `🔄 มีการยกเลิก/ย้ายงานออก ${removedTasks.length} งาน`;
+        const body = removedTasks
+          .slice(0, 3)
+          .map((r) => `#${r.snap.jobId} ${r.snap.customerName}`)
+          .join(", ");
+        toast.warning(title);
+        void dispatchRiderJobNotification({
+          title,
+          body,
+          kind: "removed",
+          jobId: removedTasks[0].snap.jobId,
+        });
+      }
+    }
+  }, [myJobs, allTasks, jobs, activeRider?.id, isDemoPreviewMode, realtimeState.lastSyncAt]);
 
   const effectiveMyJobs: RiderTask[] = useMemo(() => {
     if (!isDemoPreviewMode) return myJobs;
@@ -1789,6 +2083,208 @@ export default function RiderPage() {
   const totalHistoryJobs = historyJobs.length;
   const totalCommission = Math.round(historyJobs.reduce((acc, t) => acc + t.commission, 0) * 100) / 100;
 
+  // Super Search (multi-term across Active Jobs, Upcoming/Held Tasks, and Full Job History)
+  const searchTerms = useMemo(
+    () => riderSearchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean),
+    [riderSearchQuery]
+  );
+  const isSuperSearchActive = searchTerms.length > 0;
+
+  const upcomingOrHeldTasks = useMemo(() => {
+    const activeIds = new Set(displayActiveJobs.map((t) => t.taskId));
+    return allTasks
+      .filter((t) => t.isActive && !t.isCompleted && !activeIds.has(t.taskId))
+      .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime());
+  }, [allTasks, displayActiveJobs]);
+
+  const allCompletedHistoryPool = useMemo(() => {
+    const baseCompleted = allTasks
+      .filter((t) => t.isCompleted && t.job.status !== "cancel")
+      .sort((a, b) => {
+        const aTime = a.completedAt?.getTime() || a.scheduledAt.getTime();
+        const bTime = b.completedAt?.getTime() || b.scheduledAt.getTime();
+        return bTime - aTime;
+      });
+
+    if (!showCommission || riderTransactions.length === 0) {
+      return baseCompleted;
+    }
+
+    const seenKeys = new Set(baseCompleted.map((t) => `${t.job.id}-${t.legType}`));
+    const jobLookup = new Map<string, Job>();
+    txHistoryJobs.forEach((j) => jobLookup.set(j.id, j));
+    jobs.forEach((j) => jobLookup.set(j.id, j));
+
+    const extraTxTasks: RiderTask[] = [];
+    for (const t of riderTransactions) {
+      if (!t?.createdAt) continue;
+      const legType: "pickup" | "delivery" =
+        typeof t.type === "string" && t.type.includes("pickup") ? "pickup" : "delivery";
+      const dedupKey = `${t.jobId || t.id}-${legType}`;
+      if (t.jobId && seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+
+      const matchedJob = t.jobId ? jobLookup.get(t.jobId) : undefined;
+      const txDate = new Date(t.createdAt);
+      if (isNaN(txDate.getTime())) continue;
+
+      const fallbackJob: Job = matchedJob || ({
+        id: t.jobId || t.id,
+        customerName: t.detail || `Job #${t.jobId || "-"}`,
+        customerPhone: "",
+        pickupLocation: t.detail || "-",
+        dropoffLocation: t.detail || "-",
+        status: "completed",
+        laundryTypes: [],
+        totalAmount: 0,
+        isPaid: true,
+        scheduledAt: txDate,
+        createdAt: txDate,
+      } as any);
+
+      extraTxTasks.push({
+        taskId: `${t.jobId || t.id}-${legType}-${t.id}`,
+        job: fallbackJob,
+        legType,
+        isCompleted: true,
+        isActive: false,
+        scheduledAt: txDate,
+        completedAt: txDate,
+        targetLocation:
+          legType === "pickup"
+            ? fallbackJob.pickupLocation || t.detail || "-"
+            : fallbackJob.dropoffLocation || t.detail || "-",
+        targetCoords: legType === "pickup" ? fallbackJob.pickupCoords : fallbackJob.dropoffCoords,
+        distance:
+          legType === "pickup"
+            ? fallbackJob.pickupDistance || fallbackJob.distance || 0
+            : fallbackJob.deliveryDistance || fallbackJob.distance || 0,
+        commission: Number(t.amount) || 0,
+      });
+    }
+
+    return [...baseCompleted, ...extraTxTasks].sort((a, b) => {
+      const aTime = a.completedAt?.getTime() || a.scheduledAt.getTime();
+      const bTime = b.completedAt?.getTime() || b.scheduledAt.getTime();
+      return bTime - aTime;
+    });
+  }, [allTasks, showCommission, riderTransactions, txHistoryJobs, jobs]);
+
+  const matchesRiderTask = useMemo(() => {
+    return (task: RiderTask): boolean => {
+      if (searchTerms.length === 0) return true;
+      const job = task.job;
+      const customer = findMatchingCustomer(customers, {
+        customerId: job.customerId,
+        customerName: job.customerName,
+        customerPhone: job.customerPhone,
+      });
+      const { notes, rawObject } = extractAdminNotes(job.adminNotesJson);
+      const notesText = notes.map((n) => n.text).join(" ");
+      const isLoadedOnVehicle = Boolean(
+        rawObject?.deliveryLoadedOnVehicleAt ||
+        (Array.isArray(rawObject?.deliveryLoadedImageUrls) && rawObject.deliveryLoadedImageUrls.length > 0)
+      );
+      const isWalkIn = job.source === "pos" || (job.type as string) === "in_store";
+      const isPaidEffective = isJobFullyPaid(job) || (isWalkIn ? Boolean(job.isShopPaid) : Boolean(job.isPaid));
+      const isCash = job.paymentChannel === "Cash / COD" || (job.paymentMethod || "").toLowerCase() === "cash";
+      const remarkStr = job.remark || "";
+      const isExpress50 = remarkStr.includes("Express 50%");
+      const isExpress100 = remarkStr.includes("Express 100%");
+      const branchName = shopLocations.find((s) => s.id === job.branchId)?.name || "";
+      const procBranchId = getJobProcessingBranchId(job);
+      const procBranchName = procBranchId ? shopLocations.find((s) => s.id === procBranchId)?.name || "" : "";
+
+      const shortId = (job.id || "").split("-")[0];
+      const scheduledLabel = (() => {
+        try {
+          return format(task.scheduledAt, "dd MMM yyyy HH:mm");
+        } catch {
+          return "";
+        }
+      })();
+
+      const searchableBlob = [
+        job.id || "",
+        job.id ? `#${job.id}` : "",
+        shortId,
+        (job as any).billNo || "",
+        (job as any).proformaNumber || "",
+        job.customerName || "",
+        customer?.name || "",
+        customer?.nickName || "",
+        customer?.memberId || "",
+        customer?.defaultAddress || "",
+        customer?.secondaryAddress || "",
+        ...(customer?.addresses || []).map((a) => `${a.label || ""} ${a.placeName || ""} ${a.address || ""} ${a.roomNumber || ""}`),
+        job.customerPhone || "",
+        customer?.phone || "",
+        customer?.secondaryPhone || "",
+        task.targetLocation || "",
+        job.pickupLocation || "",
+        job.dropoffLocation || "",
+        branchName,
+        procBranchName,
+        task.legType === "pickup" ? "pickup รับผ้า ขารับ" : "delivery ส่งผ้า ขาส่ง",
+        job.status || "",
+        job.subStatus || "",
+        job.subStatus === "ready" ? "ready พร้อมส่ง" : "",
+        task.isCompleted ? "completed เสร็จแล้ว ประวัติ" : "",
+        job.status === "cancel" ? "cancel ยกเลิก" : "",
+        job.isStuck ? "stuck ติดปัญหา พักไว้" : "",
+        isLoadedOnVehicle ? "loaded ขึ้นรถแล้ว" : "",
+        job.paymentChannel || "",
+        job.paymentMethod || "",
+        String(job.totalAmount ?? ""),
+        isCash ? "cash cod เงินสด เก็บเงินปลายทาง" : "",
+        isPaidEffective ? "paid จ่ายแล้ว ชำระแล้ว" : "unpaid ยังไม่จ่าย ค้างชำระ",
+        isExpress50 || isExpress100 ? "express ด่วน" : "",
+        customer?.isVIP ? "vip" : "",
+        customer?.isMember ? "member สมาชิก" : "",
+        remarkStr,
+        notesText,
+        scheduledLabel,
+      ]
+        .join(" ")
+        .toLowerCase();
+
+      const digitsBlob = [
+        job.id || "",
+        job.customerPhone || "",
+        customer?.phone || "",
+        customer?.secondaryPhone || "",
+        (job as any).billNo || "",
+        (job as any).proformaNumber || "",
+      ]
+        .join(" ")
+        .replace(/[^0-9]/g, "");
+
+      return searchTerms.every((term) => {
+        if (searchableBlob.includes(term)) return true;
+        const termDigits = term.replace(/[^0-9]/g, "");
+        return termDigits.length >= 3 && digitsBlob.includes(termDigits);
+      });
+    };
+  }, [searchTerms, customers, shopLocations]);
+
+  const filteredActiveJobs = useMemo(
+    () => (isSuperSearchActive ? displayActiveJobs.filter(matchesRiderTask) : displayActiveJobs),
+    [isSuperSearchActive, displayActiveJobs, matchesRiderTask]
+  );
+
+  const filteredUpcomingTasks = useMemo(
+    () => (isSuperSearchActive ? upcomingOrHeldTasks.filter(matchesRiderTask) : []),
+    [isSuperSearchActive, upcomingOrHeldTasks, matchesRiderTask]
+  );
+
+  const filteredAllHistoryJobs = useMemo(
+    () => (isSuperSearchActive ? allCompletedHistoryPool.filter(matchesRiderTask).slice(0, 30) : historyJobs),
+    [isSuperSearchActive, allCompletedHistoryPool, historyJobs, matchesRiderTask]
+  );
+
+  const totalSuperSearchMatches =
+    filteredActiveJobs.length + filteredUpcomingTasks.length + filteredAllHistoryJobs.length;
+
   function handleAccept(jobId: string) {
     if (!activeRider) return;
     jobStore.acceptJob(jobId, activeRider.id);
@@ -1923,6 +2419,7 @@ export default function RiderPage() {
       return updated;
     });
   }
+  addCapturedPhotoRef.current = addCapturedPhotoAndPreUpload;
 
   async function finalizePhotoUploads(
     captureKey: string,
@@ -1996,6 +2493,7 @@ export default function RiderPage() {
       );
 
       const jsonProofUrls = JSON.stringify(finalProofUrls);
+      markSelfTaskAction(taskId);
       await jobStore.completeJob(jobId, jsonProofUrls, legType, {
         actorId: user?.id || activeRider?.id,
         actorName: activeRider?.name || user?.name || user?.email || "Rider",
@@ -2225,6 +2723,7 @@ export default function RiderPage() {
         }
       }
 
+      markSelfTaskAction(jobToCancel.taskId);
       await jobStore.updateJobDetails(job.id, updates, {
         actorId: riderIdVal,
         actorName: riderNameVal,
@@ -2260,14 +2759,55 @@ export default function RiderPage() {
     }
   }
 
+  /**
+   * Decodes a Capacitor Camera photo result (`webPath` or `path`) into a Blob
+   * for both direct camera returns and `appRestoredResult` recovery.
+   */
+  async function readNativePhotoAsBlob(photo: { webPath?: string; path?: string }): Promise<Blob | null> {
+    if (!photo?.path && !photo?.webPath) return null;
+
+    if (photo.webPath) {
+      try {
+        const webRes = await fetch(photo.webPath);
+        if (webRes.ok) {
+          return await webRes.blob();
+        }
+      } catch {
+        // Fall back to Filesystem read below
+      }
+    }
+
+    if (photo.path) {
+      const { Filesystem } = await import('@capacitor/filesystem');
+      const fileData = await Filesystem.readFile({ path: photo.path });
+      const base64 = typeof fileData.data === 'string' ? fileData.data : '';
+      if (base64) {
+        const binaryStr = atob(base64);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) {
+          bytes[i] = binaryStr.charCodeAt(i);
+        }
+        return new Blob([bytes], { type: 'image/jpeg' });
+      }
+    }
+
+    return null;
+  }
+
   async function takePhotoNative(taskId: string) {
     try {
+      try {
+        sessionStorage.setItem('rider_pending_camera_task_id', taskId);
+      } catch {}
+
       // Dynamically import Capacitor plugins to avoid SSR issues
       const { Camera, CameraResultType, CameraSource } = await import('@capacitor/camera');
 
       // Use Uri resultType — this is the ONLY mode where saveToGallery actually works on Android
       const photo = await Camera.getPhoto({
         quality: 88,
+        width: 1600,
+        height: 1600,
         allowEditing: false,
         resultType: CameraResultType.Uri,
         source: CameraSource.Camera,
@@ -2276,37 +2816,7 @@ export default function RiderPage() {
         presentationStyle: 'fullscreen',
       });
 
-      if (!photo.path && !photo.webPath) return;
-
-      let rawBlob: Blob | null = null;
-
-      // 1. Fast path: stream via webPath directly into Blob without allocating multi-MB Base64 strings
-      if (photo.webPath) {
-        try {
-          const webRes = await fetch(photo.webPath);
-          if (webRes.ok) {
-            rawBlob = await webRes.blob();
-          }
-        } catch {
-          rawBlob = null;
-        }
-      }
-
-      // 2. Fallback: read via Capacitor Filesystem plugin when webPath is inaccessible on remote server.url
-      if (!rawBlob && photo.path) {
-        const { Filesystem } = await import('@capacitor/filesystem');
-        const fileData = await Filesystem.readFile({ path: photo.path });
-        const base64 = typeof fileData.data === 'string' ? fileData.data : '';
-        if (base64) {
-          const binaryStr = atob(base64);
-          const bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
-          rawBlob = new Blob([bytes], { type: 'image/jpeg' });
-        }
-      }
-
+      const rawBlob = await readNativePhotoAsBlob(photo);
       if (!rawBlob) return;
 
       await addCapturedPhotoAndPreUpload(taskId, rawBlob, `${taskId}-proof`);
@@ -2315,6 +2825,10 @@ export default function RiderPage() {
       if (err?.message?.includes('cancelled') || err?.message?.includes('cancel') || err?.message?.includes('User cancelled')) return;
       console.error('[Camera] Native capture failed:', err);
       toast.error('Could not open camera. Please try again.');
+    } finally {
+      try {
+        sessionStorage.removeItem('rider_pending_camera_task_id');
+      } catch {}
     }
   }
 
@@ -2490,6 +3004,11 @@ export default function RiderPage() {
                         <MapPin size={9} className="animate-pulse" /> GPS
                       </span>
                     )}
+                    {nativeAppVersion && (
+                      <span className="text-[9.5px] font-bold text-slate-400 bg-slate-100/80 border border-slate-200/60 px-1.5 py-0.2 rounded-md whitespace-nowrap">
+                        v{nativeAppVersion}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2526,6 +3045,12 @@ export default function RiderPage() {
             </div>
           </header>
 
+          {!isOnline && (
+            <div className="bg-rose-600 text-white text-xs font-bold px-4 py-2 text-center shadow-sm">
+              ⚠️ ไม่มีสัญญาณอินเทอร์เน็ต — กรุณาหาจุดที่มีสัญญาณก่อนกดปิดงาน (Offline)
+            </div>
+          )}
+
           {/* ============ Pull to Refresh Indicator ============ */}
           <div 
             className="flex justify-center transition-all duration-150 overflow-hidden bg-white/50 backdrop-blur-sm border-b border-slate-100/50 sticky top-[65px] z-50"
@@ -2552,7 +3077,7 @@ export default function RiderPage() {
 
           {/* Tabs */}
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1 flex flex-col">
-            <div className="sticky top-[65px] z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-2.5">
+            <div className="sticky top-[65px] z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-2.5 space-y-2">
               <TabsList className="grid w-full grid-cols-2 h-10 bg-slate-100/90 rounded-xl p-1">
                 <TabsTrigger
                   value="myjobs"
@@ -2560,9 +3085,9 @@ export default function RiderPage() {
                 >
                   <Truck size={14} />
                   <span>My Jobs</span>
-                  {effectiveMyJobs.length > 0 && (
+                  {(isSuperSearchActive ? filteredActiveJobs.length : effectiveMyJobs.length) > 0 && (
                     <span className="ml-0.5 rounded-full bg-indigo-600 px-1.5 py-0.2 text-[10px] font-black text-white">
-                      {effectiveMyJobs.length}
+                      {isSuperSearchActive ? filteredActiveJobs.length : effectiveMyJobs.length}
                     </span>
                   )}
                 </TabsTrigger>
@@ -2572,13 +3097,72 @@ export default function RiderPage() {
                 >
                   <CheckCircle2 size={14} />
                   <span>Job History</span>
-                  {historyJobs.length > 0 && (
+                  {(isSuperSearchActive ? filteredAllHistoryJobs.length : historyJobs.length) > 0 && (
                     <span className="ml-0.5 rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-black text-emerald-700">
-                      {historyJobs.length}
+                      {isSuperSearchActive ? filteredAllHistoryJobs.length : historyJobs.length}
                     </span>
                   )}
                 </TabsTrigger>
               </TabsList>
+
+              {/* Super Search Bar */}
+              <div className="relative">
+                <Search
+                  size={15}
+                  className={`absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors ${
+                    isSuperSearchActive ? "text-indigo-600" : "text-slate-400"
+                  }`}
+                />
+                <Input
+                  ref={riderSearchInputRef}
+                  type="text"
+                  value={riderSearchQuery}
+                  onChange={(e) => setRiderSearchQuery(e.target.value)}
+                  placeholder="Super Search: เลขงาน, ชื่อ, เบอร์, คอนโด/ห้อง, COD..."
+                  className={`h-9 pl-9 pr-8 text-xs rounded-xl transition-all ${
+                    isSuperSearchActive
+                      ? "bg-indigo-50/40 border-indigo-300 ring-2 ring-indigo-500/15 focus:bg-white"
+                      : "bg-slate-50 border-slate-200 focus:bg-white"
+                  } focus-visible:ring-indigo-500`}
+                />
+                {riderSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRiderSearchQuery("");
+                      riderSearchInputRef.current?.focus();
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1 rounded-full hover:bg-slate-100 cursor-pointer"
+                    title="Clear search"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+
+              {isSuperSearchActive && (
+                <div className="px-2.5 py-1.5 bg-indigo-50/90 border border-indigo-200 rounded-xl flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5 text-indigo-900 font-medium truncate">
+                    <Sparkles size={12} className="text-indigo-600 shrink-0" />
+                    <span className="truncate">
+                      Super Search: <span className="font-bold text-indigo-950">&quot;{riderSearchQuery.trim()}&quot;</span>
+                    </span>
+                    <span className="bg-indigo-100 text-indigo-800 font-extrabold px-1.5 py-0.2 rounded-full text-[10px] border border-indigo-200 shrink-0">
+                      พบ {totalSuperSearchMatches} งาน
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRiderSearchQuery("");
+                      riderSearchInputRef.current?.focus();
+                    }}
+                    className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 hover:underline shrink-0 cursor-pointer"
+                  >
+                    ล้าง
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* My Jobs */}
@@ -2602,7 +3186,7 @@ export default function RiderPage() {
                   </div>
                 </div>
               )}
-              {effectiveMyJobs.length === 0 ? (
+              {effectiveMyJobs.length === 0 && !isSuperSearchActive ? (
                 <motion.div
                   initial={{ opacity: 0, scale: 0.9 }}
                   animate={{ opacity: 1, scale: 1 }}
@@ -2612,10 +3196,33 @@ export default function RiderPage() {
                   <p className="mt-3 text-sm font-medium">No jobs yet</p>
                   <p className="text-xs text-slate-400 mt-1">Accept a job to get started!</p>
                 </motion.div>
+              ) : isSuperSearchActive && totalSuperSearchMatches === 0 ? (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  className="flex flex-col items-center justify-center py-14 text-slate-400 text-center px-4"
+                >
+                  <Search size={42} strokeWidth={1.2} className="text-slate-300" />
+                  <p className="mt-3 text-sm font-bold text-slate-600">
+                    ไม่พบงานที่ตรงกับ &quot;{riderSearchQuery.trim()}&quot;
+                  </p>
+                  <p className="text-xs text-slate-400 mt-1">
+                    ลองค้นหาด้วยเลขงาน, ชื่อลูกค้า, เบอร์โทร, คอนโด หรือหมายเหตุ
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setRiderSearchQuery("")}
+                    className="mt-3 rounded-xl text-xs font-bold"
+                  >
+                    ล้างคำค้นหา
+                  </Button>
+                </motion.div>
               ) : (
                 <>
-                  {/* Compact Route Optimizer Card (shown when 2+ active jobs) */}
-                  {readyOptimizableJobs.length >= 2 && (
+                  {/* Compact Route Optimizer Card (shown when 2+ active jobs and not searching) */}
+                  {!isSuperSearchActive && readyOptimizableJobs.length >= 2 && (
                     <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 text-white p-3.5 rounded-2xl shadow-md border border-slate-800/90 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -2750,7 +3357,7 @@ export default function RiderPage() {
                   )}
 
                   <AnimatePresence mode="popLayout">
-                    {displayActiveJobs.map((task, i) => {
+                    {filteredActiveJobs.map((task, i) => {
                       const customer = findMatchingCustomer(customers, {
                         customerId: task.job.customerId,
                         customerName: task.job.customerName,
@@ -2784,13 +3391,93 @@ export default function RiderPage() {
                       );
                     })}
                   </AnimatePresence>
+
+                  {isSuperSearchActive && filteredUpcomingTasks.length > 0 && (
+                    <div className="pt-2 space-y-2.5">
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-[11px] font-black uppercase tracking-wider text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                          งานล่วงหน้า / พักไว้ ({filteredUpcomingTasks.length})
+                        </span>
+                      </div>
+                      {filteredUpcomingTasks.map((task) => {
+                        const customer = findMatchingCustomer(customers, {
+                          customerId: task.job.customerId,
+                          customerName: task.job.customerName,
+                          customerPhone: task.job.customerPhone,
+                        });
+                        return (
+                          <RiderJobCard
+                            key={`search-upcoming-${task.taskId}`}
+                            task={task}
+                            customer={customer}
+                            showCommission={showCommission}
+                            onClick={() => setSelectedJob(task)}
+                            branchName={shopLocations.find(s => s.id === task.job.branchId)?.name}
+                            processingBranchName={(() => {
+                              const procId = getJobProcessingBranchId(task.job);
+                              return procId && procId !== task.job.branchId ? shopLocations.find(s => s.id === procId)?.name : undefined;
+                            })()}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {isSuperSearchActive && filteredAllHistoryJobs.length > 0 && (
+                    <div className="pt-2 space-y-2.5">
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-[11px] font-black uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                          ประวัติงานที่เสร็จแล้ว ({filteredAllHistoryJobs.length})
+                        </span>
+                      </div>
+                      {filteredAllHistoryJobs.map((task) => {
+                        const customer = findMatchingCustomer(customers, {
+                          customerId: task.job.customerId,
+                          customerName: task.job.customerName,
+                          customerPhone: task.job.customerPhone,
+                        });
+                        return (
+                          <RiderJobCard
+                            key={`search-history-${task.taskId}`}
+                            task={task}
+                            customer={customer}
+                            showCommission={showCommission}
+                            isHistory={true}
+                            onClick={() => setSelectedJob(task)}
+                            branchName={shopLocations.find(s => s.id === task.job.branchId)?.name}
+                            processingBranchName={(() => {
+                              const procId = getJobProcessingBranchId(task.job);
+                              return procId && procId !== task.job.branchId ? shopLocations.find(s => s.id === procId)?.name : undefined;
+                            })()}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </>
               )}
             </TabsContent>
 
             {/* Job History */}
             <TabsContent value="history" className="flex-1 px-4 py-4 space-y-3 mt-0">
-              <div className="flex bg-slate-100 p-1 rounded-xl mb-3">
+              {isSuperSearchActive ? (
+                <div className="flex items-center justify-between bg-slate-100/90 border border-slate-200 rounded-xl px-3 py-2 text-xs">
+                  <span className="font-bold text-slate-600">
+                    กำลังค้นหาจากประวัติงานทั้งหมด ({filteredAllHistoryJobs.length} งาน)
+                  </span>
+                  {filteredActiveJobs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("myjobs")}
+                      className="font-extrabold text-indigo-600 hover:text-indigo-800 cursor-pointer shrink-0"
+                    >
+                      พบใน My Jobs ({filteredActiveJobs.length}) ➔
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="flex bg-slate-100 p-1 rounded-xl mb-3">
                 <button
                   onClick={() => setHistoryMode("daily")}
                   className={`flex-1 py-1.5 text-xs font-bold rounded-lg transition-colors ${historyMode === "daily" ? "bg-white text-slate-800 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
@@ -2873,22 +3560,57 @@ export default function RiderPage() {
                   </div>
                 </div>
               )}
+                </>
+              )}
 
-              {historyJobs.length === 0 ? (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="flex flex-col items-center justify-center py-16 text-slate-400"
-                >
-                  <CheckCircle2 size={48} strokeWidth={1} />
-                  <p className="mt-3 text-sm font-medium">
-                    No completed jobs {historyMode === 'daily' ? (isToday(historyDate) ? 'today' : 'on this date') : 'this month'}
-                  </p>
-                  <p className="text-xs text-slate-400 mt-1">Completed jobs will appear here</p>
-                </motion.div>
+              {filteredAllHistoryJobs.length === 0 ? (
+                isSuperSearchActive ? (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.95 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    className="flex flex-col items-center justify-center py-14 text-slate-400 text-center px-4"
+                  >
+                    <Search size={42} strokeWidth={1.2} className="text-slate-300" />
+                    <p className="mt-3 text-sm font-bold text-slate-600">
+                      ไม่พบประวัติงานที่ตรงกับ &quot;{riderSearchQuery.trim()}&quot;
+                    </p>
+                    {filteredActiveJobs.length > 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setActiveTab("myjobs")}
+                        className="mt-3 rounded-xl text-xs font-bold text-indigo-600 border-indigo-200"
+                      >
+                        ดูงานที่พบใน My Jobs ({filteredActiveJobs.length})
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setRiderSearchQuery("")}
+                      className="mt-2 rounded-xl text-xs font-bold"
+                    >
+                      ล้างคำค้นหา
+                    </Button>
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.9 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    className="flex flex-col items-center justify-center py-16 text-slate-400"
+                  >
+                    <CheckCircle2 size={48} strokeWidth={1} />
+                    <p className="mt-3 text-sm font-medium">
+                      No completed jobs {historyMode === 'daily' ? (isToday(historyDate) ? 'today' : 'on this date') : 'this month'}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1">Completed jobs will appear here</p>
+                  </motion.div>
+                )
               ) : (
                 <AnimatePresence mode="popLayout">
-                  {historyJobs.map((task, i) => {
+                  {filteredAllHistoryJobs.map((task, i) => {
                     const customer = findMatchingCustomer(customers, {
                       customerId: task.job.customerId,
                       customerName: task.job.customerName,

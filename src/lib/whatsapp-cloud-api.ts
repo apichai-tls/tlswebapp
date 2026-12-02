@@ -1,5 +1,24 @@
-import { uploadBufferToGcs, generateDownloadUrl, bucketName } from '@/lib/gcs';
+import { uploadBufferToGcs } from '@/lib/gcs';
+import {
+  isLiveMessagingDisabled,
+  getLiveMessagingDisabledReason,
+} from '@/lib/messaging-env-guard';
 import type { SocialChannelConfig, SocialMessageAttachment } from '@/types/social-inbox';
+import {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  extractWhatsAppLidDigits,
+  normalizeWhatsAppLidContactId,
+} from '@/lib/social-helpers';
+
+export {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  extractWhatsAppLidDigits,
+  normalizeWhatsAppLidContactId,
+};
 
 const META_GRAPH_VERSION = 'v21.0';
 
@@ -85,6 +104,12 @@ export async function verifyWhatsAppCloudConnection(opts: {
   phoneNumberId: string;
   accessToken: string;
 }): Promise<WhatsAppCloudVerificationResult> {
+  if (isLiveMessagingDisabled()) {
+    return {
+      connected: false,
+      error: getLiveMessagingDisabledReason('WhatsApp'),
+    };
+  }
   const phoneId = (opts.phoneNumberId || '').trim();
   const token = (opts.accessToken || '').trim();
 
@@ -236,7 +261,7 @@ export async function downloadWhatsAppCloudMediaToGcs(opts: {
     const ext = extensionFromMimeType(mimeType, opts.originalFilename);
     const safePhone = (opts.senderPhone || 'unknown').replace(/[^0-9a-zA-Z_-]/g, '');
 
-    // Step 3: Upload to Google Cloud Storage and return a signed/public HTTPS URL
+    // Step 3: Upload to Google Cloud Storage and return the permanent GCS HTTPS URL
     const gcsUrl = await uploadBufferToGcs(buffer, {
       entityType: 'system',
       entityId: `wa_${safePhone}`,
@@ -247,15 +272,6 @@ export async function downloadWhatsAppCloudMediaToGcs(opts: {
     });
 
     if (!gcsUrl) return null;
-
-    const prefix = `https://storage.googleapis.com/${bucketName}/`;
-    if (gcsUrl.startsWith(prefix)) {
-      const gcsKey = gcsUrl.slice(prefix.length);
-      const signed = await generateDownloadUrl(gcsKey, 60 * 24 * 7).catch(() => null);
-      if (signed && signed.startsWith('https://')) {
-        return { url: signed, mimeType, extension: ext };
-      }
-    }
 
     return { url: gcsUrl, mimeType, extension: ext };
   } catch (err) {
@@ -272,6 +288,9 @@ export async function markWhatsAppCloudMessageAsRead(opts: {
   accessToken: string;
   externalMessageId: string;
 }): Promise<boolean> {
+  if (isLiveMessagingDisabled()) {
+    return false;
+  }
   const phoneId = (opts.phoneNumberId || '').trim();
   const token = (opts.accessToken || '').trim();
   const msgId = (opts.externalMessageId || '').trim();
@@ -309,6 +328,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
   phoneNumberId: string;
   accessToken: string;
   toPhoneE164: string;
+  toBsuid?: string;
   customerName?: string;
   text?: string;
   resolvedImageUrls?: string[];
@@ -321,14 +341,27 @@ export async function sendWhatsAppCloudApiMessage(opts: {
   usedTemplateFallback?: boolean;
   error?: string;
 }> {
-  const phoneId = (opts.phoneNumberId || '').trim();
-  const token = (opts.accessToken || '').trim();
-  const to = (opts.toPhoneE164 || '').replace(/\D/g, '');
-
-  if (!phoneId || !token || !to) {
+  if (isLiveMessagingDisabled()) {
     return {
       delivered: false,
-      error: 'Missing Phone Number ID, Access Token, or recipient phone number',
+      error: getLiveMessagingDisabledReason('WhatsApp'),
+    };
+  }
+  const phoneId = (opts.phoneNumberId || '').trim();
+  const token = (opts.accessToken || '').trim();
+  const rawTarget = (opts.toBsuid || opts.toPhoneE164 || '').trim();
+  const targetIsBsuid = isWhatsAppBsuid(rawTarget);
+  const toDigits = targetIsBsuid ? '' : rawTarget.replace(/\D/g, '');
+  const recipientPayload: { recipient: string } | { to: string } | null = targetIsBsuid
+    ? { recipient: rawTarget }
+    : toDigits
+    ? { to: toDigits }
+    : null;
+
+  if (!phoneId || !token || !recipientPayload) {
+    return {
+      delivered: false,
+      error: 'Missing Phone Number ID, Access Token, or recipient phone/ID',
     };
   }
 
@@ -363,7 +396,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           ...contextPayload,
           type: 'image',
           image: {
@@ -393,7 +426,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           ...contextPayload,
           type: 'text',
           text: {
@@ -422,7 +455,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'image',
           image: {
             link: imgUrl,
@@ -451,7 +484,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'video',
           video: {
             link: vid.url,
@@ -480,7 +513,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'document',
           document: {
             link: doc.url,
@@ -532,7 +565,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
           body: JSON.stringify({
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
-            to,
+            ...recipientPayload,
             type: 'template',
             template: {
               name: 'tls_customer_update',
@@ -563,7 +596,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
     return {
       delivered,
       externalMessageId: firstExternalMessageId,
-      error: delivered ? undefined : lastError,
+      error: lastError,
     };
   } catch (err: any) {
     return {

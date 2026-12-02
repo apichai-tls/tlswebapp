@@ -4,6 +4,7 @@ import { verifyPassword, hashPassword } from "@/lib/crypto";
 import { signStaffSessionToken, invalidateServerAuthCache, revokeSessionToken, resolveRequestUser } from "@/lib/server-auth";
 import { setRiderOfflineOnLogout } from "@/lib/rider-presence";
 import { checkRateLimit, resetRateLimit, getRequestClientIp } from "@/lib/rate-limit";
+import { TRUST_DEVICE_COOKIE_NAME, evaluateStaffLoginTwoFactor } from "@/lib/telegram-auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -60,6 +61,39 @@ export async function POST(req: NextRequest) {
       } catch (e) {
         console.error("Failed to rehash password for user during lazy migration in API:", e);
       }
+    }
+
+    const trustedDeviceCookie = req.cookies.get(TRUST_DEVICE_COOKIE_NAME)?.value || null;
+    const twoFa = await evaluateStaffLoginTwoFactor(user, {
+      rememberMe: Boolean(rememberMe),
+      trustedDeviceCookie,
+      clientIp,
+    });
+
+    if (twoFa.status === "otp_required") {
+      return NextResponse.json({
+        success: false,
+        requires2FA: true,
+        challengeId: twoFa.challengeId,
+        maskedTelegram: twoFa.maskedTelegram,
+        expiresAt: twoFa.expiresAt,
+        trustDeviceDays: twoFa.trustDeviceDays,
+      });
+    }
+
+    if (twoFa.status === "link_required") {
+      return NextResponse.json({
+        success: false,
+        requiresTelegramLink: true,
+        challengeId: twoFa.challengeId,
+        deepLinkUrl: twoFa.deepLinkUrl,
+        botUsername: twoFa.botUsername,
+        expiresAt: twoFa.expiresAt,
+      });
+    }
+
+    if (twoFa.status === "error") {
+      return NextResponse.json({ success: false, error: twoFa.error }, { status: 503 });
     }
 
     let permissionsArray: string[] = [];

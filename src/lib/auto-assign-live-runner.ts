@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { invalidateDbCache } from "@/lib/db-cache";
 import { publishOrderEvent } from "@/lib/realtime-bus";
 import {
   BkkRiderZone,
@@ -15,6 +16,10 @@ import {
 import type { Job, LatLng } from "@/lib/store";
 
 const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
+export const AUTO_ASSIGN_START_HOUR = 9;
+export const AUTO_ASSIGN_START_MINUTE = 50;
+export const AUTO_ASSIGN_START_MINUTES = AUTO_ASSIGN_START_HOUR * 60 + AUTO_ASSIGN_START_MINUTE; // 09:50 Asia/Bangkok
+export const AUTO_ASSIGN_START_LABEL = "09:50";
 
 interface ServerSimSettings {
   maxRadiusKm: number;
@@ -70,6 +75,8 @@ interface ServerSimAssignmentRecord {
   detourKm: number;
   distFromRiderKm: number;
   insertedStopNumber: number;
+  syncedToRealJob?: boolean;
+  isPreStaged?: boolean;
 }
 
 interface ServerPersistedSimState {
@@ -83,17 +90,27 @@ interface ServerPersistedSimState {
   completedTaskTimes?: Record<string, string>;
   riderLastLocations?: Record<string, any>;
   rejectedRiderIdsByTask?: Record<string, string[]>;
+  manualUnassignedTaskIds?: Record<string, boolean>;
   nextSeq: number;
   settings: ServerSimSettings;
   updatedAt?: string;
 }
 
-function getBangkokDateKey(d: Date = new Date()): string {
+export function getBangkokDateKey(d: Date = new Date()): string {
   const bkk = new Date(d.getTime() + BANGKOK_OFFSET_MS);
   const y = bkk.getUTCFullYear();
   const m = String(bkk.getUTCMonth() + 1).padStart(2, "0");
   const day = String(bkk.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+function isCashCodJob(
+  job?: { paymentChannel?: string | null; paymentMethod?: string | null } | null
+): boolean {
+  if (!job) return false;
+  const ch = (job.paymentChannel || "").trim().toLowerCase();
+  const pm = (job.paymentMethod || "").trim().toLowerCase();
+  return ch === "cash / cod" || ch.includes("cod") || pm === "cash";
 }
 
 function getBangkokHourFloat(d: Date = new Date()): number {
@@ -145,6 +162,19 @@ function isWalkInLocation(loc?: string | null): boolean {
   );
 }
 
+export function resolveLegScheduledDate(job: any, legType: "pickup" | "delivery"): Date | null {
+  if (!job) return null;
+  const raw =
+    legType === "pickup"
+      ? job.pickupScheduledAt || job.scheduledAt || null
+      : job.type === "full_service"
+        ? job.deliveryScheduledAt || null
+        : job.deliveryScheduledAt || job.scheduledAt || null;
+  if (!raw) return null;
+  const dt = raw instanceof Date ? new Date(raw.getTime()) : new Date(raw);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
 function isRealLegCompleted(j: any, legType: "pickup" | "delivery"): boolean {
   if (legType === "pickup") {
     return [
@@ -186,6 +216,136 @@ function isRealLegCompleted(j: any, legType: "pickup" | "delivery"): boolean {
     hasDeliveryPhoto ||
     legsObj?.deliveryOutbound?.status === "completed"
   );
+}
+
+function getRealRiderIdForLeg(job: any, legType: "pickup" | "delivery"): string {
+  if (!job) return "";
+  if (legType === "pickup") {
+    return String(job.pickupRiderId || (job.type !== "delivery" ? job.riderId : "") || "").trim();
+  }
+  return String(job.deliveryRiderId || "").trim();
+}
+
+async function commitRealJobRiderOnServer(
+  job: any,
+  legType: "pickup" | "delivery",
+  riderId: string,
+  riderName: string,
+  scheduledAtIso: string
+): Promise<boolean> {
+  if (!job?.id || !riderId || String(job.id).startsWith("SIM-")) return false;
+  try {
+    const freshJob = await prisma.job.findUnique({
+      where: { id: job.id },
+      select: {
+        id: true,
+        type: true,
+        status: true,
+        pickupRiderId: true,
+        deliveryRiderId: true,
+        riderId: true,
+        legsJson: true,
+      },
+    });
+    if (!freshJob) return false;
+
+    const existingRiderId = getRealRiderIdForLeg(freshJob, legType);
+    if (existingRiderId === riderId) {
+      job.status = freshJob.status;
+      job.legsJson = freshJob.legsJson;
+      if (legType === "pickup") {
+        job.pickupRiderId = freshJob.pickupRiderId;
+      } else {
+        job.deliveryRiderId = freshJob.deliveryRiderId;
+      }
+      return true;
+    }
+    if (existingRiderId && existingRiderId !== riderId) {
+      job.status = freshJob.status;
+      job.legsJson = freshJob.legsJson;
+      if (legType === "pickup") {
+        job.pickupRiderId = freshJob.pickupRiderId;
+      } else {
+        job.deliveryRiderId = freshJob.deliveryRiderId;
+      }
+      return false;
+    }
+
+    let parsedLegs: any = {};
+    if (freshJob.legsJson) {
+      try {
+        parsedLegs = JSON.parse(freshJob.legsJson);
+      } catch {}
+    }
+    const schedIso = scheduledAtIso || new Date().toISOString();
+    if (legType === "pickup") {
+      parsedLegs.pickupOutbound = {
+        ...(parsedLegs.pickupOutbound || {}),
+        riderId,
+        scheduledAt: parsedLegs.pickupOutbound?.scheduledAt || schedIso,
+      };
+      parsedLegs.pickupInbound = {
+        ...(parsedLegs.pickupInbound || {}),
+        riderId,
+        scheduledAt: parsedLegs.pickupInbound?.scheduledAt || schedIso,
+      };
+    } else {
+      parsedLegs.deliveryOutbound = {
+        ...(parsedLegs.deliveryOutbound || {}),
+        riderId,
+        scheduledAt: parsedLegs.deliveryOutbound?.scheduledAt || schedIso,
+      };
+      parsedLegs.deliveryInbound = {
+        ...(parsedLegs.deliveryInbound || {}),
+        riderId,
+        scheduledAt: parsedLegs.deliveryInbound?.scheduledAt || schedIso,
+      };
+    }
+    const updatedLegsJson = JSON.stringify(parsedLegs);
+    const updateData: Record<string, any> = {
+      legsJson: updatedLegsJson,
+      ...(legType === "pickup" ? { pickupRiderId: riderId } : { deliveryRiderId: riderId }),
+    };
+    if (legType === "pickup" && (freshJob.status === "pending" || freshJob.status === "tba")) {
+      updateData.status = "pickup";
+    } else if (freshJob.status === "tba") {
+      updateData.status = "pending";
+    }
+    await prisma.job.update({
+      where: { id: job.id },
+      data: updateData,
+    });
+    invalidateDbCache("jobs");
+    if (updateData.status) {
+      job.status = updateData.status;
+    }
+    if (legType === "pickup") {
+      job.pickupRiderId = riderId;
+    } else {
+      job.deliveryRiderId = riderId;
+    }
+    job.legsJson = updatedLegsJson;
+
+    const logDetails =
+      legType === "pickup"
+        ? { pickupRiderId: riderId, pickupRiderName: riderName }
+        : { deliveryRiderId: riderId, deliveryRiderName: riderName };
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: "job",
+          entityId: job.id,
+          action: "update",
+          userName: "Auto-Assign Live",
+          details: JSON.stringify(logDetails),
+        },
+      })
+      .catch(() => {});
+    return true;
+  } catch (err) {
+    console.warn(`[AutoAssignLiveRunner] Failed to commit ${legType} rider on job ${job?.id}:`, err);
+    return false;
+  }
 }
 
 let inFlightPromise: Promise<any> | null = null;
@@ -251,6 +411,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             dropoffLat: true,
             dropoffLng: true,
             isPaid: true,
+            paymentChannel: true,
+            paymentMethod: true,
             isStuck: true,
             remark: true,
             adminNotesJson: true,
@@ -276,6 +438,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
         riderBranchOverrides: {},
         riderLastLocations: {},
         rejectedRiderIdsByTask: {},
+        manualUnassignedTaskIds: {},
         nextSeq: 1,
         settings: persistedSettings,
       };
@@ -290,14 +453,48 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           };
         } catch {}
       }
+      state.rejectedRiderIdsByTask = state.rejectedRiderIdsByTask || {};
+      state.manualUnassignedTaskIds = state.manualUnassignedTaskIds || {};
 
-      const bkkTodayEnd = getClockDateForBangkokKey(todayKey, 23.99);
       const jobMap = new Map<string, any>();
       for (const j of dbJobs) jobMap.set(j.id, j);
 
+      const extraJobMap = new Map<string, any>();
+      const missingSimJobIds = Array.from(
+        new Set(state.simTasks.map((t) => t.jobId).filter((id) => Boolean(id) && !jobMap.has(id)))
+      );
+      if (missingSimJobIds.length > 0) {
+        const extraJobs = await prisma.job.findMany({
+          where: { id: { in: missingSimJobIds } },
+          select: {
+            id: true,
+            type: true,
+            status: true,
+            subStatus: true,
+            pickupScheduledAt: true,
+            deliveryScheduledAt: true,
+            scheduledAt: true,
+            pickupLocation: true,
+            dropoffLocation: true,
+            pickupRiderId: true,
+            deliveryRiderId: true,
+            isStuck: true,
+            isPaid: true,
+            paymentChannel: true,
+            paymentMethod: true,
+            completedAt: true,
+            updatedAt: true,
+            adminNotesJson: true,
+            legsJson: true,
+            deliveryProofImageUrl: true,
+          },
+        });
+        for (const ej of extraJobs) extraJobMap.set(ej.id, ej);
+      }
+
       const candidateTodayTasks: SerializedServerSimTask[] = [];
       for (const j of dbJobs) {
-        if (["cancel", "tba", "pending"].includes(j.status)) continue;
+        if (["cancel", "tba"].includes(j.status)) continue;
         if (j.type === "in_store" && !j.deliveryRiderId && !j.pickupRiderId) continue;
 
         const validP =
@@ -322,69 +519,54 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           extractTaskJobProcessingBranchId({ job: j }) || j.branchId || "shop-head";
 
         if ((j.type === "pickup" || j.type === "full_service") && !isWalkInLocation(j.pickupLocation) && validP) {
-          const sched = j.pickupScheduledAt
-            ? new Date(j.pickupScheduledAt)
-            : j.scheduledAt
-              ? new Date(j.scheduledAt)
-              : new Date(j.createdAt);
-          if (sched <= bkkTodayEnd) {
-            const legDone = isRealLegCompleted(j, "pickup");
-            const schedKey = getBangkokDateKey(sched);
-            if (schedKey === todayKey) {
+          const sched = resolveLegScheduledDate(j, "pickup");
+          if (sched && getBangkokDateKey(sched) === todayKey) {
+            candidateTodayTasks.push({
+              taskId: `${j.id}-pickup`,
+              jobId: j.id,
+              customerId: j.customerId || j.id,
+              customerName: j.customerName || "Customer",
+              customerPhone: j.customerPhone || "-",
+              branchId: j.branchId || "shop-head",
+              laundryBranchId,
+              legType: "pickup",
+              handoverMode: extractTaskHandoverMode({ job: j, legType: "pickup" }),
+              isReady: true,
+              isCsoPaid: true,
+              scheduledAtIso: sched.toISOString(),
+              targetLocation: j.pickupLocation || j.dropoffLocation || "-",
+              targetCoords: validP,
+              serviceSpeed,
+            });
+          }
+        }
+
+        if (j.status !== "pending" && (j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId)) && validD) {
+          const isWalkInDeliv =
+            (j.type === "in_store" && !j.deliveryRiderId) ||
+            isWalkInLocation(j.dropoffLocation);
+          if (!isWalkInDeliv && !j.isStuck) {
+            const sched = resolveLegScheduledDate(j, "delivery");
+            if (sched && getBangkokDateKey(sched) === todayKey) {
+              const legDone = isRealLegCompleted(j, "delivery");
+              const isReady = j.subStatus === "ready" || j.status === "delivery" || j.status === "washed";
               candidateTodayTasks.push({
-                taskId: `${j.id}-pickup`,
+                taskId: `${j.id}-delivery`,
                 jobId: j.id,
                 customerId: j.customerId || j.id,
                 customerName: j.customerName || "Customer",
                 customerPhone: j.customerPhone || "-",
                 branchId: j.branchId || "shop-head",
                 laundryBranchId,
-                legType: "pickup",
-                handoverMode: extractTaskHandoverMode({ job: j, legType: "pickup" }),
-                isReady: true,
-                isCsoPaid: true,
+                legType: "delivery",
+                handoverMode: extractTaskHandoverMode({ job: j, legType: "delivery" }),
+                isReady: isReady || legDone,
+                isCsoPaid: j.isPaid !== false || isCashCodJob(j),
                 scheduledAtIso: sched.toISOString(),
-                targetLocation: j.pickupLocation || j.dropoffLocation || "-",
-                targetCoords: validP,
+                targetLocation: j.dropoffLocation || j.pickupLocation || "-",
+                targetCoords: validD,
                 serviceSpeed,
               });
-            }
-          }
-        }
-
-        if ((j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId)) && validD) {
-          const isWalkInDeliv =
-            (j.type === "in_store" && !j.deliveryRiderId) ||
-            isWalkInLocation(j.dropoffLocation);
-          if (!isWalkInDeliv && !j.isStuck) {
-            const sched = j.deliveryScheduledAt
-              ? new Date(j.deliveryScheduledAt)
-              : j.scheduledAt
-                ? new Date(j.scheduledAt)
-                : new Date(j.createdAt);
-            const legDone = isRealLegCompleted(j, "delivery");
-            const isReady = j.subStatus === "ready" || j.status === "delivery" || j.status === "washed";
-            if (sched <= bkkTodayEnd) {
-              const schedKey = getBangkokDateKey(sched);
-              if (schedKey === todayKey) {
-                candidateTodayTasks.push({
-                  taskId: `${j.id}-delivery`,
-                  jobId: j.id,
-                  customerId: j.customerId || j.id,
-                  customerName: j.customerName || "Customer",
-                  customerPhone: j.customerPhone || "-",
-                  branchId: j.branchId || "shop-head",
-                  laundryBranchId,
-                  legType: "delivery",
-                  handoverMode: extractTaskHandoverMode({ job: j, legType: "delivery" }),
-                  isReady: isReady || legDone,
-                  isCsoPaid: j.isPaid !== false,
-                  scheduledAtIso: sched.toISOString(),
-                  targetLocation: j.dropoffLocation || j.pickupLocation || "-",
-                  targetCoords: validD,
-                  serviceSpeed,
-                });
-              }
             }
           }
         }
@@ -393,25 +575,59 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
       let changed = false;
       let newlyAdded = 0;
       let markedDone = 0;
-      const existingIds = new Set(state.simTasks.map((t) => t.taskId));
       const completedTimes = { ...(state.completedTaskTimes || {}) };
       const candidateTaskById = new Map<string, SerializedServerSimTask>();
       for (const ct of candidateTodayTasks) candidateTaskById.set(ct.taskId, ct);
 
+      const wasInitiallyEmpty = state.simTasks.length === 0;
+      const keptSimTasks: SerializedServerSimTask[] = [];
       for (const t of state.simTasks) {
-        const realJob = jobMap.get(t.jobId);
-        if (!realJob) continue;
+        const realJob = jobMap.get(t.jobId) || extraJobMap.get(t.jobId);
+        if (!realJob) {
+          const schedDt = new Date(t.scheduledAtIso);
+          if (!completedTimes[t.taskId] && (Number.isNaN(schedDt.getTime()) || getBangkokDateKey(schedDt) !== todayKey)) {
+            if (state.assignments[t.taskId]) delete state.assignments[t.taskId];
+            if (state.manualUnassignedTaskIds?.[t.taskId]) delete state.manualUnassignedTaskIds[t.taskId];
+            if (state.rejectedRiderIdsByTask?.[t.taskId]) delete state.rejectedRiderIdsByTask[t.taskId];
+            changed = true;
+            continue;
+          }
+          keptSimTasks.push(t);
+          continue;
+        }
+
+        const isCancelled = realJob.status === "cancel";
+        const legDone = !isCancelled && isRealLegCompleted(realJob, t.legType);
+        const isAlreadyDone = Boolean(completedTimes[t.taskId]) || legDone;
+
+        if (!isAlreadyDone) {
+          const latestSchedDate = resolveLegScheduledDate(realJob, t.legType);
+          const isOutOfToday = !latestSchedDate || getBangkokDateKey(latestSchedDate) !== todayKey;
+          const isIneligible =
+            isCancelled ||
+            realJob.status === "tba" ||
+            (t.legType === "delivery" && realJob.status === "pending") ||
+            (t.legType === "pickup"
+              ? isWalkInLocation(realJob.pickupLocation)
+              : Boolean(realJob.isStuck) ||
+                (realJob.type === "in_store" && !realJob.deliveryRiderId) ||
+                isWalkInLocation(realJob.dropoffLocation));
+
+          if (isOutOfToday || isIneligible) {
+            // Prune from today's board state only — preserve real Job rider assignment in DB
+            if (state.assignments[t.taskId]) delete state.assignments[t.taskId];
+            if (state.manualUnassignedTaskIds?.[t.taskId]) delete state.manualUnassignedTaskIds[t.taskId];
+            if (state.rejectedRiderIdsByTask?.[t.taskId]) delete state.rejectedRiderIdsByTask[t.taskId];
+            changed = true;
+            continue;
+          }
+        }
+
         const freshTask = candidateTaskById.get(t.taskId);
-        const latestSchedRaw =
-          t.legType === "delivery"
-            ? realJob.deliveryScheduledAt || realJob.scheduledAt
-            : realJob.pickupScheduledAt || realJob.scheduledAt;
-        const latestSchedDate = latestSchedRaw ? new Date(latestSchedRaw) : null;
+        const latestSchedDate = resolveLegScheduledDate(realJob, t.legType);
         const latestSchedIso =
           freshTask?.scheduledAtIso ||
-          (latestSchedDate && !isNaN(latestSchedDate.getTime())
-            ? latestSchedDate.toISOString()
-            : t.scheduledAtIso);
+          (latestSchedDate ? latestSchedDate.toISOString() : t.scheduledAtIso);
         if (t.scheduledAtIso !== latestSchedIso) {
           t.scheduledAtIso = latestSchedIso;
           changed = true;
@@ -438,8 +654,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             realJob.subStatus === "ready" ||
             realJob.status === "delivery" ||
             realJob.status === "washed" ||
-            isRealLegCompleted(realJob, "delivery");
-          const livePaid = realJob.isPaid !== false;
+            legDone;
+          const livePaid = realJob.isPaid !== false || isCashCodJob(realJob);
           if (Boolean(t.isReady) !== liveReady) {
             t.isReady = liveReady;
             changed = true;
@@ -450,22 +666,23 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           }
         } else {
           const livePickupReady =
-            ["accepted", "pickup"].includes(realJob.status) ||
-            isRealLegCompleted(realJob, "pickup");
+            ["pending", "accepted", "pickup"].includes(realJob.status) || legDone;
           if (Boolean(t.isReady) !== livePickupReady) {
             t.isReady = livePickupReady;
             changed = true;
           }
         }
-        if (isRealLegCompleted(realJob, t.legType) && !completedTimes[t.taskId]) {
+        if (legDone && !completedTimes[t.taskId]) {
           const doneDt = realJob.completedAt || realJob.updatedAt || now;
           completedTimes[t.taskId] = formatBangkokHHmm(new Date(doneDt));
           markedDone++;
           changed = true;
         }
+        keptSimTasks.push(t);
       }
 
-      const wasInitiallyEmpty = state.simTasks.length === 0;
+      state.simTasks = keptSimTasks;
+      const existingIds = new Set(state.simTasks.map((t) => t.taskId));
       for (const t of candidateTodayTasks) {
         if (existingIds.has(t.taskId)) continue;
         const realJob = jobMap.get(t.jobId);
@@ -484,9 +701,98 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
       }
       state.completedTaskTimes = completedTimes;
 
-      // Auto-assign runnable unassigned tasks whenever riders are online or busy (active on shift) and time >= 10:30 Asia/Bangkok
+      // Full Live 2-Way Sync between real Job rider assignments and Auto-Assign state
+      const riderNameMap = new Map<string, string>();
+      for (const r of riders) {
+        riderNameMap.set(r.id, (r as any).nickname || r.name || r.id);
+      }
+
+      for (const t of state.simTasks) {
+        if (completedTimes[t.taskId]) continue;
+        const realJob = jobMap.get(t.jobId) || extraJobMap.get(t.jobId);
+        if (!realJob || isRealLegCompleted(realJob, t.legType)) continue;
+
+        const realRiderId = getRealRiderIdForLeg(realJob, t.legType);
+        const curRec = state.assignments[t.taskId];
+        const isRunnable =
+          t.legType === "delivery" ? t.isReady !== false && t.isCsoPaid !== false : t.isReady !== false;
+
+        if (realRiderId) {
+          if (!curRec || curRec.simRiderId !== realRiderId || !curRec.syncedToRealJob || curRec.isPreStaged) {
+            if (curRec && curRec.simRiderId === realRiderId) {
+              curRec.syncedToRealJob = true;
+              curRec.isPreStaged = false;
+            } else {
+              state.assignments[t.taskId] = {
+                taskId: t.taskId,
+                jobId: t.jobId,
+                legType: t.legType,
+                simRiderId: realRiderId,
+                assignedAt: now.toISOString(),
+                reason: "🔄 Synced from Real Job (ซิงก์จากงานจริง All Jobs / Rider)",
+                detourKm: 0,
+                distFromRiderKm: 0,
+                insertedStopNumber: 1,
+                syncedToRealJob: true,
+                isPreStaged: false,
+              };
+            }
+            if (state.manualUnassignedTaskIds?.[t.taskId]) {
+              delete state.manualUnassignedTaskIds[t.taskId];
+            }
+            if (state.rejectedRiderIdsByTask?.[t.taskId]?.includes(realRiderId)) {
+              state.rejectedRiderIdsByTask[t.taskId] = state.rejectedRiderIdsByTask[t.taskId].filter(
+                (rid) => rid !== realRiderId
+              );
+            }
+            changed = true;
+          }
+        } else {
+          if (curRec?.syncedToRealJob) {
+            let isRiderSelfCancelled = false;
+            if (realJob.adminNotesJson) {
+              try {
+                const parsedNotes = JSON.parse(realJob.adminNotesJson);
+                if (
+                  parsedNotes?.riderCancelAlert &&
+                  !parsedNotes.riderCancelAlert.acknowledged &&
+                  parsedNotes.riderCancelAlert.legType === t.legType
+                ) {
+                  isRiderSelfCancelled = true;
+                }
+              } catch {}
+            }
+            const prevRiderId = curRec.simRiderId;
+            delete state.assignments[t.taskId];
+            if (isRiderSelfCancelled && prevRiderId) {
+              const prevRej = state.rejectedRiderIdsByTask?.[t.taskId] || [];
+              if (!prevRej.includes(prevRiderId)) {
+                state.rejectedRiderIdsByTask![t.taskId] = [...prevRej, prevRiderId];
+              }
+            } else {
+              state.manualUnassignedTaskIds![t.taskId] = true;
+            }
+            changed = true;
+          } else if (curRec?.isPreStaged && isRunnable) {
+            const committed = await commitRealJobRiderOnServer(
+              realJob,
+              t.legType,
+              curRec.simRiderId,
+              riderNameMap.get(curRec.simRiderId) || curRec.simRiderId,
+              t.scheduledAtIso
+            );
+            if (committed) {
+              curRec.isPreStaged = false;
+              curRec.syncedToRealJob = true;
+              changed = true;
+            }
+          }
+        }
+      }
+
+      // Auto-assign runnable unassigned tasks whenever riders are online or busy (active on shift) and time >= 09:50 Asia/Bangkok
       const bkkMinutes = getBangkokMinutesOfDay(now);
-      const isBeforeStartCutoff = !options?.force && bkkMinutes < 10 * 60 + 30;
+      const isBeforeStartCutoff = !options?.force && bkkMinutes < AUTO_ASSIGN_START_MINUTES;
       const onlineRiders = riders.filter((r) => {
         const ov = state.riderOnlineOverrides?.[r.id];
         return ov !== undefined ? ov : ["online", "busy"].includes((r.status || "").toLowerCase());
@@ -500,7 +806,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           coords: s.lat && s.lng ? { lat: s.lat, lng: s.lng } : null,
           area: s.area || undefined,
         }));
-        const curHour = Math.max(10, Math.min(20, getBangkokHourFloat(now)));
+        const curHour = Math.max(9.5, Math.min(20, getBangkokHourFloat(now)));
         const simClockRef = getClockDateForBangkokKey(todayKey, curHour);
         const historicalProfile = state.settings.useHistoricalPatterns
           ? buildHistoricalDispatchAffinityProfile(dbJobs as unknown as Job[], 30)
@@ -525,7 +831,12 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
 
         const assignments = { ...state.assignments };
         const unassigned = hydratedForOpt.filter(
-          (t) => !assignments[t.taskId] && !t.isCompleted && (t.legType === "delivery" ? t.isReady && t.isCsoPaid : t.isReady)
+          (t) =>
+            !assignments[t.taskId] &&
+            !t.isCompleted &&
+            !state.manualUnassignedTaskIds?.[t.taskId] &&
+            getBangkokDateKey(t.scheduledAt) === todayKey &&
+            (t.legType === "delivery" ? t.isReady && t.isCsoPaid : t.isReady)
         );
 
         const buildCandidates = (): CandidateRiderForAutoAssign<any>[] => {
@@ -611,6 +922,16 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
             });
 
           if (sug) {
+            const realJob = jobMap.get(task.jobId);
+            const committed = realJob
+              ? await commitRealJobRiderOnServer(
+                  realJob,
+                  task.legType,
+                  sug.riderId,
+                  sug.riderNickname || sug.riderName,
+                  task.scheduledAtIso
+                )
+              : false;
             assignments[task.taskId] = {
               taskId: task.taskId,
               jobId: task.jobId,
@@ -621,6 +942,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
               detourKm: sug.detourKm,
               distFromRiderKm: sug.distFromRiderKm,
               insertedStopNumber: sug.insertedStopNumber,
+              syncedToRealJob: committed,
+              isPreStaged: false,
             };
             newlyAssigned++;
             changed = true;
@@ -629,7 +952,12 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
 
         // Wave 5: Pre-stage Not Ready / Blocked unassigned tasks at the bottom of the best matching rider's route
         const blockedUnassigned = hydratedForOpt.filter(
-          (t) => !assignments[t.taskId] && !t.isCompleted && !(t.legType === "delivery" ? t.isReady && t.isCsoPaid : t.isReady)
+          (t) =>
+            !assignments[t.taskId] &&
+            !t.isCompleted &&
+            !state.manualUnassignedTaskIds?.[t.taskId] &&
+            getBangkokDateKey(t.scheduledAt) === todayKey &&
+            !(t.legType === "delivery" ? t.isReady && t.isCsoPaid : t.isReady)
         );
         for (const bTask of blockedUnassigned) {
           const cands = buildCandidates();
@@ -691,10 +1019,12 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
               legType: bTask.legType,
               simRiderId: bestCand.riderId,
               assignedAt: now.toISOString(),
-              reason: `⏳ Pre-staged @ ${laundryBranchObj?.name || bTask.laundryBranchId} (รอ Ready / CSO Paid • โซนห่าง ${bestDistKm} km)`,
+              reason: `⏳ Pre-staged @ ${laundryBranchObj?.name || bTask.laundryBranchId} (รอ Ready / CSO Paid • ${bestDistKm} km)`,
               detourKm: 0,
               distFromRiderKm: bestDistKm,
               insertedStopNumber: (bestCand.totalDayCount ?? 0) + 1,
+              syncedToRealJob: false,
+              isPreStaged: true,
             };
             newlyAssigned++;
             changed = true;
@@ -719,7 +1049,10 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
       }
 
       const unassignedRemaining = state.simTasks.filter(
-        (t) => !state.assignments[t.taskId] && !state.completedTaskTimes?.[t.taskId]
+        (t) =>
+          !state.assignments[t.taskId] &&
+          !state.completedTaskTimes?.[t.taskId] &&
+          getBangkokDateKey(new Date(t.scheduledAtIso)) === todayKey
       ).length;
 
       return {
@@ -731,7 +1064,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
         newlyAssigned,
         markedDone,
         unassignedRemaining,
-        ...(isBeforeStartCutoff ? { skippedAssignReason: "Before 10:30 Asia/Bangkok" } : {}),
+        ...(isBeforeStartCutoff ? { skippedAssignReason: `Before ${AUTO_ASSIGN_START_LABEL} Asia/Bangkok` } : {}),
       };
     } catch (err: any) {
       console.error("[runAutoAssignLiveOnServer] Error:", err);

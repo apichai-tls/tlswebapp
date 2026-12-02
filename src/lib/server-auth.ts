@@ -807,6 +807,26 @@ export function isAdminOrSuperadmin(user: { role?: string | null } | null | unde
   return role === 'admin' || role === 'superadmin';
 }
 
+export function hasAutoAssignLiveAccess(
+  user: { role?: string | null; permissions?: string[] | string | null; isActive?: boolean | null } | null | undefined
+): boolean {
+  if (!user || user.isActive === false) return false;
+  const role = (user.role || '').toLowerCase();
+  if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
+  let perms: string[] = [];
+  if (Array.isArray(user.permissions)) {
+    perms = user.permissions;
+  } else if (typeof user.permissions === 'string' && user.permissions.trim()) {
+    try {
+      const parsed = JSON.parse(user.permissions);
+      if (Array.isArray(parsed)) perms = parsed;
+    } catch {
+      perms = [];
+    }
+  }
+  return perms.includes('auto-assign-live') || perms.includes('auto-assign-manage');
+}
+
 export function canAccessCustomerRecords(
   user: ServerAuthUser | null,
   customerBranchId?: string | null
@@ -914,6 +934,11 @@ export function canUserAccessJob(
 
   const role = (user.role || '').toLowerCase();
   if (role === 'rider') {
+    if (hasAutoAssignLiveAccess(user)) {
+      if (user.allowedBranchIds === 'ALL' || !job.branchId) return true;
+      return user.allowedBranchIds.includes(job.branchId);
+    }
+
     const isAssignedToRider =
       job.riderId === user.id ||
       job.pickupRiderId === user.id ||
@@ -953,6 +978,16 @@ export function buildJobAuthWhereClause(user: ServerAuthUser | null): Record<str
 
   const role = (user.role || '').toLowerCase();
   if (role === 'rider') {
+    if (hasAutoAssignLiveAccess(user)) {
+      if (user.allowedBranchIds === 'ALL') return null;
+      return {
+        OR: [
+          { branchId: { in: user.allowedBranchIds } },
+          { branchId: null },
+        ],
+      };
+    }
+
     const unassignedFilter: Record<string, any> = {
       status: { in: ['pending', 'tba'] },
       riderId: null,

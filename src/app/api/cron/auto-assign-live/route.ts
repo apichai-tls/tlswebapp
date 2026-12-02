@@ -1,6 +1,10 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { runAutoAssignLiveOnServer } from "@/lib/auto-assign-live-runner";
+import {
+  AUTO_ASSIGN_START_LABEL,
+  AUTO_ASSIGN_START_MINUTES,
+  runAutoAssignLiveOnServer,
+} from "@/lib/auto-assign-live-runner";
 
 export const dynamic = "force-dynamic";
 
@@ -35,12 +39,12 @@ export async function GET(request: Request) {
     bkkNow.getUTCMinutes()
   ).padStart(2, "0")}`;
 
-  // Skip scheduled cron execution before 10:30 Asia/Bangkok unless ?force=1 is passed
-  if (!force && bkkMinutes < 10 * 60 + 30) {
+  // Skip scheduled cron execution before 09:50 Asia/Bangkok unless ?force=1 is passed
+  if (!force && bkkMinutes < AUTO_ASSIGN_START_MINUTES) {
     return NextResponse.json({
       success: true,
       skipped: true,
-      reason: "Before 10:30 Asia/Bangkok",
+      reason: `Before ${AUTO_ASSIGN_START_LABEL} Asia/Bangkok`,
       bangkokTime: bangkokTimeStr,
     });
   }

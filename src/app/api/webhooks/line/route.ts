@@ -19,6 +19,8 @@ import {
 import {
   getStoredLineOaSettings,
   invalidateLineContactsCache,
+  getLineContactsByUserIdsFromDb,
+  upsertLineContactInDb,
   TLS_CHANNEL_SECRET,
 } from "@/lib/line-internal";
 import { recordInboundSocialMessageInternal } from "@/lib/social-inbox-internal";
@@ -129,23 +131,18 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ status: "ok", verified: true });
     }
 
-    const contactsSetting = await prisma.setting.findUnique({
-      where: { key: "lineOaContacts" },
-    });
-    let contacts: LineContactRecord[] = [];
-    if (contactsSetting?.value) {
-      try {
-        const parsed = JSON.parse(contactsSetting.value);
-        if (Array.isArray(parsed)) contacts = parsed;
-      } catch {}
-    }
-
     const eventUserIds = Array.from(
       new Set(
         events
           .map((ev) => ev?.source?.userId)
           .filter((uid): uid is string => typeof uid === "string" && /^U[0-9a-f]{32}$/i.test(uid))
       )
+    );
+
+    // Query only the active LINE userId(s) for this webhook batch instead of loading the full JSON array
+    const existingContacts = await getLineContactsByUserIdsFromDb(eventUserIds);
+    const contactsByUserId = new Map<string, LineContactRecord>(
+      existingContacts.map((c) => [c.userId, c])
     );
 
     // Fast indexed query only for the active LINE userId(s) instead of scanning all 3,400+ customers
@@ -409,7 +406,7 @@ export async function POST(req: NextRequest) {
       if (!userId || !isValidLineUserId(userId)) continue;
 
       // Fast path: reuse cached LINE profile if seen within the last 24h (saves ~200-400ms HTTPS round-trip per message!)
-      const cachedContact = contacts.find((c) => c.userId === userId);
+      const cachedContact = contactsByUserId.get(userId);
       const cachedFresh =
         Boolean(cachedContact?.displayName && cachedContact.displayName !== "LINE User") &&
         Boolean(cachedContact?.lastInteractionAt) &&
@@ -491,50 +488,39 @@ export async function POST(req: NextRequest) {
       }
 
       const nowIso = new Date().toISOString();
-      const existingIdx = contacts.findIndex((c) => c.userId === userId);
       const updatedRecord: LineContactRecord = {
         userId,
         displayName:
-          displayName ||
-          (existingIdx >= 0 ? contacts[existingIdx].displayName : "LINE User"),
+          displayName || cachedContact?.displayName || "LINE User",
         pictureUrl:
-          profile?.pictureUrl ||
-          (existingIdx >= 0 ? contacts[existingIdx].pictureUrl : undefined),
+          profile?.pictureUrl || cachedContact?.pictureUrl,
         statusMessage:
-          profile?.statusMessage ||
-          (existingIdx >= 0 ? contacts[existingIdx].statusMessage : undefined),
+          profile?.statusMessage || cachedContact?.statusMessage,
         lastInteractionAt: nowIso,
         followedAt:
           event.type === "follow"
-            ? (existingIdx >= 0 && contacts[existingIdx].followedAt) || nowIso
-            : existingIdx >= 0
-            ? contacts[existingIdx].followedAt
-            : undefined,
+            ? cachedContact?.followedAt || nowIso
+            : cachedContact?.followedAt,
         lastMessageText:
           messageText ||
           (event.type === "follow"
             ? "[Followed LINE OA]"
-            : existingIdx >= 0
-            ? contacts[existingIdx].lastMessageText
-            : undefined),
+            : cachedContact?.lastMessageText),
         linkedCustomerId:
-          matchedCustomer?.id ||
-          (existingIdx >= 0 ? contacts[existingIdx].linkedCustomerId : null),
+          matchedCustomer?.id || cachedContact?.linkedCustomerId || null,
         linkedCustomerName:
-          matchedCustomer?.name ||
-          (existingIdx >= 0 ? contacts[existingIdx].linkedCustomerName : null),
+          matchedCustomer?.name || cachedContact?.linkedCustomerName || null,
         linkedCustomerPhone: (() => {
           const cand =
-            matchedCustomer?.phone ||
-            (existingIdx >= 0 ? contacts[existingIdx].linkedCustomerPhone : null);
+            matchedCustomer?.phone || cachedContact?.linkedCustomerPhone || null;
           return normalizeDigits(cand).length >= 8 ? cand : null;
         })(),
       };
 
-      if (existingIdx >= 0) {
-        contacts.splice(existingIdx, 1);
-      }
-      contacts.unshift(updatedRecord);
+      contactsByUserId.set(userId, updatedRecord);
+      await upsertLineContactInDb(updatedRecord).catch((err) => {
+        console.warn("[LINE Webhook] Failed to upsert LineContact row:", err);
+      });
 
       if (messageText || event.type === "follow" || isSupportedLineMessageType) {
         const inboundAttachments = await extractLineInboundAttachments(event, userId);
@@ -553,12 +539,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const trimmedContacts = contacts.slice(0, 20000);
-    await prisma.setting.upsert({
-      where: { key: "lineOaContacts" },
-      update: { value: JSON.stringify(trimmedContacts) },
-      create: { key: "lineOaContacts", value: JSON.stringify(trimmedContacts) },
-    });
     invalidateLineContactsCache();
 
     return NextResponse.json({ status: "ok", processed: events.length });

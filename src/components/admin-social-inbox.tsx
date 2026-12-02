@@ -78,6 +78,7 @@ import {
   buildWhatsAppProtocolUrl,
   normalizePhoneKey,
   getChannelColorClasses,
+  isWhatsAppNonPhoneId,
 } from '@/lib/social-helpers';
 import {
   getSocialInboxFastAction,
@@ -417,6 +418,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const [templateLang, setTemplateLang] = useState<'en' | 'th' | 'both'>('en');
   const [openWaWebOnSend, setOpenWaWebOnSend] = useState(false);
   const [sendingMsg, setSendingMsg] = useState(false);
+  const sendingMsgRef = useRef(false);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
 
   // Auto-resize composer textarea so users can always see multi-line or long messages
@@ -563,6 +565,10 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   // Launch WhatsApp in Docked Companion Popup Window, Native App, or Web Tab
   const openWhatsAppBridgeWindow = useCallback(
     (phone: string, text?: string, preferredMode?: 'companion_popup' | 'native_app' | 'web_tab') => {
+      if (isWhatsAppNonPhoneId(phone)) {
+        toast.info('ลูกค้ารายนี้ใช้ WhatsApp ID (ซ่อนเบอร์โทร) กรุณาส่งข้อความผ่านช่องแชทนี้โดยตรง');
+        return;
+      }
       const mode = preferredMode || config?.whatsapp?.launchTarget || 'companion_popup';
       const cc = config?.whatsapp?.defaultCountryCode || '66';
 
@@ -679,6 +685,9 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const latestMsgTsRef = useRef<string | undefined>(undefined);
 
   const syncLiveInboxNow = useCallback(async (forceFull = false) => {
+    if (!forceFull && sendingMsgRef.current) {
+      return;
+    }
     if (isSyncingLiveRef.current) {
       pendingResyncRef.current = true;
       return;
@@ -741,9 +750,21 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 `💬 New ${chLabel} message from ${latest.senderName}: "${latest.text.slice(0, 60)}"`
               );
             }
-            const merged = Array.from(byId.values());
+            const merged = Array.from(byId.values()).sort(
+              (a, b) =>
+                new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+            );
             if (merged.length > 0) {
-              latestMsgTsRef.current = merged[merged.length - 1].createdAt;
+              let maxIso = merged[merged.length - 1].createdAt;
+              let maxMs = new Date(maxIso || 0).getTime();
+              for (const m of merged) {
+                const t = new Date(m.createdAt || 0).getTime();
+                if (t > maxMs) {
+                  maxMs = t;
+                  maxIso = m.createdAt;
+                }
+              }
+              latestMsgTsRef.current = maxIso;
             }
             const inFlightOptimistic = prev.filter((m) => m.id.startsWith('optimistic_'));
             return inFlightOptimistic.length > 0 ? [...merged, ...inFlightOptimistic] : merged;
@@ -780,22 +801,41 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           });
         }
 
+        const nowMs = Date.now();
+        const protectUnread = (c: SocialConversation): SocialConversation => {
+          const readAt = recentlyReadConvIdsRef.current.get(c.id);
+          const lastMsgMs = c.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
+          const isReadAfterLastMsg = Boolean(
+            readAt && lastMsgMs <= readAt + 2000 && nowMs - readAt < 60000
+          );
+          const isCurrentlyOpen = c.id === selectedConvIdRef.current;
+          if (
+            c.unreadCount > 0 &&
+            (isReadAfterLastMsg || (isCurrentlyOpen && c.id !== latestInboundConvId))
+          ) {
+            return { ...c, unreadCount: 0 };
+          }
+          return c;
+        };
+
         if (Array.isArray(res.conversations)) {
-          const nowMs = Date.now();
-          const mergedConversations = res.conversations.map((c: SocialConversation) => {
-            const readAt = recentlyReadConvIdsRef.current.get(c.id);
-            const lastMsgMs = c.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
-            const isReadAfterLastMsg = Boolean(readAt && lastMsgMs <= readAt + 2000 && nowMs - readAt < 60000);
-            const isCurrentlyOpen = c.id === selectedConvIdRef.current;
-            if (
-              c.unreadCount > 0 &&
-              (isReadAfterLastMsg || (isCurrentlyOpen && c.id !== latestInboundConvId))
-            ) {
-              return { ...c, unreadCount: 0 };
-            }
-            return c;
+          setConversations(res.conversations.map(protectUnread));
+        } else if (Array.isArray(res.deltaConversations) && res.deltaConversations.length > 0) {
+          const protectedDelta = res.deltaConversations.map(protectUnread);
+          setConversations((prev) => {
+            const byId = new Map<string, SocialConversation>();
+            for (const c of prev) byId.set(c.id, c);
+            for (const dc of protectedDelta) byId.set(dc.id, dc);
+            return Array.from(byId.values()).sort((a, b) => {
+              const aUnread = (a.unreadCount || 0) > 0 ? 1 : 0;
+              const bUnread = (b.unreadCount || 0) > 0 ? 1 : 0;
+              if (aUnread !== bUnread) return bUnread - aUnread;
+              return (
+                new Date(b.lastMessageAt || 0).getTime() -
+                new Date(a.lastMessageAt || 0).getTime()
+              );
+            });
           });
-          setConversations(mergedConversations);
         }
       }
     } catch {
@@ -1031,7 +1071,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       // SSE (tls-social-updated) still pushes live messages in <50ms while hidden.
       if (isHidden || (typeof document !== 'undefined' && document.hidden)) return;
       syncLiveInboxNow(false);
-    }, 1500);
+    }, 4000);
 
     return () => {
       window.removeEventListener('tls-social-updated', handleSseSocialUpdate);
@@ -1568,7 +1608,11 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           ? customerIndex.byLineId.get(conv.externalContactId.trim())
           : null) ||
         (() => {
-          const pk = normalizePhoneKey(conv.contactPhone || conv.externalContactId);
+          const phoneSource =
+            conv.channel === 'whatsapp' && isWhatsAppNonPhoneId(conv.externalContactId)
+              ? conv.contactPhone
+              : conv.contactPhone || conv.externalContactId;
+          const pk = normalizePhoneKey(phoneSource);
           return pk.length >= 8 ? customerIndex.byPhone.get(pk) : null;
         })();
       const isRawPhoneName = /^[+\d][\d\s-]{5,}$/.test((conv.contactName || '').trim());
@@ -1748,9 +1792,12 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       const byLineId = customerIndex.byLineId.get(activeConversation.externalContactId.trim());
       if (byLineId) return byLineId;
     }
-    const pk = normalizePhoneKey(
-      activeConversation.contactPhone || activeConversation.externalContactId
-    );
+    const activePhoneSource =
+      activeConversation.channel === 'whatsapp' &&
+      isWhatsAppNonPhoneId(activeConversation.externalContactId)
+        ? activeConversation.contactPhone
+        : activeConversation.contactPhone || activeConversation.externalContactId;
+    const pk = normalizePhoneKey(activePhoneSource);
     if (pk.length >= 8) {
       const byPhone = customerIndex.byPhone.get(pk);
       if (byPhone) return byPhone;
@@ -1969,7 +2016,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     const resolvedPhone =
       getDisplayPhone(linkedCustomer?.phone) ||
       getDisplayPhone(activeConversation?.contactPhone) ||
-      (activeConversation?.channel === 'whatsapp'
+      (activeConversation?.channel === 'whatsapp' &&
+      !isWhatsAppNonPhoneId(activeConversation.externalContactId)
         ? getDisplayPhone(`+${activeConversation.externalContactId}`)
         : '');
     const contactChannel: 'line' | 'whatsapp' | null =
@@ -2783,6 +2831,16 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   ) => {
     if (!activeConversation) return;
 
+    if (
+      activeConversation.channel === 'email' &&
+      !String(activeConversation.externalContactId || '').includes('@')
+    ) {
+      toast.error(
+        'รายการ Booking นี้ไม่มีอีเมลลูกค้า กรุณาติดต่อลูกค้าทาง WhatsApp หรือโทรศัพท์แทน'
+      );
+      return;
+    }
+
     const allAttachments: SocialMessageAttachment[] = [...stagedAttachments];
     if (attachmentUrl.trim()) {
       allAttachments.push({ type: 'image', url: attachmentUrl.trim(), name: 'Image Link' });
@@ -2805,6 +2863,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     // Open WhatsApp window synchronously BEFORE async server call so browser popup blocker never blocks it
     if (
       activeConversation.channel === 'whatsapp' &&
+      !isWhatsAppNonPhoneId(activeConversation.externalContactId) &&
       (forceWhatsAppTarget || (!hasDirectWaApi && openWaWebOnSend))
     ) {
       openWhatsAppBridgeWindow(
@@ -2837,6 +2896,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     };
 
     try {
+      sendingMsgRef.current = true;
       setComposerText('');
       setStagedAttachments([]);
       setAttachmentUrl('');
@@ -2916,6 +2976,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       setComposerText(textToSend);
       toast.error('Error sending message: ' + e.message);
     } finally {
+      sendingMsgRef.current = false;
       setSendingMsg(false);
     }
   };
@@ -3118,6 +3179,26 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     };
   }, [isSettingsOpen]);
 
+  // Auto-poll WhatsApp QR status outside Settings modal while connecting (or lightly every 45s to stay fresh across deploys)
+  useEffect(() => {
+    if (isSettingsOpen) return;
+    let cancelled = false;
+    const isConnecting = !waQrState || waQrState.status === 'connecting';
+    const intervalMs = isConnecting ? 3000 : 45_000;
+    const timer = setInterval(async () => {
+      try {
+        const res = await getWhatsAppQrStatusAction();
+        if (!cancelled && res?.success && res.state) {
+          setWaQrState(res.state);
+        }
+      } catch {}
+    }, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isSettingsOpen, waQrState?.status]);
+
   const handleStartWhatsAppQr = async (resetAuth = false) => {
     try {
       setLoadingWaQr(true);
@@ -3236,22 +3317,34 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 className={`inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full border cursor-pointer transition-colors ${
                   waQrState?.status === 'connected'
                     ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'bg-sky-50 hover:bg-sky-100 text-sky-800 border-sky-200'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
                 }`}
                 title={
                   waQrState?.status === 'connected'
                     ? 'Dual-Sync Active: WhatsApp Mobile App, WhatsApp Web & Omnichannel Hub are 100% synced in real time'
-                    : 'Click to scan QR so replies sent from external WhatsApp Web or Mobile App sync into this hub'
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'Reconnecting saved WhatsApp QR session automatically...'
+                      : 'Click to scan QR so replies sent from external WhatsApp Web or Mobile App sync into this hub'
                 }
               >
                 <QrCode
                   size={11}
-                  className={waQrState?.status === 'connected' ? 'text-[#25D366]' : 'text-amber-600'}
+                  className={
+                    waQrState?.status === 'connected'
+                      ? 'text-[#25D366]'
+                      : !waQrState || waQrState.status === 'connecting'
+                        ? 'text-sky-600 animate-pulse'
+                        : 'text-amber-600'
+                  }
                 />
                 <span>
                   {waQrState?.status === 'connected'
                     ? `WA Dual-Sync (${waQrState.connectedPhone || 'Linked'})`
-                    : '⚠️ Link WA QR (ซิงค์ข้อความที่ตอบจาก WA Web/มือถือ)'}
+                    : !waQrState || waQrState.status === 'connecting'
+                      ? 'กำลังเชื่อมต่อ WA QR...'
+                      : '⚠️ Link WA QR (ซิงค์ข้อความที่ตอบจาก WA Web/มือถือ)'}
                 </span>
               </button>
             </div>
@@ -3756,7 +3849,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                         const headerPhone =
                           getDisplayPhone(activeConversation.contactPhone) ||
                           getDisplayPhone(linkedCustomer?.phone) ||
-                          (activeConversation.channel === 'whatsapp'
+                          (activeConversation.channel === 'whatsapp' &&
+                          !isWhatsAppNonPhoneId(activeConversation.externalContactId)
                             ? getDisplayPhone(`+${activeConversation.externalContactId}`)
                             : '');
                         if (!headerPhone) return null;
@@ -3776,6 +3870,29 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                           </button>
                         );
                       })()}
+                      {activeConversation.channel === 'whatsapp' &&
+                        isWhatsAppNonPhoneId(activeConversation.externalContactId) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const copyVal =
+                                activeConversation.contactHandle?.startsWith('@')
+                                  ? activeConversation.contactHandle
+                                  : activeConversation.externalContactId;
+                              navigator.clipboard.writeText(copyVal);
+                              toast.success(`Copied ${copyVal}`);
+                            }}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100 cursor-pointer shrink-0"
+                            title="WhatsApp Username / ID (ซ่อนเบอร์โทร) — คลิกเพื่อคัดลอก"
+                          >
+                            <span>
+                              {activeConversation.contactHandle?.startsWith('@')
+                                ? activeConversation.contactHandle
+                                : `WA ID: ${activeConversation.externalContactId.slice(0, 14)}…`}
+                            </span>
+                            <Copy size={9} />
+                          </button>
+                        )}
                       {activeConversation.channel === 'line' && (
                         <button
                           type="button"
@@ -4218,6 +4335,66 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
 
               {/* Unified Full-Width Modern Message Composer Card */}
               <div className="p-2.5 bg-white border-t border-slate-200/90 space-y-1.5 shrink-0">
+                {activeConversation.channel === 'email' &&
+                !String(activeConversation.externalContactId || '').includes('@') ? (
+                  (() => {
+                    const bookingPhoneRaw =
+                      activeConversation.contactPhone ||
+                      (activeConversation.externalContactId?.startsWith('booking:')
+                        ? activeConversation.externalContactId.slice('booking:'.length)
+                        : '');
+                    const bookingPhoneDigits = String(bookingPhoneRaw || '').replace(/\D/g, '');
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs">
+                        <div className="text-amber-900 font-semibold">
+                          📋 อีเมลแจ้ง Booking นี้ไม่มีที่อยู่อีเมลของลูกค้า — ไม่สามารถตอบกลับทางอีเมลได้
+                          {bookingPhoneRaw ? ` (เบอร์ลูกค้า: ${bookingPhoneRaw})` : ''}
+                        </div>
+                        {bookingPhoneDigits.length >= 7 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={creatingWaChat}
+                            onClick={async () => {
+                              try {
+                                setCreatingWaChat(true);
+                                const cleanName = (activeConversation.contactName || '')
+                                  .replace(/^📋\s*/, '')
+                                  .trim();
+                                const res = await createWhatsAppChatAction({
+                                  phone: bookingPhoneRaw,
+                                  countryCode: config?.whatsapp?.defaultCountryCode || '66',
+                                  contactName: cleanName || undefined,
+                                  customerId: linkedCustomer?.id || activeConversation.customerId || null,
+                                });
+                                if (res.success && res.conversation) {
+                                  if (res.conversations) setConversations(res.conversations);
+                                  if (res.messages) setMessages(res.messages);
+                                  setSelectedConvId(res.conversation.id);
+                                  setChannelFilter('all');
+                                  toast.success(
+                                    `เปิดห้องแชท WhatsApp ของ ${res.conversation.contactName} แล้ว`
+                                  );
+                                } else {
+                                  toast.error(res.error || 'ไม่สามารถเปิดแชท WhatsApp ได้');
+                                }
+                              } catch (err: any) {
+                                toast.error(err?.message || 'เปิดแชท WhatsApp ไม่สำเร็จ');
+                              } finally {
+                                setCreatingWaChat(false);
+                              }
+                            }}
+                            className="h-7 px-3 bg-[#25D366] hover:bg-[#1ebe5d] text-slate-950 font-bold text-xs rounded-lg gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <MessageCircle size={13} />
+                            <span>เปิดแชท WhatsApp ลูกค้า</span>
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <>
                 {activeConversation.channel === 'email' && (
                   <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-xl bg-rose-50/70 border border-rose-200/80 text-xs">
                     <span className="font-bold text-rose-800 shrink-0">
@@ -4341,6 +4518,14 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                               <span>Dual-Sync ({waQrState.connectedPhone || 'Linked'})</span>
                             </span>
+                          ) : !waQrState || waQrState.status === 'connecting' ? (
+                            <span
+                              className="inline-flex items-center gap-1 text-sky-700 font-bold"
+                              title="Reconnecting saved WhatsApp QR session automatically..."
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+                              <span>Reconnecting WA QR...</span>
+                            </span>
                           ) : config?.whatsapp?.mode === 'cloud_api' &&
                             Boolean(config?.whatsapp?.phoneNumberId) ? (
                             <button
@@ -4407,6 +4592,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                       </span>
 
                       {activeConversation.channel === 'whatsapp' &&
+                        !isWhatsAppNonPhoneId(activeConversation.externalContactId) &&
                         waQrState?.status !== 'connected' &&
                         !(
                           config?.whatsapp?.mode === 'cloud_api' &&
@@ -4448,6 +4634,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -5617,7 +5805,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         initialName={activeConversation?.contactName || ''}
         initialPhone={
           getDisplayPhone(activeConversation?.contactPhone) ||
-          (activeConversation?.channel === 'whatsapp'
+          (activeConversation?.channel === 'whatsapp' &&
+          !isWhatsAppNonPhoneId(activeConversation.externalContactId)
             ? getDisplayPhone(`+${activeConversation.externalContactId}`)
             : '')
         }

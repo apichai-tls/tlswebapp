@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore, useMemo } from "react";
-import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon } from "lucide-react";
+import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock } from "lucide-react";
 import { priceListStore, serviceStore, shopStore, settingsStore, type PriceList, type PriceListItem, type ShopLocation } from "@/lib/store";
 import { 
   type PaymentChannelItem, 
@@ -26,6 +26,15 @@ import type { WiseBalanceItem, WiseActivityItem } from "@/lib/wise";
 import { testLineOaConnectionAction, saveLineOaSettingsAction, getLineOaContactsAction, syncLineOaFollowersAction } from "@/actions/line";
 import type { LineContactRecord } from "@/lib/line";
 import { getSupplyPermissionsAction, saveSupplyPermissionsAction } from "@/actions/db";
+import {
+  getTelegramAuthSettingsAction,
+  saveTelegramAuthSettingsAction,
+  testTelegramAuthBotAction,
+  registerTelegramAuthWebhookAction,
+  createMyTelegramLinkAction,
+  pollMyTelegramLinkAction,
+} from "@/actions/telegram-auth";
+import type { StaffTelegramLinkRecord } from "@/lib/telegram-auth";
 import {
   SUPPLY_PERMISSION_ROLES,
   DEFAULT_SUPPLY_ROLE_PERMISSIONS,
@@ -121,6 +130,142 @@ export function AdminSettings() {
   const [showLineToken, setShowLineToken] = useState(false);
   const [isLoadingLineApi, setIsLoadingLineApi] = useState(false);
   const [lineContacts, setLineContacts] = useState<LineContactRecord[]>([]);
+
+  // Telegram 2FA & Forgot Password Auth State
+  const [tgAuthEnabled, setTgAuthEnabled] = useState(false);
+  const [tgRequireAllUsers, setTgRequireAllUsers] = useState(true);
+  const [tgRequireBindingOnLogin, setTgRequireBindingOnLogin] = useState(true);
+  const [tgTrustDeviceDays, setTgTrustDeviceDays] = useState("30");
+  const [tgBotToken, setTgBotToken] = useState("");
+  const [tgBotUsername, setTgBotUsername] = useState("");
+  const [tgHasBotToken, setTgHasBotToken] = useState(false);
+  const [showTgBotToken, setShowTgBotToken] = useState(false);
+  const [tgLinkedCount, setTgLinkedCount] = useState(0);
+  const [tgTotalStaffCount, setTgTotalStaffCount] = useState(0);
+  const [tgWebhookUrl, setTgWebhookUrl] = useState("");
+  const [tgMyLink, setTgMyLink] = useState<StaffTelegramLinkRecord | null>(null);
+  const [tgQuickLinkUrl, setTgQuickLinkUrl] = useState("");
+  const [isLoadingTgAuth, setIsLoadingTgAuth] = useState(false);
+  const [isTestingTgAuth, setIsTestingTgAuth] = useState(false);
+  const [tgAuthLoaded, setTgAuthLoaded] = useState(false);
+
+  const loadTelegramAuthSettings = useCallback(async () => {
+    try {
+      const res = await getTelegramAuthSettingsAction();
+      if (res.success && res.config) {
+        setTgAuthEnabled(res.config.enabled);
+        setTgRequireAllUsers(res.config.requireAllUsers);
+        setTgRequireBindingOnLogin(res.config.requireBindingOnLogin);
+        setTgTrustDeviceDays(String(res.config.trustDeviceDays));
+        setTgHasBotToken(res.config.hasBotToken);
+        if (res.config.botTokenMasked) {
+          setTgBotToken(res.config.botTokenMasked);
+        }
+        setTgBotUsername(res.config.botUsername || "");
+        setTgLinkedCount(res.linkedStaffCount ?? 0);
+        setTgTotalStaffCount(res.totalActiveStaffCount ?? 0);
+        setTgWebhookUrl(res.webhookInfo?.url || "");
+        setTgMyLink(res.myLink ?? null);
+        setTgAuthLoaded(true);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (tgAuthLoaded) return;
+    if (activeSettingsTab === "all" || activeSettingsTab === "system") {
+      loadTelegramAuthSettings();
+    }
+  }, [activeSettingsTab, tgAuthLoaded, loadTelegramAuthSettings]);
+
+  useEffect(() => {
+    if (!tgQuickLinkUrl || tgMyLink) return;
+    const interval = setInterval(async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const res = await pollMyTelegramLinkAction();
+      if (res.success && res.link) {
+        setTgMyLink(res.link);
+        setTgQuickLinkUrl("");
+        setTgLinkedCount((c) => c + 1);
+        toast.success(`ผูกบัญชี Telegram (${res.link.telegramUsername ? "@" + res.link.telegramUsername : res.link.telegramChatId}) สำเร็จ!`);
+      }
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [tgQuickLinkUrl, tgMyLink]);
+
+  const handleTestTgAuthBot = async () => {
+    setIsTestingTgAuth(true);
+    try {
+      const res = await testTelegramAuthBotAction(tgBotToken, tgMyLink?.telegramChatId);
+      if (res.success && res.bot) {
+        if (res.bot.username) setTgBotUsername(res.bot.username);
+        toast.success(
+          `เชื่อมต่อ Telegram Bot @${res.bot.username} สำเร็จ!${res.sentTestMessage ? " (ส่งข้อความทดสอบเข้าแชทแล้ว)" : ""}`
+        );
+      } else {
+        toast.error(res.error || "ทดสอบเชื่อมต่อ Telegram Bot ไม่สำเร็จ");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Telegram Bot test failed");
+    } finally {
+      setIsTestingTgAuth(false);
+    }
+  };
+
+  const handleSaveTgAuthSettings = async () => {
+    setIsLoadingTgAuth(true);
+    try {
+      const res = await saveTelegramAuthSettingsAction({
+        enabled: tgAuthEnabled,
+        requireAllUsers: tgRequireAllUsers,
+        requireBindingOnLogin: tgRequireBindingOnLogin,
+        trustDeviceDays: Number(tgTrustDeviceDays) || 0,
+        botToken: tgBotToken,
+        botUsername: tgBotUsername,
+      });
+      if (res.success && res.config) {
+        setTgAuthEnabled(res.config.enabled);
+        setTgHasBotToken(res.config.hasBotToken);
+        if (res.config.botTokenMasked) setTgBotToken(res.config.botTokenMasked);
+        setTgBotUsername(res.config.botUsername || "");
+        toast.success("บันทึกการตั้งค่า Telegram 2FA & Forgot Password เรียบร้อยแล้ว!");
+      } else {
+        toast.error(res.error || "บันทึกการตั้งค่า Telegram 2FA ไม่สำเร็จ");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Save failed");
+    } finally {
+      setIsLoadingTgAuth(false);
+    }
+  };
+
+  const handleRegisterTgAuthWebhook = async () => {
+    if (typeof window === "undefined") return;
+    setIsLoadingTgAuth(true);
+    try {
+      const res = await registerTelegramAuthWebhookAction(window.location.origin);
+      if (res.success && res.webhookUrl) {
+        setTgWebhookUrl(res.webhookUrl);
+        toast.success(`ตั้งค่า Webhook สำเร็จ: ${res.webhookUrl}`);
+      } else {
+        toast.error(res.error || "ตั้งค่า Webhook ไม่สำเร็จ");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Webhook registration failed");
+    } finally {
+      setIsLoadingTgAuth(false);
+    }
+  };
+
+  const handleGenerateMyTgLink = async () => {
+    const res = await createMyTelegramLinkAction();
+    if (res.success && res.deepLinkUrl) {
+      setTgQuickLinkUrl(res.deepLinkUrl);
+      toast.info("กดปุ่ม 'เปิด Telegram' หรือสแกน QR แล้วกด Start เพื่อผูกบัญชี");
+    } else {
+      toast.error(res.error || "กรุณาบันทึก Bot Token ก่อนสร้างลิงก์ผูกบัญชี");
+    }
+  };
 
   const handleToggleCustomerPortal = async (nextVal: boolean) => {
     setEnableCustomerPortal(nextVal);
@@ -3061,6 +3206,281 @@ export function AdminSettings() {
                 >
                   Save Timeout Settings
                 </Button>
+              </div>
+            </div>
+
+            {/* Telegram 2FA & Forgot Password Security Card */}
+            <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-7 shadow-xs space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 text-white flex items-center justify-center shadow-md shadow-sky-500/20">
+                    <Send size={20} />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight">
+                        Telegram 2FA &amp; Forgot Password
+                      </h3>
+                      <span
+                        className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full ${
+                          tgAuthEnabled
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-slate-200 text-slate-600"
+                        }`}
+                      >
+                        {tgAuthEnabled ? "Active" : "Disabled"}
+                      </span>
+                      <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                        {tgLinkedCount} / {tgTotalStaffCount} Staff Linked
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 font-medium">
+                      ยืนยันตัวตน 2 ชั้น (2FA) สำหรับพนักงานทุกคน และรีเซ็ตรหัสผ่านผ่าน Telegram OTP ฟรี
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={loadTelegramAuthSettings}
+                  className="text-xs font-bold gap-1.5 self-start sm:self-auto cursor-pointer"
+                >
+                  <RefreshCw size={13} />
+                  <span>Refresh Status</span>
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Left: Bot Config & Policies */}
+                <div className="space-y-4">
+                  {/* Master Switch */}
+                  <div
+                    onClick={() => setTgAuthEnabled(!tgAuthEnabled)}
+                    className={`flex items-start justify-between gap-4 p-4 rounded-2xl border transition-all cursor-pointer ${
+                      tgAuthEnabled
+                        ? "bg-sky-50/50 border-sky-200 shadow-2xs"
+                        : "bg-slate-50/80 border-slate-200/80 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div>
+                      <span className="text-sm font-extrabold text-slate-900 block">
+                        เปิดใช้งาน Telegram 2FA &amp; Forgot Password
+                      </span>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        แนะนำให้ผูกบัญชี Telegram ของ Admin ให้เรียบร้อยก่อนเปิดสวิตช์นี้
+                      </p>
+                    </div>
+                    <div
+                      className={`w-11 h-6 rounded-full transition-colors relative shrink-0 mt-1 ${
+                        tgAuthEnabled ? "bg-sky-600" : "bg-slate-300"
+                      }`}
+                    >
+                      <div
+                        className={`w-5 h-5 bg-white rounded-full shadow-xs absolute top-0.5 transition-transform ${
+                          tgAuthEnabled ? "translate-x-5.5" : "translate-x-0.5"
+                        }`}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Policy Checkboxes */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/50 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={tgRequireAllUsers}
+                        onChange={(e) => setTgRequireAllUsers(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded accent-sky-600 cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-bold text-slate-800 block">บังคับ 2FA ทุกคน</span>
+                        <span className="text-[11px] text-slate-500">พนักงานทุก Role ต้องยืนยัน OTP</span>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/50 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={tgRequireBindingOnLogin}
+                        onChange={(e) => setTgRequireBindingOnLogin(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded accent-sky-600 cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-bold text-slate-800 block">ผูกอัตโนมัติตอน Login</span>
+                        <span className="text-[11px] text-slate-500">คนยังไม่ผูก จะขึ้น QR ให้กด Start</span>
+                      </div>
+                    </label>
+                  </div>
+
+                  {/* Bot Token & Username */}
+                  <div className="space-y-2">
+                    <Label className="font-bold text-xs uppercase tracking-wider text-slate-700">
+                      Telegram Auth Bot Token (จาก @BotFather)
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Lock size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                        <Input
+                          type={showTgBotToken ? "text" : "password"}
+                          value={tgBotToken}
+                          onChange={(e) => setTgBotToken(e.target.value)}
+                          placeholder="1234567890:AAH..."
+                          className="pl-9 pr-9 h-10 text-xs font-mono rounded-xl"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowTgBotToken((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {showTgBotToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleTestTgAuthBot}
+                        disabled={isTestingTgAuth}
+                        className="h-10 text-xs font-bold rounded-xl shrink-0 cursor-pointer"
+                      >
+                        {isTestingTgAuth ? "Testing..." : "Test Bot"}
+                      </Button>
+                    </div>
+                    {tgBotUsername && (
+                      <p className="text-[11px] text-emerald-700 font-semibold">
+                        Bot Username: @{tgBotUsername} {tgHasBotToken ? "(Configured)" : ""}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Trust Device Days */}
+                  <div className="space-y-1.5">
+                    <Label className="font-bold text-xs uppercase tracking-wider text-slate-700">
+                      จำอุปกรณ์ที่ยืนยันแล้ว (Trust Device)
+                    </Label>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {[
+                        { val: "0", label: "ถาม OTP ทุกครั้ง" },
+                        { val: "7", label: "7 วัน" },
+                        { val: "14", label: "14 วัน" },
+                        { val: "30", label: "30 วัน" },
+                      ].map((opt) => (
+                        <button
+                          key={opt.val}
+                          type="button"
+                          onClick={() => setTgTrustDeviceDays(opt.val)}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                            tgTrustDeviceDays === opt.val
+                              ? "bg-sky-50 border-sky-300 text-sky-800"
+                              : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      type="button"
+                      onClick={handleSaveTgAuthSettings}
+                      disabled={isLoadingTgAuth}
+                      className="bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs h-10 px-4 rounded-xl shadow-xs cursor-pointer"
+                    >
+                      {isLoadingTgAuth ? "Saving..." : "Save Telegram 2FA Settings"}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleRegisterTgAuthWebhook}
+                      disabled={isLoadingTgAuth || !tgHasBotToken}
+                      className="text-xs font-bold h-10 px-3 rounded-xl cursor-pointer"
+                    >
+                      Register Prod Webhook
+                    </Button>
+                  </div>
+                  {tgWebhookUrl && (
+                    <p className="text-[11px] text-slate-500 font-mono truncate" title={tgWebhookUrl}>
+                      Webhook: {tgWebhookUrl}
+                    </p>
+                  )}
+                </div>
+
+                {/* Right: Admin Quick-Link & Guide */}
+                <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/80 border border-slate-200/80 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-black text-slate-900">บัญชี Telegram ของคุณ (Admin)</h4>
+                    {tgMyLink ? (
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        ✔ Linked
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                        Not Linked
+                      </span>
+                    )}
+                  </div>
+
+                  {tgMyLink ? (
+                    <div className="p-3.5 rounded-xl bg-white border border-emerald-200 space-y-1 text-xs">
+                      <p className="font-bold text-slate-900">
+                        {tgMyLink.telegramUsername ? `@${tgMyLink.telegramUsername}` : tgMyLink.telegramFirstName || "Telegram User"}
+                      </p>
+                      <p className="text-slate-500 font-mono text-[11px]">
+                        Chat ID: {tgMyLink.telegramChatId}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        1. บันทึก Bot Token จาก <span className="font-bold">@BotFather</span> ด้านซ้ายให้เรียบร้อยก่อน
+                        <br />
+                        2. กดปุ่มด้านล่างเพื่อผูกบัญชี Telegram ของ Admin ก่อนเปิดบังคับใช้ 2FA
+                      </p>
+                      <Button
+                        type="button"
+                        onClick={handleGenerateMyTgLink}
+                        disabled={!tgHasBotToken || !tgBotUsername}
+                        className="bg-[#229ED9] hover:bg-[#1b8cc2] text-white font-bold text-xs h-9 px-4 rounded-xl gap-1.5 cursor-pointer"
+                      >
+                        <Send size={14} />
+                        <span>ผูกบัญชี Telegram ของฉัน</span>
+                      </Button>
+
+                      {tgQuickLinkUrl && (
+                        <div className="p-3.5 rounded-xl bg-white border border-sky-200 flex flex-col sm:flex-row items-center gap-3">
+                          <img
+                            src={`https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(
+                              tgQuickLinkUrl
+                            )}`}
+                            alt="Admin Telegram Link QR"
+                            width={100}
+                            height={100}
+                            className="rounded-lg border border-slate-200"
+                          />
+                          <div className="space-y-2 text-xs flex-1">
+                            <p className="font-bold text-slate-800">สแกน QR หรือคลิกลิงก์แล้วกด Start</p>
+                            <a
+                              href={tgQuickLinkUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-sky-600 hover:text-sky-700 font-bold underline"
+                            >
+                              <span>เปิดลิงก์ใน Telegram</span>
+                              <ExternalLink size={12} />
+                            </a>
+                            <p className="text-[11px] text-slate-400">ระบบกำลังตรวจสอบการกด Start อัตโนมัติ...</p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="p-3 rounded-xl bg-white border border-slate-200/80 text-[11px] text-slate-500 leading-relaxed">
+                    <strong>หมายเหตุ:</strong> สามารถดูสถานะการผูก Telegram, ส่งลิงก์ผูก หรือกดปลดล็อก/รีเซ็ต 2FA รายคนได้ที่เมนู{" "}
+                    <strong className="text-slate-700">Users</strong>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

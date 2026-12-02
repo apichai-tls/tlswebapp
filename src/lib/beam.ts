@@ -94,6 +94,33 @@ function getBeamConfig() {
 }
 
 /**
+ * Normalizes a Beam Checkout URL to force the English (`/en/...`) locale path
+ * without altering the payment link ID, path segments, or query string.
+ */
+export function toEnglishBeamUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'beamcheckout.com' && !host.endsWith('.beamcheckout.com')) {
+      return rawUrl;
+    }
+    if (/^\/en(\/|$)/i.test(parsed.pathname)) {
+      return trimmed;
+    }
+    if (/^\/th(\/|$)/i.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/^\/th(\/|$)/i, '/en$1');
+    } else {
+      parsed.pathname = `/en${parsed.pathname.startsWith('/') ? '' : '/'}${parsed.pathname}`;
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
  * Create a hosted Beam Payment Link (supports Credit Card, PromptPay, Mobile Banking)
  */
 export async function createBeamPaymentLink(
@@ -150,7 +177,7 @@ export async function createBeamPaymentLink(
       success: true,
       data: {
         id: resData.id,
-        url: resData.url,
+        url: toEnglishBeamUrl(resData.url),
       },
     };
   } catch (err: any) {

@@ -25,6 +25,9 @@ import {
   KeyRound,
   CheckCircle2,
   Sparkles,
+  Send,
+  Copy,
+  Unlink,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,6 +40,12 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { getUsers, createUser, updateUser, deleteUser } from "@/actions/users";
+import {
+  getAllStaffTelegramLinksAction,
+  createUserTelegramLinkAction,
+  adminUpdateUserTelegramAuthAction,
+} from "@/actions/telegram-auth";
+import type { StaffTelegramLinkRecord } from "@/lib/telegram-auth";
 import {
   getDepartments,
   createDepartment,
@@ -239,13 +248,22 @@ export const ACTION_PERMISSIONS = [
     description: "แสดงแท็บสรุปค่าน้ำมันและทะเบียนรถในระบบเงินสดย่อย (สำหรับผู้บริหารหรือพนักงานที่ได้รับสิทธิ์จากแอดมิน)",
   },
   {
+    id: "auto-assign-live",
+    label: "Auto-Assign Live (View & Reassign)",
+    shortLabel: "Auto-Assign Live",
+    icon: "🛵",
+    badgeClass: "text-sky-800 bg-sky-100/90 border-sky-300",
+    labelTh: "ดูและโยกงานในหน้า Auto-Assign Live (ไม่ใช่ Manager)",
+    description: "อนุญาตให้เข้าดูเฉพาะหน้า Auto-Assign Live บน /admin และลาก/โยกงานให้ Rider ได้ (ซ่อน Constraints, ซ่อนค่าคอม Rider และเข้าเมนู Admin อื่นไม่ได้)",
+  },
+  {
     id: "auto-assign-manage",
     label: "Auto-Assign Management",
     shortLabel: "Auto-Assign Mgmt",
     icon: "🤖",
     badgeClass: "text-emerald-800 bg-emerald-100/90 border-emerald-300",
-    labelTh: "จัดการระบบ Auto-Assign Live (Constraints & เคลียร์งาน)",
-    description: "สิทธิ์ในการปรับตั้งค่าเงื่อนไข Constraints และกดปุ่มเคลียร์งานที่จัดในหน้า Auto-Assign Live",
+    labelTh: "จัดการระบบ Auto-Assign Live (Constraints & ควบคุมการจ่ายสาย)",
+    description: "สิทธิ์ในการปรับตั้งค่าเงื่อนไข Constraints และจัดการสายงานในหน้า Auto-Assign Live",
   },
 ];
 
@@ -363,6 +381,9 @@ export function AdminUsers() {
     shopStore.getSnapshot
   );
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [telegramLinks, setTelegramLinks] = useState<Record<string, StaffTelegramLinkRecord>>({});
+  const [tgChatIdInput, setTgChatIdInput] = useState("");
+  const [isSavingTgAuth, setIsSavingTgAuth] = useState(false);
   const [departments, setDepartments] = useState<DepartmentItem[]>([]);
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -533,11 +554,16 @@ export function AdminUsers() {
   const fetchData = async () => {
     try {
       setIsLoading(true);
-      const [usersRes, deptsRes, rolesRes] = await Promise.all([
+      const [usersRes, deptsRes, rolesRes, tgLinksRes] = await Promise.all([
         getUsers(),
         getDepartments(true),
         getRoles(true),
+        getAllStaffTelegramLinksAction(),
       ]);
+
+      if (tgLinksRes?.success) {
+        setTelegramLinks(tgLinksRes.links || {});
+      }
 
       if (usersRes?.success) {
         setUsers(usersRes.data as AdminUser[]);
@@ -578,6 +604,7 @@ export function AdminUsers() {
     setIsDepartmentHead(false);
     setSelectedBranchIds(shopLocations.map((s) => s.id));
     setSelectedPerms([]);
+    setTgChatIdInput("");
     setEditingId(null);
     setIsEditing(false);
   };
@@ -604,8 +631,71 @@ export function AdminUsers() {
     } catch (e) {
       setSelectedPerms([]);
     }
+    setTgChatIdInput(telegramLinks[u.id]?.telegramChatId || "");
     setEditingId(u.id);
     setIsEditing(true);
+  };
+
+  const handleCopyUserTgLink = async () => {
+    if (!editingId) return;
+    setIsSavingTgAuth(true);
+    try {
+      const res = await createUserTelegramLinkAction(editingId);
+      if (res.success && res.deepLinkUrl) {
+        await navigator.clipboard?.writeText(res.deepLinkUrl).catch(() => {});
+        toast.success("คัดลอกลิงก์ผูก Telegram สำหรับพนักงานคนนี้แล้ว! ส่งให้พนักงานกด Start ได้เลย");
+      } else {
+        toast.error(res.error || "ไม่สามารถสร้างลิงก์ผูก Telegram ได้");
+      }
+    } catch {
+      toast.error("Failed to generate Telegram link");
+    } finally {
+      setIsSavingTgAuth(false);
+    }
+  };
+
+  const handleSaveUserTgChatId = async () => {
+    if (!editingId || !tgChatIdInput.trim()) {
+      toast.error("กรุณากรอก Telegram Chat ID");
+      return;
+    }
+    setIsSavingTgAuth(true);
+    try {
+      const res = await adminUpdateUserTelegramAuthAction(editingId, {
+        telegramChatId: tgChatIdInput.trim(),
+        twoFactorEnabled: true,
+      });
+      if (res.success && res.link) {
+        setTelegramLinks((prev) => ({ ...prev, [editingId]: res.link! }));
+        toast.success("บันทึก Telegram Chat ID สำเร็จแล้ว!");
+      } else {
+        toast.error(res.error || "บันทึก Chat ID ไม่สำเร็จ");
+      }
+    } finally {
+      setIsSavingTgAuth(false);
+    }
+  };
+
+  const handleUnlinkUserTg = async () => {
+    if (!editingId) return;
+    if (!confirm("ต้องการปลดการผูก Telegram / รีเซ็ต 2FA ของพนักงานคนนี้ใช่หรือไม่?")) return;
+    setIsSavingTgAuth(true);
+    try {
+      const res = await adminUpdateUserTelegramAuthAction(editingId, { unlink: true });
+      if (res.success) {
+        setTelegramLinks((prev) => {
+          const next = { ...prev };
+          delete next[editingId];
+          return next;
+        });
+        setTgChatIdInput("");
+        toast.success("รีเซ็ต/ปลดการผูก Telegram 2FA เรียบร้อยแล้ว");
+      } else {
+        toast.error(res.error || "รีเซ็ตไม่สำเร็จ");
+      }
+    } finally {
+      setIsSavingTgAuth(false);
+    }
   };
 
   const togglePermission = (id: string) => {
@@ -1116,9 +1206,24 @@ export function AdminUsers() {
 
         {/* Card Footer */}
         <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-[11px]">
-          <div className="flex items-center gap-1.5 text-slate-400 font-medium">
-            <KeyRound size={11} />
-            <span className="font-mono tracking-widest text-[10px]">••••••••</span>
+          <div className="flex items-center gap-2 text-slate-400 font-medium">
+            <div className="flex items-center gap-1">
+              <KeyRound size={11} />
+              <span className="font-mono tracking-widest text-[10px]">••••••</span>
+            </div>
+            {telegramLinks[u.id] ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[9px] font-bold"
+                title={`Telegram Linked (${telegramLinks[u.id].telegramUsername ? "@" + telegramLinks[u.id].telegramUsername : telegramLinks[u.id].telegramChatId})`}
+              >
+                <Send size={9} />
+                <span>2FA Linked</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200 text-[9px] font-semibold">
+                No TG
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -1413,6 +1518,76 @@ export function AdminUsers() {
                 <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-amber-500"></div>
               </label>
             </div>
+
+            {editingId && (
+              <div className="p-4 rounded-2xl bg-sky-50/60 border border-sky-200/80 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Send size={15} className="text-sky-600" />
+                    <span className="text-xs font-black text-slate-900">
+                      Telegram 2FA &amp; Password Recovery
+                    </span>
+                    {telegramLinks[editingId] ? (
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        ✔ Linked (
+                        {telegramLinks[editingId].telegramUsername
+                          ? `@${telegramLinks[editingId].telegramUsername}`
+                          : telegramLinks[editingId].telegramChatId}
+                        )
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                        ยังไม่ผูก Telegram
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleCopyUserTgLink}
+                      disabled={isSavingTgAuth}
+                      className="h-7 text-[11px] font-bold bg-white border-sky-200 text-sky-700 hover:bg-sky-50 gap-1 cursor-pointer"
+                    >
+                      <Copy size={12} />
+                      <span>Copy 1-Click Link</span>
+                    </Button>
+                    {telegramLinks[editingId] && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={handleUnlinkUserTg}
+                        disabled={isSavingTgAuth}
+                        className="h-7 text-[11px] font-bold bg-white border-rose-200 text-rose-600 hover:bg-rose-50 gap-1 cursor-pointer"
+                      >
+                        <Unlink size={12} />
+                        <span>Reset / Unlink 2FA</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <Input
+                    value={tgChatIdInput}
+                    onChange={(e) => setTgChatIdInput(e.target.value)}
+                    placeholder="กรอก Telegram Chat ID ด้วยตนเอง (เช่น 123456789)"
+                    className="h-9 text-xs font-mono bg-white border-slate-200 flex-1"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleSaveUserTgChatId}
+                    disabled={isSavingTgAuth || !tgChatIdInput.trim()}
+                    className="h-9 text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white px-3 cursor-pointer"
+                  >
+                    Save Chat ID
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <div>
               <div className="flex items-center justify-between mb-4">

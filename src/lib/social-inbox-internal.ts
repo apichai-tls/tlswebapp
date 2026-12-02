@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { prisma } from '@/lib/prisma';
 import { uploadBufferToGcs, generateDownloadUrl, bucketName } from '@/lib/gcs';
+import { isWhatsAppNonPhoneId } from '@/lib/whatsapp-cloud-api';
 import type {
   SocialChannel,
   SocialChannelConfig,
@@ -684,6 +685,47 @@ export async function resolvePublicHttpsMediaUrl(url: string): Promise<string | 
   const trimmed = (url || '').trim();
   if (!trimmed) return null;
 
+  if (trimmed.startsWith('data:')) {
+    const match = trimmed.match(/^data:([^;]+);base64,([\s\S]+)$/);
+    if (match) {
+      try {
+        const mime = match[1].trim().toLowerCase();
+        const buf = Buffer.from(match[2].trim(), 'base64');
+        const extMap: Record<string, string> = {
+          'image/png': 'png',
+          'image/webp': 'webp',
+          'image/gif': 'gif',
+          'image/jpeg': 'jpg',
+          'image/jpg': 'jpg',
+          'video/mp4': 'mp4',
+          'application/pdf': 'pdf',
+        };
+        const ext =
+          extMap[mime] ||
+          mime
+            .split('/')[1]
+            ?.replace(/[^a-z0-9]/g, '')
+            .slice(0, 5) ||
+          'bin';
+        const gcsUrl = await uploadBufferToGcs(buf, {
+          entityType: 'system',
+          entityId: 'social_media',
+          subType: 'relay',
+          contentType: mime,
+          extension: ext,
+        }).catch(() => null);
+        const prefix = `https://storage.googleapis.com/${bucketName}/`;
+        if (gcsUrl && gcsUrl.startsWith(prefix)) {
+          const gcsKey = decodeURIComponent(gcsUrl.slice(prefix.length).split(/[?#]/)[0]);
+          const signed = await generateDownloadUrl(gcsKey, 60 * 24 * 7).catch(() => null);
+          if (signed && signed.startsWith('https://')) return signed;
+          return gcsUrl;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
   if (trimmed.startsWith('/uploads/')) {
     try {
       const relWithoutLeadingSlash = trimmed.replace(/^\/+/, '');
@@ -702,7 +744,15 @@ export async function resolvePublicHttpsMediaUrl(url: string): Promise<string | 
           const buf = await fs.promises.readFile(existingFile);
           const ext = (path.extname(existingFile).replace(/^\./, '') || 'jpg').toLowerCase();
           const mime =
-            ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+            ext === 'png'
+              ? 'image/png'
+              : ext === 'webp'
+              ? 'image/webp'
+              : ext === 'pdf'
+              ? 'application/pdf'
+              : ext === 'mp4'
+              ? 'video/mp4'
+              : 'image/jpeg';
           const gcsUrl = await uploadBufferToGcs(buf, {
             entityType: 'system',
             entityId: 'social_media',
@@ -711,7 +761,9 @@ export async function resolvePublicHttpsMediaUrl(url: string): Promise<string | 
             extension: ext,
           }).catch(() => null);
           if (gcsUrl && gcsUrl.startsWith(`https://storage.googleapis.com/${bucketName}/`)) {
-            const gcsKey = gcsUrl.slice(`https://storage.googleapis.com/${bucketName}/`.length);
+            const gcsKey = decodeURIComponent(
+              gcsUrl.slice(`https://storage.googleapis.com/${bucketName}/`.length).split(/[?#]/)[0]
+            );
             const signed = await generateDownloadUrl(gcsKey, 60 * 24 * 7).catch(() => null);
             if (signed && signed.startsWith('https://')) return signed;
             return gcsUrl;
@@ -725,7 +777,9 @@ export async function resolvePublicHttpsMediaUrl(url: string): Promise<string | 
     try {
       const prefix = `https://storage.googleapis.com/${bucketName}/`;
       if (trimmed.startsWith(prefix)) {
-        const gcsKey = trimmed.slice(prefix.length);
+        // Strip cache-busting query strings (?v=...) and fragments before signing GCS object key
+        const rawPath = trimmed.slice(prefix.length).split(/[?#]/)[0];
+        const gcsKey = decodeURIComponent(rawPath);
         const signed = await generateDownloadUrl(gcsKey, 60 * 24 * 7);
         if (signed && signed.startsWith('https://')) {
           return signed;
@@ -793,6 +847,21 @@ export async function querySocialConversations(limit = 1000): Promise<SocialConv
   });
 
   return watered.slice(0, limit);
+}
+
+export async function queryDeltaSocialConversations(
+  sinceDate: Date,
+  limit = 150
+): Promise<SocialConversation[]> {
+  await ensureSocialInboxSchemaAndMigrate();
+  const rows = await prisma.socialConversation.findMany({
+    where: {
+      OR: [{ updatedAt: { gte: sinceDate } }, { lastMessageAt: { gte: sinceDate } }],
+    },
+    orderBy: { lastMessageAt: 'desc' },
+    take: limit,
+  });
+  return applyReadWatermarks(rows.map(mapDbRowToConversation));
 }
 
 export async function queryConversationMessages(
@@ -973,7 +1042,9 @@ export async function findSocialConversationForContact(opts: {
   }
 
   if (opts.channel === 'whatsapp') {
-    const tail = phoneDigitsTail(opts.contactPhone || ext);
+    const extIsNonPhone = isWhatsAppNonPhoneId(ext);
+    const phoneSource = extIsNonPhone ? opts.contactPhone : (opts.contactPhone || ext);
+    const tail = !isWhatsAppNonPhoneId(phoneSource) ? phoneDigitsTail(phoneSource) : '';
     if (tail.length >= 7) {
       const waRows = await prisma.socialConversation.findMany({
         where: {
@@ -987,10 +1058,10 @@ export async function findSocialConversationForContact(opts: {
         take: 25,
       });
       for (const r of waRows) {
-        if (
-          phoneDigitsTail(r.externalContactId) === tail ||
-          phoneDigitsTail(r.contactPhone) === tail
-        ) {
+        const rowExtMatches =
+          !isWhatsAppNonPhoneId(r.externalContactId) && phoneDigitsTail(r.externalContactId) === tail;
+        const rowPhoneMatches = phoneDigitsTail(r.contactPhone) === tail;
+        if (rowExtMatches || rowPhoneMatches) {
           return mapDbRowToConversation(r);
         }
       }
@@ -1006,37 +1077,81 @@ export async function upsertSocialConversationRow(
 ): Promise<{ conversation: SocialConversation; version?: string }> {
   await ensureSocialInboxSchemaAndMigrate();
   const data = mapConversationToDbData(conv);
-  const saved = await prisma.socialConversation.upsert({
-    where: { id: conv.id },
-    create: data,
-    update: {
-      channel: data.channel,
-      externalContactId: data.externalContactId,
-      contactName: data.contactName,
-      contactPhone: data.contactPhone,
-      contactAvatar: data.contactAvatar,
-      contactHandle: data.contactHandle,
-      customerId: data.customerId,
-      customerName: data.customerName,
-      customerMemberId: data.customerMemberId,
-      customerWalletBalance: data.customerWalletBalance,
-      brand: data.brand,
-      branchId: data.branchId,
-      branchName: data.branchName,
-      status: data.status,
-      unreadCount: data.unreadCount,
-      lastReadAt: data.lastReadAt,
-      lastReadById: data.lastReadById,
-      lastReadByName: data.lastReadByName,
-      assignedStaffId: data.assignedStaffId,
-      assignedStaffName: data.assignedStaffName,
-      tagsJson: data.tagsJson,
-      notes: data.notes,
-      lastMessageText: data.lastMessageText,
-      lastMessageAt: data.lastMessageAt,
-      lastMessageDirection: data.lastMessageDirection,
-      updatedAt: data.updatedAt,
-    },
+  const contactKeyTail =
+    data.channel === 'whatsapp' && !isWhatsAppNonPhoneId(data.externalContactId)
+      ? phoneDigitsTail(data.externalContactId) || data.externalContactId
+      : data.externalContactId;
+  const contactLockKey = `social_contact:${data.channel}:${contactKeyTail}`;
+
+  const saved = await prisma.$transaction(async (tx) => {
+    if (contactKeyTail) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${contactLockKey}))`;
+    }
+    let targetId = conv.id;
+    const byId = await tx.socialConversation.findUnique({ where: { id: targetId }, select: { id: true } });
+    if (!byId && data.externalContactId) {
+      let concurrent = await tx.socialConversation.findFirst({
+        where: { channel: data.channel, externalContactId: data.externalContactId },
+        orderBy: { lastMessageAt: 'desc' },
+        select: { id: true },
+      });
+      if (
+        !concurrent &&
+        data.channel === 'whatsapp' &&
+        !isWhatsAppNonPhoneId(data.externalContactId) &&
+        contactKeyTail.length >= 7
+      ) {
+        const tailRows = await tx.socialConversation.findMany({
+          where: { channel: 'whatsapp', externalContactId: { endsWith: contactKeyTail } },
+          orderBy: { lastMessageAt: 'desc' },
+          take: 10,
+          select: { id: true, externalContactId: true },
+        });
+        concurrent =
+          tailRows.find(
+            (r) =>
+              !isWhatsAppNonPhoneId(r.externalContactId) &&
+              phoneDigitsTail(r.externalContactId) === contactKeyTail
+          ) || null;
+      }
+      if (concurrent) {
+        targetId = concurrent.id;
+        data.id = concurrent.id;
+      }
+    }
+
+    return tx.socialConversation.upsert({
+      where: { id: targetId },
+      create: data,
+      update: {
+        channel: data.channel,
+        externalContactId: data.externalContactId,
+        contactName: data.contactName,
+        contactPhone: data.contactPhone,
+        contactAvatar: data.contactAvatar,
+        contactHandle: data.contactHandle,
+        customerId: data.customerId,
+        customerName: data.customerName,
+        customerMemberId: data.customerMemberId,
+        customerWalletBalance: data.customerWalletBalance,
+        brand: data.brand,
+        branchId: data.branchId,
+        branchName: data.branchName,
+        status: data.status,
+        unreadCount: data.unreadCount,
+        lastReadAt: data.lastReadAt,
+        lastReadById: data.lastReadById,
+        lastReadByName: data.lastReadByName,
+        assignedStaffId: data.assignedStaffId,
+        assignedStaffName: data.assignedStaffName,
+        tagsJson: data.tagsJson,
+        notes: data.notes,
+        lastMessageText: data.lastMessageText,
+        lastMessageAt: data.lastMessageAt,
+        lastMessageDirection: data.lastMessageDirection,
+        updatedAt: data.updatedAt,
+      },
+    });
   });
   const version = shouldBumpVersion ? await bumpSocialStoreVersion() : undefined;
   return { conversation: mapDbRowToConversation(saved), version };
@@ -1047,8 +1162,57 @@ export interface PendingSocialMediaJobInput {
   senderPhone?: string;
   fallbackMimeType?: string;
   originalFilename?: string;
-  attachmentType: 'image' | 'file';
+  attachmentType: 'image' | 'video' | 'file';
   attachmentName: string;
+}
+
+export function detectWhatsAppSource(
+  id?: string | null,
+  externalMessageId?: string | null
+): 'cloud' | 'baileys' | 'other' {
+  const cleanId = (id || '').trim();
+  const cleanExt = (externalMessageId || '').trim();
+  if (
+    cleanId.startsWith('msg_wa_cloud_') ||
+    cleanId.startsWith('msg_wa_echo_wamid.') ||
+    cleanExt.startsWith('wamid.')
+  ) {
+    return 'cloud';
+  }
+  if (cleanId.startsWith('msg_wa_in_') || cleanId.startsWith('msg_wa_echo_')) {
+    return 'baileys';
+  }
+  return 'other';
+}
+
+export function extractWhatsAppStanzaId(
+  id?: string | null,
+  externalMessageId?: string | null
+): string | null {
+  const cleanId = (id || '').trim();
+  const cleanExt = (externalMessageId || '').trim();
+  const strippedPrefix = cleanId.replace(/^msg_wa_(?:cloud|echo|in)_/, '');
+  const wamidCandidate = cleanExt.startsWith('wamid.')
+    ? cleanExt
+    : strippedPrefix.startsWith('wamid.')
+    ? strippedPrefix
+    : '';
+  if (wamidCandidate) {
+    try {
+      const b64 = wamidCandidate.slice('wamid.'.length);
+      const decoded = Buffer.from(b64, 'base64').toString('latin1');
+      // Protobuf payload encodes phone digits first, then the alphanumeric WhatsApp stanza ID token
+      const tokens = decoded.match(/[A-Za-z0-9_-]{12,40}/g) || [];
+      const stanzaToken =
+        [...tokens].reverse().find((t) => /[A-Za-z]/.test(t)) || tokens[tokens.length - 1];
+      if (stanzaToken) return stanzaToken.toUpperCase();
+    } catch {}
+    return null;
+  }
+  if (cleanId.startsWith('msg_wa_in_') || cleanId.startsWith('msg_wa_echo_')) {
+    return strippedPrefix.toUpperCase() || null;
+  }
+  return null;
 }
 
 /**
@@ -1074,10 +1238,11 @@ export async function insertSocialMessageAndTouchConversation(opts: {
   const convData = mapConversationToDbData(opts.conversation);
   const nextVersion = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const lockKey = `social_msg:${msgData.externalMessageId || msgData.id}`;
-  const contactKeyTail =
-    convData.channel === 'whatsapp'
-      ? phoneDigitsTail(convData.externalContactId) || convData.externalContactId
-      : convData.externalContactId;
+  const isWaPhoneExt =
+    convData.channel === 'whatsapp' && !isWhatsAppNonPhoneId(convData.externalContactId);
+  const contactKeyTail = isWaPhoneExt
+    ? phoneDigitsTail(convData.externalContactId) || convData.externalContactId
+    : convData.externalContactId;
   const contactLockKey = `social_contact:${convData.channel}:${contactKeyTail}`;
 
   const result = await prisma.$transaction(async (tx) => {
@@ -1113,6 +1278,22 @@ export async function insertSocialMessageAndTouchConversation(opts: {
         },
         orderBy: { lastMessageAt: 'desc' },
       });
+      if (!existingConv && isWaPhoneExt && contactKeyTail.length >= 7) {
+        const tailRows = await tx.socialConversation.findMany({
+          where: {
+            channel: 'whatsapp',
+            externalContactId: { endsWith: contactKeyTail },
+          },
+          orderBy: { lastMessageAt: 'desc' },
+          take: 10,
+        });
+        existingConv =
+          tailRows.find(
+            (r) =>
+              !isWhatsAppNonPhoneId(r.externalContactId) &&
+              phoneDigitsTail(r.externalContactId) === contactKeyTail
+          ) || null;
+      }
       if (existingConv) {
         convData.id = existingConv.id;
         msgData.conversationId = existingConv.id;
@@ -1120,9 +1301,9 @@ export async function insertSocialMessageAndTouchConversation(opts: {
     }
 
     // Dual-Sync Cross-Source Deduplication for WhatsApp (Cloud API + Baileys QR Bridge):
-    // When both Meta Cloud API Webhook (`wamid.HBg...`) and Linked WhatsApp QR Bridge (`3EB0...` / `A5...`)
-    // deliver the exact same inbound or outbound message within ±15 seconds, deduplicate by
-    // (conversationId + direction + normalized text + timestamp window) so they NEVER collide or create duplicate bubbles!
+    // When both Meta Cloud API Webhook (`wamid.HBg...`) and Linked WhatsApp QR Bridge (`msg_wa_in_...` / `msg_wa_echo_...`)
+    // deliver the exact same inbound or outbound message within ±15 seconds, deduplicate by WhatsApp stanza ID
+    // (or cross-source text/attachment match) so separate consecutive photos are NEVER swallowed!
     if (!existingMsg && existingConv && msgData.channel === 'whatsapp' && msgData.text) {
       const windowStart = new Date(msgData.createdAt.getTime() - 15_000);
       const windowEnd = new Date(msgData.createdAt.getTime() + 15_000);
@@ -1145,7 +1326,31 @@ export async function insertSocialMessageAndTouchConversation(opts: {
       const normalizeWaText = (t: string | null | undefined) =>
         (t || '').replace(/\r\n/g, '\n').trim();
       const normText = normalizeWaText(msgData.text);
+      const newSource = detectWhatsAppSource(msgData.id, msgData.externalMessageId);
+      const newStanzaId = extractWhatsAppStanzaId(msgData.id, msgData.externalMessageId);
+
       const matchedDup = candidates.find((c) => {
+        const candSource = detectWhatsAppSource(c.id, c.externalMessageId);
+        const candStanzaId = extractWhatsAppStanzaId(c.id, c.externalMessageId);
+
+        // Never merge two separate messages arriving from the same transport source
+        if (newSource !== 'other' && candSource !== 'other' && newSource === candSource) {
+          return false;
+        }
+        // When both carry WhatsApp stanza IDs, merge only if stanza IDs match identically
+        if (newStanzaId && candStanzaId) {
+          return newStanzaId === candStanzaId;
+        }
+
+        const hasDistinctAttachments = Boolean(
+          c.attachmentsJson &&
+            msgData.attachmentsJson &&
+            c.attachmentsJson !== msgData.attachmentsJson
+        );
+        if (isPhotoPlaceholder && hasDistinctAttachments) {
+          return false;
+        }
+
         if (normalizeWaText(c.text) === normText) return true;
         if (
           isPhotoPlaceholder &&
@@ -1259,7 +1464,11 @@ export async function insertSocialMessageAndTouchConversation(opts: {
         where: { id: existingConv.id },
         data: {
           externalContactId: convData.externalContactId || existingConv.externalContactId,
-          contactName: convData.contactName || existingConv.contactName,
+          contactName: pickBetterContactName(
+            convData.contactName,
+            existingConv.contactName,
+            convData.contactPhone || convData.externalContactId
+          ),
           contactPhone: convData.contactPhone || existingConv.contactPhone,
           contactAvatar: convData.contactAvatar || existingConv.contactAvatar,
           contactHandle: convData.contactHandle || existingConv.contactHandle,
@@ -1427,9 +1636,11 @@ export async function processPendingSocialMediaJobs(): Promise<{ processed: numb
           throw new Error('Media download or GCS upload returned empty URL');
         }
 
-        const resolvedType: 'image' | 'file' =
+        const resolvedType: 'image' | 'video' | 'file' =
           job.attachmentType === 'image' || downloaded.mimeType.startsWith('image/')
             ? 'image'
+            : job.attachmentType === 'video' || downloaded.mimeType.startsWith('video/')
+            ? 'video'
             : 'file';
         const resolvedName =
           job.attachmentName.includes('.') || resolvedType === 'image'
@@ -1694,9 +1905,15 @@ export async function withSocialStoreLock<T>(fn: () => Promise<T>): Promise<T> {
 
 export async function syncExternalReadStatesInternal(
   channel: SocialChannel,
-  readExternalIds: string[]
+  readExternalIds: string[],
+  opts?: { readConversationIds?: string[]; readByName?: string }
 ): Promise<{ clearedCount: number }> {
-  if (!readExternalIds || readExternalIds.length === 0) return { clearedCount: 0 };
+  const extraConvIds = new Set(
+    (opts?.readConversationIds || []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  if ((!readExternalIds || readExternalIds.length === 0) && extraConvIds.size === 0) {
+    return { clearedCount: 0 };
+  }
   try {
     await ensureSocialInboxSchemaAndMigrate();
     const unreadRows = await prisma.socialConversation.findMany({
@@ -1706,21 +1923,22 @@ export async function syncExternalReadStatesInternal(
     if (unreadRows.length === 0) return { clearedCount: 0 };
 
     const normalizedIds = new Set(
-      readExternalIds.map((id) => String(id || '').trim()).filter(Boolean)
+      (readExternalIds || []).map((id) => String(id || '').trim()).filter(Boolean)
     );
     const normalizedTails = new Set(
-      readExternalIds.map((id) => phoneDigitsTail(id)).filter((t) => t.length >= 7)
+      (readExternalIds || []).map((id) => phoneDigitsTail(id)).filter((t) => t.length >= 7)
     );
 
     const matchedIds: string[] = [];
     const nowMs = Date.now();
     for (const r of unreadRows) {
+      const convIdMatch = extraConvIds.has(r.id);
       const extMatch = r.externalContactId && normalizedIds.has(r.externalContactId.trim());
       const tailMatch =
         channel === 'whatsapp' &&
         (normalizedTails.has(phoneDigitsTail(r.externalContactId)) ||
           normalizedTails.has(phoneDigitsTail(r.contactPhone)));
-      if (extMatch || tailMatch) {
+      if (convIdMatch || extMatch || tailMatch) {
         recordSocialReadWatermark(r.id, channel, r.externalContactId, nowMs);
         matchedIds.push(r.id);
       }
@@ -1729,9 +1947,15 @@ export async function syncExternalReadStatesInternal(
     if (matchedIds.length === 0) return { clearedCount: 0 };
 
     const now = new Date(nowMs);
+    const readByName = opts?.readByName;
     await prisma.socialConversation.updateMany({
       where: { id: { in: matchedIds } },
-      data: { unreadCount: 0, lastReadAt: now, updatedAt: now },
+      data: {
+        unreadCount: 0,
+        lastReadAt: now,
+        ...(readByName ? { lastReadByName: readByName } : {}),
+        updatedAt: now,
+      },
     });
     const version = await bumpSocialStoreVersion();
 
@@ -1744,6 +1968,8 @@ export async function syncExternalReadStatesInternal(
         socialPayload: {
           kind: 'read',
           readConversationIds: matchedIds.slice(0, 50),
+          ...(readByName ? { readByName } : {}),
+          readAt: now.toISOString(),
           channel,
           version,
         },
@@ -1757,11 +1983,33 @@ export async function syncExternalReadStatesInternal(
   }
 }
 
+function isPlaceholderContactName(name?: string | null): boolean {
+  const t = String(name || '').trim();
+  if (!t) return true;
+  if (isWhatsAppNonPhoneId(t)) return true;
+  if (/^[+\d][\d\s()-]{5,}$/.test(t)) return true;
+  const lower = t.toLowerCase();
+  return lower === 'line user' || lower === 'whatsapp user' || lower === 'unknown';
+}
+
+function pickBetterContactName(
+  incoming?: string | null,
+  existing?: string | null,
+  fallback?: string | null
+): string {
+  const inc = String(incoming || '').trim();
+  const cur = String(existing || '').trim();
+  if (inc && !isPlaceholderContactName(inc)) return inc;
+  if (cur && !isPlaceholderContactName(cur)) return cur;
+  return inc || cur || String(fallback || '').trim();
+}
+
 export async function recordInboundSocialMessageInternal(input: {
   channel: SocialChannel;
   externalContactId: string;
   contactName?: string;
   contactPhone?: string;
+  contactHandle?: string;
   contactAvatar?: string;
   senderName?: string;
   text: string;
@@ -1824,7 +2072,12 @@ export async function recordInboundSocialMessageInternal(input: {
 
       conv = {
         ...existing,
-        contactName: input.contactName || existing.contactName,
+        contactName: pickBetterContactName(
+          input.contactName,
+          existing.contactName,
+          input.contactPhone || input.externalContactId
+        ),
+        contactHandle: input.contactHandle || existing.contactHandle,
         contactAvatar: input.contactAvatar || existing.contactAvatar,
         customerId: input.customerId || existing.customerId,
         lastMessageText: isNewerOrEqual ? input.text : existing.lastMessageText,
@@ -1842,10 +2095,14 @@ export async function recordInboundSocialMessageInternal(input: {
         id: `conv_${input.channel}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         channel: input.channel,
         externalContactId: input.externalContactId,
-        contactName: input.contactName || input.externalContactId,
+        contactName: pickBetterContactName(
+          input.contactName,
+          undefined,
+          input.contactPhone || input.externalContactId
+        ),
         contactPhone: input.contactPhone || '',
         contactAvatar: input.contactAvatar,
-        contactHandle: input.externalContactId,
+        contactHandle: input.contactHandle || input.externalContactId,
         customerId: input.customerId || null,
         status: 'open',
         unreadCount: shouldBumpUnread ? 1 : 0,
@@ -1968,6 +2225,7 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
   externalContactId: string;
   contactName?: string;
   contactPhone?: string;
+  contactHandle?: string;
   contactAvatar?: string;
   customerId?: string | null;
   text: string;
@@ -2026,8 +2284,13 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
       conv = {
         ...existing,
         externalContactId: input.externalContactId || existing.externalContactId,
-        contactName: input.contactName || existing.contactName,
+        contactName: pickBetterContactName(
+          input.contactName,
+          existing.contactName,
+          input.contactPhone || input.externalContactId
+        ),
         contactPhone: input.contactPhone || existing.contactPhone,
+        contactHandle: input.contactHandle || existing.contactHandle,
         contactAvatar: input.contactAvatar || existing.contactAvatar,
         customerId: input.customerId || existing.customerId,
         lastMessageText: isNewerOrEqual ? input.text : existing.lastMessageText,
@@ -2046,10 +2309,14 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
         id: convId,
         channel: input.channel,
         externalContactId: input.externalContactId,
-        contactName: input.contactName || input.externalContactId,
+        contactName: pickBetterContactName(
+          input.contactName,
+          undefined,
+          input.contactPhone || input.externalContactId
+        ),
         contactPhone: input.contactPhone || '',
         contactAvatar: input.contactAvatar,
-        contactHandle: input.channel === 'line' ? '@thatlaundryshop' : input.externalContactId,
+        contactHandle: input.contactHandle || (input.channel === 'line' ? '@thatlaundryshop' : input.externalContactId),
         customerId: input.customerId || null,
         status: 'open',
         unreadCount: 0,

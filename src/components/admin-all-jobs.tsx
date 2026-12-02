@@ -30,6 +30,8 @@ import { LaundryChecklistDialog, parseJobChecklist, getStageMeta } from "@/compo
 import { ClipboardCheck } from "lucide-react";
 import { sendDeliveryProofViaLineAction, getLineOaContactsAction, linkLineUserToCustomerAction, syncLineOaFollowersAction } from "@/actions/line";
 import type { LineContactRecord } from "@/lib/line";
+import { AdminAllJobsTopUpTab } from "@/components/admin-all-jobs-topup-tab";
+import { getPendingTopUpCountAction } from "@/actions/online-payment";
 
 export type KanbanColumnId = "tba" | "pending" | "pickup" | "billing" | "process" | "delivery" | "completed" | "cancel" | "return" | "topup";
 
@@ -527,7 +529,8 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
   const realtimeState = useSyncExternalStore(realtimeStore.subscribe, realtimeStore.getSnapshot, realtimeStore.getSnapshot);
   const [quickChecklistJob, setQuickChecklistJob] = useState<Job | null>(null);
-  const [viewMode, setViewMode] = useState<"list" | "kanban">("kanban");
+  const [viewMode, setViewMode] = useState<"list" | "kanban" | "topup">("kanban");
+  const [pendingBeamTopUpCount, setPendingBeamTopUpCount] = useState<number>(0);
   // Screen Layout Fit & Zoom scaling for different device screens
   const [screenFit, setScreenFit] = useState<"fit" | "standard">("fit");
   const [zoomLevel, setZoomLevel] = useState<number>(100);
@@ -638,6 +641,35 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
     setSelectedLineUserId("");
     setLineContactSearch("");
   }, [deliveryPhotoPreviewJobId]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const refreshBadgeCount = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      getPendingTopUpCountAction()
+        .then((res) => {
+          if (res.success) setPendingBeamTopUpCount(res.count);
+        })
+        .catch(() => {});
+    };
+
+    refreshBadgeCount();
+
+    const unsub = customerStore.subscribe(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(refreshBadgeCount, 800);
+    });
+
+    const interval = setInterval(() => {
+      if (viewMode !== "topup") refreshBadgeCount();
+    }, 30_000);
+
+    return () => {
+      unsub();
+      if (timer) clearTimeout(timer);
+      clearInterval(interval);
+    };
+  }, [viewMode]);
   
   const [reopenDialog, setReopenDialog] = useState<{
     isOpen: boolean;
@@ -2615,6 +2647,19 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 <LayoutList size={14} />
                 Table
               </button>
+              <button
+                onClick={() => setViewMode("topup")}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${viewMode === "topup" ? "bg-white text-indigo-700 shadow-2xs font-bold" : "text-slate-500 hover:text-slate-800"}`}
+                title="ดูรายการ Top-Up ทั้งหมด และเช็คสถานะการชำระผ่าน Beam"
+              >
+                <Wallet size={14} />
+                <span>Top-Up</span>
+                {pendingBeamTopUpCount > 0 && (
+                  <span className="px-1.5 py-0 rounded-full text-[10px] font-black bg-amber-500 text-white leading-tight">
+                    {pendingBeamTopUpCount}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
         </div>
@@ -2750,6 +2795,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         )}
 
         {/* Clean Two-Row SaaS Command & Filter Bar */}
+        {viewMode !== "topup" && (
         <div className="bg-white rounded-2xl border border-slate-200/85 shadow-2xs p-3.5 space-y-3 print:hidden">
           {/* Row 1: Search, Date Range, Job Source, and Quick Billing/Stuck Toggles */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -3274,8 +3320,17 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
             </div>
           </div>
         </div>
+        )}
 
-      {viewMode === "list" ? (
+      {viewMode === "topup" ? (
+        <AdminAllJobsTopUpTab
+          shopLocations={shopLocations}
+          selectedBranchIds={effectiveSelectedBranchIds}
+          allBranchesSelected={effectiveSelectedBranchIds.length >= (isAreaRestricted ? allowedBranches.length : shopLocations.length)}
+          onPendingCountChange={setPendingBeamTopUpCount}
+          onTopUp={onTopUp}
+        />
+      ) : viewMode === "list" ? (
       <div 
         style={zoomLevel !== 100 ? ({ zoom: `${zoomLevel}%` } as React.CSSProperties) : undefined}
         className="rounded-2xl border border-slate-200/90 bg-white shadow-2xs overflow-x-auto print:overflow-visible print:border-none print:shadow-none"

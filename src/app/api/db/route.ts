@@ -19,6 +19,7 @@ import {
   canAccessCustomerRecords,
   canAccessShifts,
   canAccessFinancialData,
+  hasAutoAssignLiveAccess,
   type ServerAuthUser
 } from '@/lib/server-auth';
 import {
@@ -46,11 +47,31 @@ export function filterPayloadForUser(payload: any, user: ServerAuthUser): any {
     }
   }
 
-  // 1. Riders: Only assigned jobs (or pending unassigned in their branches), own rider profile, NO full customer DB, NO shifts, NO other riders' earnings
+  // 1. Riders: Only assigned jobs (or all branch jobs if granted Auto-Assign Live), NO full customer DB, NO shifts, NO other riders' earnings
   if (role === 'rider') {
     const riderTargetId = (user as any).riderId || user.id;
+    const canDispatchLive = hasAutoAssignLiveAccess(user);
     const filteredJobs = (payload.jobs || []).filter((j: any) => canUserAccessJob(user, j));
-    const filteredRiders = (payload.riders || []).filter((r: any) => r.id === user.id || r.id === riderTargetId);
+    const filteredRiders = canDispatchLive
+      ? (payload.riders || [])
+          .filter((r: any) =>
+            user.allowedBranchIds === 'ALL' || !r.branchId
+              ? true
+              : user.allowedBranchIds.includes(r.branchId)
+          )
+          .map((r: any) => {
+            const isSelf = r.id === user.id || r.id === riderTargetId;
+            return isSelf
+              ? r
+              : {
+                  ...r,
+                  nationalId: null,
+                  lifetimeEarnings: 0,
+                  monthEarnings: 0,
+                  commissionBalance: 0,
+                };
+          })
+      : (payload.riders || []).filter((r: any) => r.id === user.id || r.id === riderTargetId);
     const ownEarnings = payload.riderEarnings ? {
       lifetimeEarnings: (payload.riderEarnings.lifetimeEarnings || []).filter((r: any) => r.riderId === user.id || r.riderId === riderTargetId),
       monthEarnings: (payload.riderEarnings.monthEarnings || []).filter((r: any) => r.riderId === user.id || r.riderId === riderTargetId),

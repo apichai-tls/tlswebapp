@@ -2,7 +2,7 @@
 
 import { useAuth } from "@/providers/auth-provider";
 import { useRouter, usePathname } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
 
 export function ProtectedRoute({
@@ -15,47 +15,79 @@ export function ProtectedRoute({
   const { user, isLoading } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
+  const hasRedirectedRef = useRef(false);
 
-  const isRoleAllowed = (role?: string) => {
-    if (!allowedRole || !role) return true;
+  const isRoleAllowed = (targetUser?: typeof user) => {
+    if (!allowedRole || !targetUser?.role) return true;
+    const role = targetUser.role;
     const roles = Array.isArray(allowedRole) ? allowedRole : [allowedRole];
+    if (roles.includes(role)) return true;
     if (roles.includes("non-rider") || roles.includes("staff") || roles.includes("admin")) {
-      // If allowed roles represent office/staff/admin, allow any non-rider role
+      // Allow non-riders, plus riders explicitly granted Auto-Assign Live access
       if (role !== "rider") return true;
+      const perms = Array.isArray((targetUser as any).permissions) ? (targetUser as any).permissions : [];
+      return perms.includes("auto-assign-live") || perms.includes("auto-assign-manage");
     }
-    return roles.includes(role);
+    return false;
   };
 
   useEffect(() => {
-    if (!isLoading) {
-      if (!user) {
-        // Redirect to login and save the attempted URL using full navigation
-        window.location.replace(`/login?redirect=${encodeURIComponent(pathname)}`);
-      } else {
-        // Check if running in a native platform (BILL / ITEM-CHECK APK context)
-        import("@capacitor/core")
-          .then(({ Capacitor }) => {
-            if (Capacitor.isNativePlatform() && user.role !== "rider") {
-              // Allow /billing and /item-check standalone APK pages
-              if (pathname !== "/billing" && !pathname.startsWith("/item-check")) {
-                const preferredApkRoute =
-                  typeof window !== "undefined"
-                    ? localStorage.getItem("tls_apk_default_route") || "/billing"
-                    : "/billing";
-                router.push(preferredApkRoute);
-              }
-            } else if (allowedRole && !isRoleAllowed(user.role)) {
-              // Role mismatch, send them to their proper dashboard
-              window.location.replace(user.role === "rider" ? "/rider" : "/admin");
-            }
-          })
-          .catch(() => {
-            if (allowedRole && !isRoleAllowed(user.role)) {
-              window.location.replace(user.role === "rider" ? "/rider" : "/admin");
-            }
-          });
-      }
+    hasRedirectedRef.current = false;
+  }, [pathname]);
+
+  useEffect(() => {
+    if (isLoading || hasRedirectedRef.current) return;
+
+    const navigateTo = (url: string) => {
+      if (hasRedirectedRef.current) return;
+      hasRedirectedRef.current = true;
+      import("@capacitor/core")
+        .then(({ Capacitor }) => {
+          if (Capacitor.isNativePlatform()) {
+            router.replace(url);
+          } else {
+            window.location.replace(url);
+          }
+        })
+        .catch(() => {
+          window.location.replace(url);
+        });
+    };
+
+    if (!user) {
+      // Redirect to login and save the attempted URL
+      navigateTo(`/login?redirect=${encodeURIComponent(pathname)}`);
+      return;
     }
+
+    // Check if running in a native platform (BILL / ITEM-CHECK APK context)
+    import("@capacitor/core")
+      .then(({ Capacitor }) => {
+        if (Capacitor.isNativePlatform() && user.role !== "rider") {
+          // Allow /billing and /item-check standalone APK pages
+          if (pathname !== "/billing" && !pathname.startsWith("/item-check")) {
+            const preferredApkRoute =
+              typeof window !== "undefined"
+                ? localStorage.getItem("tls_apk_default_route") || "/billing"
+                : "/billing";
+            router.replace(preferredApkRoute);
+          }
+        } else if (allowedRole && !isRoleAllowed(user)) {
+          // Role mismatch, send them to their proper dashboard (never loop onto same pathname)
+          const fallback = user.role === "rider" ? "/rider" : "/admin";
+          if (fallback !== pathname) {
+            navigateTo(fallback);
+          }
+        }
+      })
+      .catch(() => {
+        if (allowedRole && !isRoleAllowed(user)) {
+          const fallback = user.role === "rider" ? "/rider" : "/admin";
+          if (fallback !== pathname) {
+            navigateTo(fallback);
+          }
+        }
+      });
   }, [user, isLoading, router, pathname, allowedRole]);
 
   // While checking auth status, show a minimal loading spinner
@@ -69,7 +101,7 @@ export function ProtectedRoute({
 
   // If not logged in, or role mismatch, render nothing while redirect happens
   if (!user) return null;
-  if (allowedRole && !isRoleAllowed(user.role)) return null;
+  if (allowedRole && !isRoleAllowed(user)) return null;
 
   return <>{children}</>;
 }

@@ -18,16 +18,38 @@ export interface User {
   rememberMe?: boolean;
 }
 
+export type LoginResult =
+  | { status: 'authenticated'; user: User }
+  | {
+      status: 'otp_required';
+      challengeId: string;
+      maskedTelegram: string;
+      expiresAt: string;
+      trustDeviceDays: number;
+    }
+  | {
+      status: 'link_required';
+      challengeId: string;
+      deepLinkUrl: string;
+      botUsername: string;
+      expiresAt: string;
+    };
+
 interface AuthContextType {
   user: User | null;
-  login: (email: string, password?: string, rememberMe?: boolean) => Promise<User>;
+  login: (email: string, password?: string, rememberMe?: boolean) => Promise<LoginResult>;
+  finalizeLoginSession: (rawUser: any, rememberMe?: boolean) => Promise<User>;
   logout: () => Promise<void> | void;
   isLoading: boolean;
 }
 
 const AuthContext = createContext<AuthContextType>({
   user: null,
-  login: async () => ({ id: '', email: '', role: 'admin', permissions: [] }),
+  login: async () => ({
+    status: 'authenticated',
+    user: { id: '', email: '', role: 'admin', permissions: [] },
+  }),
+  finalizeLoginSession: async () => ({ id: '', email: '', role: 'admin', permissions: [] }),
   logout: () => {},
   isLoading: true,
 });
@@ -332,42 +354,27 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     };
   }, [user, forceLogoutWithReason]);
 
-  const login = async (email: string, password?: string, rememberMe?: boolean) => {
+  const finalizeLoginSession = useCallback(async (rawUser: any, rememberMe?: boolean): Promise<User> => {
     const isRememberMe = Boolean(rememberMe);
-    let response: { success: boolean; user?: any; error?: string } | null = null;
-    const versionPromise = fetch('/api/version', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
+    const userData: User = { ...rawUser, rememberMe: isRememberMe };
 
-    try {
-      const apiRes = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, rememberMe: isRememberMe }),
-      });
-      response = await apiRes.json();
-    } catch {
-      response = await loginUser(email, password, isRememberMe);
-    }
-
-    if (!response || !response.success || !response.user) {
-      throw new Error(response?.error || "Invalid email or password");
-    }
-    const userData = { ...response.user, rememberMe: isRememberMe };
-
-    // Resolve server buildTime fetched in parallel (non-blocking if slow)
     let buildTimeToSave = CURRENT_BUILD_TIME;
-    const verData = await Promise.race([
-      versionPromise,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
-    ]);
-    if (verData?.buildTime) {
-      buildTimeToSave = verData.buildTime;
-    } else {
-      versionPromise.then((d) => {
-        if (d?.buildTime) localStorage.setItem('authBuildTime', d.buildTime);
-      });
-    }
+    try {
+      const versionPromise = fetch('/api/version', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const verData = await Promise.race([
+        versionPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+      ]);
+      if (verData?.buildTime) {
+        buildTimeToSave = verData.buildTime;
+      } else {
+        versionPromise.then((d) => {
+          if (d?.buildTime) localStorage.setItem('authBuildTime', d.buildTime);
+        });
+      }
+    } catch {}
 
     isLoggingOutRef.current = false;
     setUser(userData);
@@ -389,11 +396,61 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       document.cookie = 'tls_user_id=; path=/; max-age=0; SameSite=Lax';
     }
 
+    import('@/lib/api')
+      .then(({ ensureDbLoaded, startRealtimeConnection }) => {
+        ensureDbLoaded();
+        startRealtimeConnection(false);
+      })
+      .catch(() => {});
+
     return userData;
+  }, []);
+
+  const login = async (email: string, password?: string, rememberMe?: boolean): Promise<LoginResult> => {
+    const isRememberMe = Boolean(rememberMe);
+    let response: any = null;
+
+    try {
+      const apiRes = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, rememberMe: isRememberMe }),
+      });
+      response = await apiRes.json();
+    } catch {
+      response = await loginUser(email, password, isRememberMe);
+    }
+
+    if (response?.requires2FA && response?.challengeId) {
+      return {
+        status: 'otp_required',
+        challengeId: response.challengeId,
+        maskedTelegram: response.maskedTelegram || 'Telegram',
+        expiresAt: response.expiresAt,
+        trustDeviceDays: Number(response.trustDeviceDays ?? 30),
+      };
+    }
+
+    if (response?.requiresTelegramLink && response?.challengeId) {
+      return {
+        status: 'link_required',
+        challengeId: response.challengeId,
+        deepLinkUrl: response.deepLinkUrl,
+        botUsername: response.botUsername,
+        expiresAt: response.expiresAt,
+      };
+    }
+
+    if (!response || !response.success || !response.user) {
+      throw new Error(response?.error || "Invalid email or password");
+    }
+
+    const userData = await finalizeLoginSession(response.user, isRememberMe);
+    return { status: 'authenticated', user: userData };
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, logout, isLoading }}>
+    <AuthContext.Provider value={{ user, login, finalizeLoginSession, logout, isLoading }}>
       {children}
     </AuthContext.Provider>
   );
