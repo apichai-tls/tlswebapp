@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { invalidateDbCache } from "@/lib/db-cache";
 import { publishOrderEvent } from "@/lib/realtime-bus";
 import {
   BkkRiderZone,
@@ -269,13 +270,19 @@ async function commitRealJobRiderOnServer(
       legsJson: updatedLegsJson,
       ...(legType === "pickup" ? { pickupRiderId: riderId } : { deliveryRiderId: riderId }),
     };
-    if (job.status === "tba") {
+    if (legType === "pickup" && (job.status === "pending" || job.status === "tba")) {
+      updateData.status = "pickup";
+    } else if (job.status === "tba") {
       updateData.status = "pending";
     }
     await prisma.job.update({
       where: { id: job.id },
       data: updateData,
     });
+    invalidateDbCache("jobs");
+    if (updateData.status) {
+      job.status = updateData.status;
+    }
     if (legType === "pickup") {
       job.pickupRiderId = riderId;
     } else {
@@ -451,7 +458,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
 
       const candidateTodayTasks: SerializedServerSimTask[] = [];
       for (const j of dbJobs) {
-        if (["cancel", "tba", "pending"].includes(j.status)) continue;
+        if (["cancel", "tba"].includes(j.status)) continue;
         if (j.type === "in_store" && !j.deliveryRiderId && !j.pickupRiderId) continue;
 
         const validP =
@@ -498,7 +505,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           }
         }
 
-        if ((j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId)) && validD) {
+        if (j.status !== "pending" && (j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId)) && validD) {
           const isWalkInDeliv =
             (j.type === "in_store" && !j.deliveryRiderId) ||
             isWalkInLocation(j.dropoffLocation);
@@ -562,7 +569,8 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           const isOutOfToday = !latestSchedDate || getBangkokDateKey(latestSchedDate) !== todayKey;
           const isIneligible =
             isCancelled ||
-            ["tba", "pending"].includes(realJob.status) ||
+            realJob.status === "tba" ||
+            (t.legType === "delivery" && realJob.status === "pending") ||
             (t.legType === "pickup"
               ? isWalkInLocation(realJob.pickupLocation)
               : Boolean(realJob.isStuck) ||
@@ -622,7 +630,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           }
         } else {
           const livePickupReady =
-            ["accepted", "pickup"].includes(realJob.status) || legDone;
+            ["pending", "accepted", "pickup"].includes(realJob.status) || legDone;
           if (Boolean(t.isReady) !== livePickupReady) {
             t.isReady = livePickupReady;
             changed = true;

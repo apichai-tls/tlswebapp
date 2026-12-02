@@ -385,10 +385,16 @@ export function AdminDispatchAutoSim({
           }
         : undefined);
     try {
-      const inStore = jobStore.getSnapshot().some((j) => j.id === task.jobId && Boolean(j.legs));
+      const snapshotJob = jobStore.getSnapshot().find((j) => j.id === task.jobId);
+      const inStore = Boolean(snapshotJob?.legs);
+      const shouldPromotePendingToPickup =
+        task.legType === "pickup" && Boolean(targetRiderId) && snapshotJob?.status === "pending";
       if (inStore) {
         if (task.legType === "pickup") {
           await jobStore.assignPickupRider(task.jobId, targetRiderId, task.scheduledAt, actorDetails);
+          if (shouldPromotePendingToPickup) {
+            await jobStore.updateJobDetails(task.jobId, { status: "pickup" }, actorDetails);
+          }
         } else {
           await jobStore.assignDeliveryRider(task.jobId, targetRiderId, task.scheduledAt, actorDetails);
         }
@@ -396,7 +402,11 @@ export function AdminDispatchAutoSim({
         if (task.legType === "pickup") {
           await jobStore.updateJobDetails(
             task.jobId,
-            { pickupRiderId: targetRiderId, pickupScheduledAt: task.scheduledAt },
+            {
+              pickupRiderId: targetRiderId,
+              pickupScheduledAt: task.scheduledAt,
+              ...(shouldPromotePendingToPickup ? { status: "pickup" } : {}),
+            },
             actorDetails
           );
         } else {
@@ -471,8 +481,8 @@ export function AdminDispatchAutoSim({
     includeCompleted: boolean
   ): SerializedSimTask[] => {
     const excludedStatuses = includeCompleted
-      ? ["cancel", "tba", "pending"]
-      : ["cancel", "completed", "delivered", "tba", "pending"];
+      ? ["cancel", "tba"]
+      : ["cancel", "completed", "delivered", "tba"];
     let jobs = jobsSource.filter((j) => !excludedStatuses.includes(j.status));
     if (effectiveArea !== "ALL") {
       jobs = jobs.filter((j) => {
@@ -527,7 +537,7 @@ export function AdminDispatchAutoSim({
 
       // 1. Pickup leg
       if ((j.type === "pickup" || j.type === "full_service") && !isWalkInLocation(j.pickupLocation)) {
-        const isPickupReady = ["accepted", "pickup"].includes(j.status);
+        const isPickupReady = ["pending", "accepted", "pickup"].includes(j.status);
         const isPickupDone = [
           "picked_up",
           "billing",
@@ -567,7 +577,7 @@ export function AdminDispatchAutoSim({
       }
 
       // 2. Delivery leg
-      if (j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId)) {
+      if (j.status !== "pending" && (j.type === "delivery" || j.type === "full_service" || Boolean(j.deliveryRiderId))) {
         const isWalkInSelfPickup =
           ((j.type as string) === "in_store" && !j.deliveryRiderId) ||
           isWalkInLocation(j.deliveryAddress || j.dropoffLocation);
@@ -869,7 +879,8 @@ export function AdminDispatchAutoSim({
           const isOutOfToday = !latestSchedDate || getBangkokDateKey(latestSchedDate) !== todayKey;
           const isIneligible =
             isCancelled ||
-            ["tba", "pending"].includes(realJob.status) ||
+            realJob.status === "tba" ||
+            (t.legType === "delivery" && realJob.status === "pending") ||
             (t.legType === "pickup"
               ? isWalkInLocation(realJob.pickupLocation)
               : Boolean(realJob.isStuck) ||
@@ -929,7 +940,7 @@ export function AdminDispatchAutoSim({
           }
         } else {
           const livePickupReady =
-            ["accepted", "pickup"].includes(realJob.status) || legDoneNow;
+            ["pending", "accepted", "pickup"].includes(realJob.status) || legDoneNow;
           if (Boolean(nextTask.isReady) !== livePickupReady) {
             nextTask = { ...nextTask, isReady: livePickupReady };
             changed = true;
