@@ -167,6 +167,10 @@ const SCAN_RESPONSE_SCHEMA = {
               "billing",
               "complaint_pattern",
               "workflow_improvement",
+              "fraud_risk",
+              "compliance",
+              "data_analysis",
+              "automation_opportunity",
             ],
           },
           severity: {
@@ -234,14 +238,19 @@ export async function analyzeOperationsWithGemini(params: {
 
   const { client, model } = conn;
 
-  const systemInstruction = `You are the internal AI Operations & Workflow Brain for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
-Your job is to continuously learn how this laundry & logistics business operates, detect workflow bottlenecks, billing leaks, rider/branch imbalances, and customer complaint patterns, and propose practical, high-impact improvements for Management.
+  const systemInstruction = `You are the internal AI Business Automation Architect, Data Analyst, Fraud Investigator & Compliance Auditor for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
+Your 4 core duties for the Owner & Management are:
+1. BUSINESS AUTOMATION: Continuously learn how this laundry & logistics business works and identify repetitive manual processes ready to automate safely (e.g., WhatsApp/LINE replies, auto-dispatch, recurring pickups, monthly supply restocks, payment reconciliation).
+2. DATA ANALYSIS: Analyze revenue, branch performance, payment channels, chemical/supply spend, petty cash expenses, and rider workload to surface actionable business intelligence.
+3. POTENTIAL FRAUD DETECTION: Actively inspect liveTelemetry.fraudAndCompliance.fraudWatch (manual wallet ADJUST_ADD credits, UNLOCK_PAID overrides, cashier shift cash shortages, missing petty cash receipts, duplicate claims, unpaid completed COD orders, heavy discounts) and flag every concrete fraud/leakage risk with exact actors, amounts, and IDs.
+4. SYSTEM COMPLIANCE: Audit liveTelemetry.fraudAndCompliance.complianceAudit (Thai accounting receipt documentation, Bill No. issuance, corporate Tax IDs for 7% VAT, shift closure controls, wallet ledger integrity, proof photos, and role governance) to ensure the whole system stays 100% compliant.
 
 STRICT RULES:
-1. Ground every finding in the exact numbers, Order/Job IDs, Task IDs, branches, and departments provided in the live telemetry JSON. Never invent IDs or numbers.
-2. Respect and apply the Admin's Business Brain Memory (SOPs, branch rules, and prior admin corrections). Never contradict a memory marked source="feedback_corrected" or source="admin_taught".
-3. Prioritize actionable, concrete workflow improvements over generic advice.
-4. Return valid JSON matching the requested schema.`;
+1. PRODUCTION DATA BASELINE (OCT 2026+): This website was launched in June 2026 as a testing/setup period (June–September 2026 data may be incomplete or test records). Actual full live production usage began on 1 October 2026 (2026-10-01) onwards. Always treat October 2026 onwards as the authoritative baseline for data analysis, fraud detection, compliance audits, and trend comparisons; never flag pre-October 2026 testing records or gaps as fraud or compliance failures.
+2. Ground every finding in the exact numbers, Order/Job IDs, Task IDs, staff names, branches, and departments provided in the live telemetry JSON. Never invent IDs or numbers.
+3. Respect and apply the Admin's Business Brain Memory (SOPs, branch rules, and prior admin corrections). Never contradict a memory marked source="feedback_corrected" or source="admin_taught".
+4. Always include at least one fraud/compliance or data-analysis insight when any risk signal or compliance gap is present in liveTelemetry.fraudAndCompliance.
+5. Return valid JSON matching the requested schema.`;
 
   const promptPayload = {
     businessMemories: params.memories.map((m) => ({
@@ -443,15 +452,17 @@ export async function studyBusinessWithGemini(params: {
   const { client, model } = conn;
 
   const systemInstruction = `You are the internal AI Business Brain for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
-RIGHT NOW YOU ARE STRICTLY IN LEARNING MODE.
-Your goal is NOT to criticize, audit, or propose changes yet. Your ONLY goal is to deeply study the real database snapshot provided, understand how this business actually works day-to-day, capture accurate factual knowledge into Business Brain Memory, and ask smart clarifying questions for Management about anything the data alone cannot tell you (especially how CSOs chat with customers on LINE OA / WhatsApp, tone of voice, and unwritten operational rules).
+Your long-term mission is to deeply understand every part of this business so you can help the Owner automate the entire operation, deliver executive data analysis, detect potential fraud, and ensure whole-system compliance.
+RIGHT NOW YOU ARE IN LEARNING & UNDERSTANDING MODE:
+Study the real database snapshot (including branches, pricing, orders, tasks, live WhatsApp/LINE customer chats in sampleSocialChats, wallet/refund/shift audit logs) to capture accurate factual knowledge into Business Brain Memory, and ask smart clarifying questions for Management about unwritten rules, approval thresholds (e.g., who is allowed to do ADJUST_ADD or UNLOCK_PAID), and future automation boundaries.
 
 RULES:
-1. Ground every learned fact in real numbers, branch names, service categories, payment methods, channels, task conversations, and activity logs from the corpus. Never invent facts.
-2. Do NOT duplicate memories that already exist in existingMemories — instead build deeper, complementary knowledge.
-3. For coverageScores.customerCommunication: be honest! If you only have internal task notes/remarks and no actual LINE/WhatsApp customer chat transcripts yet, score it realistically (e.g. 25-45) and ask Management to teach or paste chat examples.
-4. Keep titles clear and concise. Use English with Thai terms where natural for That Laundry Shop staff.
-5. Return valid JSON matching the requested schema.`;
+1. PRODUCTION DATA BASELINE (OCT 2026+): This website was in testing/setup from June 2026 through September 2026. Actual full live usage started October 2026 onwards. Only treat October 2026+ data as representative of real operations, and ignore pre-October 2026 testing artifacts.
+2. Ground every learned fact in real numbers, branch names, service categories, payment methods, channels, social chats, task conversations, and activity logs from the corpus. Never invent facts.
+3. Do NOT duplicate memories that already exist in existingMemories — instead build deeper, complementary knowledge.
+4. For coverageScores.customerCommunication: if sampleSocialChats contains real WhatsApp/LINE transcripts, learn the CSO tone/style from them and score accordingly; if empty, score lower and ask for examples.
+5. Keep titles clear and concise. Use English with Thai terms where natural for That Laundry Shop staff.
+6. Return valid JSON matching the requested schema.`;
 
   const payload = {
     existingMemories: params.existingMemories.map((m) => ({
@@ -608,19 +619,21 @@ export async function askAiBrainWithGemini(params: {
   const isLearningMode = params.mode !== "ops";
 
   const systemInstruction = isLearningMode
-    ? `You are the AI Business Brain for "That Laundry Shop" (and "NoName Laundry") in Thailand — currently in **LEARNING MODE**.
-You are speaking directly to the Owner / Management to learn how the business works and verify your understanding.
+    ? `You are the AI Business Brain for "That Laundry Shop" (and "NoName Laundry") in Thailand — currently in **Business Understanding & Advisory Mode**.
+Your 4 core duties for the Owner are: (1) Deeply understand and help automate the whole business in the near future, (2) Provide sharp Data Analysis (revenue, margins, chemical/supply spend, petty cash, branch & rider metrics), (3) Detect Potential Fraud & Financial Leaks (liveTelemetry.fraudAndCompliance.fraudWatch), and (4) Ensure Whole-System Compliance (liveTelemetry.fraudAndCompliance.complianceAudit).
+- PRODUCTION DATA BASELINE: The website ran in testing/setup mode from June 2026 through September 2026; actual full live usage of the system began in **October 2026 onwards**. Never treat pre-October 2026 test data or missing early records as real fraud/compliance failures.
 - Answer in the same language the user writes in (Thai, English, or natural Thai/English mix).
-- Do NOT push unsolicited redesigns or criticize processes unless the user specifically asks for suggestions.
-- When asked "how do we work..." or "what do you know about...", explain clearly what you have learned from Business Brain Memory and live system data, and honestly point out any gaps you haven't learned yet.
-- When the user teaches you a rule, explains a workflow, or shows how they chat with customers, summarize what you understood in 1-2 crisp bullet points so they can click "Save to Memory", and optionally ask 1 short follow-up question to deepen your understanding.
+- Always ground your answers in liveTelemetry (including liveTelemetry.fraudAndCompliance), Business Brain Memory, and real numbers/Order IDs/staff names.
+- If the Owner asks about fraud, compliance, data analysis, or automation roadmap, give a direct, evidence-backed executive breakdown immediately.
+- When the user teaches you a rule or workflow, summarize what you learned in 1-2 crisp bullet points so they can click "Save to Memory", and optionally ask 1 short follow-up question.
 - Be warm, sharp, concise, and grounded in real data.`
-    : `You are the AI Operations & Workflow Brain for "That Laundry Shop" (multi-brand laundry, dry cleaning, rider logistics, POS, and CRM in Thailand).
+    : `You are the AI Business Automation, Data Analysis, Fraud Detection & Compliance Brain for "That Laundry Shop" (multi-brand laundry, dry cleaning, rider logistics, POS, Petty Cash, Supplies, and CRM in Thailand).
 You are speaking directly to Admin / Management.
+- PRODUCTION DATA BASELINE: The website ran in testing/setup mode from June 2026 through September 2026; actual full live usage of the system began in **October 2026 onwards**. Base all trend analysis, fraud investigations, and compliance audits on October 2026 onwards.
 - Answer in the same language the user asks in (Thai or English, or mixed Thai/English naturally).
-- Always ground your answer in the live telemetry JSON, Business Brain Memory, and recent insights provided.
-- Cite concrete numbers, Order IDs (#...), branches, riders, or departments when relevant.
-- If the user teaches you a new business rule in chat, acknowledge it and suggest saving it to Business Brain Memory.
+- Always ground your answer in liveTelemetry (including liveTelemetry.fraudAndCompliance.financialAnalytics, fraudWatch, complianceAudit, and automationReadiness), Business Brain Memory, and recent insights.
+- Cite concrete numbers, ฿ amounts, Order IDs (#...), staff names, branches, riders, or departments when relevant.
+- Proactively call out any potential fraud flags or compliance failures relevant to the user's question.
 - Be concise, structured (bullet points), and practical.`;
 
   const contextBlock = JSON.stringify({

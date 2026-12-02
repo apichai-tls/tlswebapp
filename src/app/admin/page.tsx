@@ -86,6 +86,7 @@ const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then
 const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
 const AdminTasks = dynamic(() => import("@/components/admin-tasks").then((m) => m.AdminTasks), { ssr: false, loading: TabLoadingFallback });
 const AdminAiBrain = dynamic(() => import("@/components/admin-ai-brain").then((m) => m.AdminAiBrain), { ssr: false, loading: TabLoadingFallback });
+const AdminAiCopilot = dynamic(() => import("@/components/admin-ai-copilot").then((m) => m.AdminAiCopilot), { ssr: false });
 const AdminSuppliesOrders = dynamic(() => import("@/components/admin-supplies-orders").then((m) => m.AdminSuppliesOrders), { ssr: false, loading: TabLoadingFallback });
 const AdminSocialInbox = dynamic(() => import("@/components/admin-social-inbox").then((m) => m.AdminSocialInbox), { ssr: false, loading: TabLoadingFallback });
 const AdminFeeCalculator = dynamic(() => import("@/components/admin-fee-calculator"), { ssr: false, loading: TabLoadingFallback });
@@ -14312,6 +14313,23 @@ function AdminPageContent() {
 
       {/* Silent Background Auto-Recurring Orders Worker */}
       <AutoRecurringWorker />
+
+      {/* Always-Available Conversational TLS AI Assistant (All Staff Except Riders) */}
+      <AdminAiCopilot
+        currentUser={user}
+        activeTab={activeTab}
+        onNavigateTab={handleTabChange}
+        onOpenJobById={(jobId) => {
+          const found = jobs.find((j) => j.id === jobId);
+          if (found) {
+            stableHandleEditFullJob(found);
+          } else {
+            handleTabChange("jobs");
+            toast.info(`Switched to All Jobs — search #${jobId} to open.`);
+          }
+        }}
+        onOpenCreateJob={handleCreateNewJob}
+      />
     </>
   );
 }

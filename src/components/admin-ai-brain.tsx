@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   Brain,
   Sparkles,
@@ -21,6 +21,7 @@ import {
   Receipt,
   ClipboardList,
   ShieldCheck,
+  ShieldAlert,
   TrendingUp,
   Lightbulb,
   Check,
@@ -33,7 +34,14 @@ import {
   CheckCheck,
   SlidersHorizontal,
   BellRing,
+  Copy,
+  RotateCcw,
+  Zap,
+  BarChart3,
+  Bot,
+  User,
 } from "lucide-react";
+import { AiMarkdown } from "@/components/ai-markdown";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -116,18 +124,83 @@ const MEMORY_CATEGORIES = [
   { key: "correction", label: "Admin Corrections" },
 ];
 
-const LEARNING_QUICK_PROMPTS = [
-  "Summarize everything you understand about how That Laundry Shop works so far",
-  "What do you know about our branches, services, and pricing?",
-  "How do our staff currently handle customer complaints and garment issues?",
-  "สรุปสิ่งที่ AI เข้าใจเกี่ยวกับการทำงานของร้านเราตอนนี้ และมีเรื่องไหนที่ยังไม่รู้บ้าง",
+type QuickPromptCard = {
+  id: string;
+  tag: string;
+  title: string;
+  subtitle: string;
+  prompt: string;
+  tone: "rose" | "emerald" | "indigo" | "sky";
+};
+
+const LEARNING_QUICK_PROMPTS: QuickPromptCard[] = [
+  {
+    id: "fraud",
+    tag: "Fraud Watch",
+    title: "Scan Potential Fraud & Leakage",
+    subtitle: "Wallet ADJUST_ADD, UNLOCK_PAID, shift variances & receipts",
+    prompt: "Scan for any potential fraud (wallet ADJUST_ADD, UNLOCK_PAID, cash shift variances, missing receipts) over this period and highlight exact staff or orders to audit.",
+    tone: "rose",
+  },
+  {
+    id: "compliance",
+    tag: "Compliance",
+    title: "Whole-System Compliance Audit",
+    subtitle: "Thai accounting receipts, Bill #, shifts & corporate Tax IDs",
+    prompt: "Check our whole system compliance (Thai accounting receipts, Bill #, shifts, corporate Tax IDs, QC photos) and list every gap we need to fix.",
+    tone: "emerald",
+  },
+  {
+    id: "data",
+    tag: "Data Analysis",
+    title: "Revenue, Chemicals & Petty Cash",
+    subtitle: "Payment channel mix, AOV, cancel rate & operating spend",
+    prompt: "Analyze our revenue, payment channels, chemical spend, and petty cash over this period with key business takeaways.",
+    tone: "indigo",
+  },
+  {
+    id: "automation",
+    tag: "Automation",
+    title: "Next Full-Business Automation",
+    subtitle: "What we can automate next & what the AI still needs to learn",
+    prompt: "What parts of That Laundry Shop can we automate next, and what do you still need to learn from us to get there?",
+    tone: "sky",
+  },
 ];
 
-const OPS_QUICK_PROMPTS = [
-  "Where are orders getting stuck right now and why?",
-  "Summarize billing leaks (CSO Paid vs Shop Unpaid & missing bills)",
-  "Which branch or rider is overloaded this week?",
-  "สรุปปัญหาและข้อร้องเรียนลูกค้าที่ควรแก้ก่อนในสัปดาห์นี้",
+const OPS_QUICK_PROMPTS: QuickPromptCard[] = [
+  {
+    id: "ops-fraud",
+    tag: "Fraud Audit",
+    title: "Full Fraud Investigation Report",
+    subtitle: "Exact staff names, amounts & Order IDs to verify first",
+    prompt: "Give me a full Fraud & Financial Leakage investigation report with exact staff names, amounts, and Order IDs to audit first.",
+    tone: "rose",
+  },
+  {
+    id: "ops-compliance",
+    tag: "Compliance",
+    title: "SOP & Accounting Failures",
+    subtitle: "Every item failing Thai accounting or store SOP rules",
+    prompt: "Audit our whole system compliance and list every item failing Thai accounting or SOP rules with action steps.",
+    tone: "emerald",
+  },
+  {
+    id: "ops-data",
+    tag: "Financial Data",
+    title: "Branch, Chemical & Expense Mix",
+    subtitle: "Revenue performance, chemical burn & petty cash breakdown",
+    prompt: "Analyze revenue, branch performance, chemical spend, and petty cash expenses this month and point out cost-saving opportunities.",
+    tone: "indigo",
+  },
+  {
+    id: "ops-th",
+    tag: "ภาษาไทย",
+    title: "สรุป Fraud, Compliance & Automation",
+    subtitle: "รายงานผู้บริหารภาษาไทยครบทุกด้านพร้อมแผนดำเนินการ",
+    prompt: "สรุปความเสี่ยงทุจริต (Fraud), ความถูกต้องของระบบ (Compliance) และแผน Automation ที่ควรทำต่อไปเป็นภาษาไทยแบบเข้าใจง่าย",
+    tone: "sky",
+  },
 ];
 
 const COVERAGE_META: Array<{
@@ -145,7 +218,7 @@ const COVERAGE_META: Array<{
 
 export function AdminAiBrain() {
   const [brainMode, setBrainMode] = useState<"learning" | "ops">("learning");
-  const [subTab, setSubTab] = useState<"learn" | "overview" | "insights" | "memory" | "chat">("learn");
+  const [subTab, setSubTab] = useState<"learn" | "audit" | "overview" | "insights" | "memory" | "chat">("learn");
   const [windowDays, setWindowDays] = useState<7 | 14 | 30>(30);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
@@ -241,6 +314,41 @@ export function AdminAiBrain() {
   });
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
+  const [copiedMsgIdx, setCopiedMsgIdx] = useState<number | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (subTab === "chat" && chatScrollRef.current) {
+      chatScrollRef.current.scrollTo({
+        top: chatScrollRef.current.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+  }, [chatMessages, chatLoading, subTab]);
+
+  const handleCopyMessage = (idx: number, text: string) => {
+    try {
+      navigator.clipboard.writeText(text);
+      setCopiedMsgIdx(idx);
+      toast.success("Copied response to clipboard");
+      setTimeout(() => setCopiedMsgIdx((cur) => (cur === idx ? null : cur)), 2000);
+    } catch {
+      toast.error("Could not copy text");
+    }
+  };
+
+  const handleClearChat = () => {
+    const welcome = {
+      role: "assistant" as const,
+      content:
+        brainMode === "learning"
+          ? "Hello! I am currently in **Business Learning Mode** 🧠. My job right now is simply to study how That Laundry Shop works — your branches, services, order flows, internal notes, and how you chat with customers — before proposing any changes.\n\nTest what I understand so far, ask for a **Fraud / Compliance / Data Analysis**, or teach me how you handle customers in English or Thai!"
+          : "Ready in **Operations Brain Mode** ⚡. Ask me to investigate potential fraud, audit whole-system compliance, analyze revenue/chemical spend, or plan your next business automation.",
+    };
+    setChatMessages([welcome]);
+    toast.success("Started a fresh AI Brain conversation");
+  };
 
   useEffect(() => {
     try {
@@ -249,11 +357,11 @@ export function AdminAiBrain() {
       if (saved === "ops") {
         setBrainMode("ops");
         setSubTab(
-          savedSubTab && ["overview", "insights", "memory", "chat"].includes(savedSubTab)
+          savedSubTab && ["overview", "audit", "insights", "memory", "chat"].includes(savedSubTab)
             ? savedSubTab
             : "overview"
         );
-      } else if (savedSubTab && ["learn", "memory", "chat"].includes(savedSubTab)) {
+      } else if (savedSubTab && ["learn", "audit", "memory", "chat"].includes(savedSubTab)) {
         setSubTab(savedSubTab);
       }
     } catch {}
@@ -771,61 +879,71 @@ export function AdminAiBrain() {
   return (
     <div className="space-y-5 pb-10">
       {/* Top Executive Header */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-5 shadow-md border border-indigo-900/50">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
+      <div className="relative overflow-hidden bg-gradient-to-br from-slate-950 via-indigo-950 to-slate-900 text-white rounded-2xl p-5 shadow-lg border border-indigo-500/20">
+        <div className="pointer-events-none absolute -top-20 -right-16 w-72 h-72 rounded-full bg-indigo-500/15 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-24 left-1/3 w-64 h-64 rounded-full bg-emerald-500/10 blur-3xl" />
+        <div className="relative flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="space-y-2 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500/30 to-emerald-500/20 border border-white/15 flex items-center justify-center shadow-inner shrink-0">
                 {brainMode === "learning" ? (
                   <GraduationCap className="w-5 h-5 text-emerald-300" />
                 ) : (
                   <Brain className="w-5 h-5 text-indigo-300" />
                 )}
               </div>
-              <h1 className="text-xl font-black tracking-tight">
-                {brainMode === "learning" ? "TLS AI Business Brain" : "TLS AI Operations Brain"}
-              </h1>
-              <span
-                className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
-                  brainMode === "learning"
-                    ? "bg-sky-500/20 text-sky-200 border-sky-400/40"
-                    : "bg-violet-500/20 text-violet-200 border-violet-400/40"
-                }`}
-              >
-                {brainMode === "learning" ? "Learning Mode First" : "Ops Proposals Mode"}
-              </span>
-              <span
-                className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
-                  geminiStatus.configured
-                    ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
-                    : "bg-amber-500/20 text-amber-200 border-amber-400/40"
-                }`}
-              >
-                {geminiStatus.configured
-                  ? `Study: ${modelRouting.study} · Chat: ${modelRouting.chat}`
-                  : "Telemetry Mode (Add GEMINI_API_KEY in .env)"}
-              </span>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-indigo-100 border border-white/15 flex items-center gap-1">
-                <ShieldCheck size={11} /> Admin &amp; Management Only
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl font-black tracking-tight text-white">
+                  {brainMode === "learning" ? "TLS AI Business Brain" : "TLS AI Operations Brain"}
+                </h1>
+                <span
+                  className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    brainMode === "learning"
+                      ? "bg-emerald-500/15 text-emerald-200 border-emerald-400/35"
+                      : "bg-indigo-500/20 text-indigo-200 border-indigo-400/35"
+                  }`}
+                >
+                  {brainMode === "learning" ? "Learning Mode" : "Ops Proposals"}
+                </span>
+                <span
+                  className={`text-[10px] font-semibold px-2.5 py-0.5 rounded-full border ${
+                    geminiStatus.configured
+                      ? "bg-white/10 text-slate-200 border-white/15"
+                      : "bg-amber-500/20 text-amber-200 border-amber-400/40"
+                  }`}
+                >
+                  {geminiStatus.configured
+                    ? `${modelRouting.study} · ${modelRouting.chat}`
+                    : "Telemetry Mode (Add GEMINI_API_KEY)"}
+                </span>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/5 text-indigo-200 border border-white/10 inline-flex items-center gap-1">
+                  <ShieldCheck size={11} className="text-emerald-300" /> Admin Only
+                </span>
+                <span
+                  className="text-[10px] font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/30"
+                  title="June–September 2026 was the testing/setup period and is automatically excluded from AI analytics, fraud detection, and compliance audits."
+                >
+                  Live Data: Oct 2026+
+                </span>
+              </div>
             </div>
-            <p className="text-xs text-slate-300 max-w-2xl">
+            <p className="text-xs text-slate-300/90 max-w-2xl leading-relaxed">
               {brainMode === "learning"
-                ? "Pure observation & learning mode: studies your real Orders, Job Notes, Task Chats, Services, Branches & Staff to understand how That Laundry Shop works before proposing changes."
-                : "Operational analyst mode: detects workflow bottlenecks, billing leaks, rider/branch imbalances, and proposes workflow improvements."}
+                ? "Understands That Laundry Shop end-to-end — analyzes revenue & expenses, detects potential fraud, audits whole-system compliance, and prepares future automation."
+                : "Executive operations mode: investigates fraud & compliance gaps, identifies workflow bottlenecks, and proposes actionable improvements."}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {/* Mode Switcher */}
-            <div className="flex items-center bg-white/10 rounded-xl p-1 border border-white/15 text-[11px]">
+            <div className="flex items-center bg-white/10 backdrop-blur-xs rounded-xl p-1 border border-white/15 text-[11px]">
               <button
                 type="button"
                 onClick={() => switchBrainMode("learning")}
-                className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                className={`px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
                   brainMode === "learning"
-                    ? "bg-emerald-500 text-white shadow-xs"
-                    : "text-slate-200 hover:text-white"
+                    ? "bg-emerald-500 text-white shadow-sm"
+                    : "text-slate-300 hover:text-white"
                 }`}
               >
                 <GraduationCap size={12} />
@@ -834,10 +952,10 @@ export function AdminAiBrain() {
               <button
                 type="button"
                 onClick={() => switchBrainMode("ops")}
-                className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                className={`px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
                   brainMode === "ops"
-                    ? "bg-indigo-500 text-white shadow-xs"
-                    : "text-slate-200 hover:text-white"
+                    ? "bg-indigo-500 text-white shadow-sm"
+                    : "text-slate-300 hover:text-white"
                 }`}
               >
                 <Lightbulb size={12} />
@@ -845,7 +963,7 @@ export function AdminAiBrain() {
               </button>
             </div>
 
-            <div className="flex items-center bg-white/10 rounded-xl p-1 border border-white/15 text-xs">
+            <div className="flex items-center bg-white/10 backdrop-blur-xs rounded-xl p-1 border border-white/15 text-xs">
               {([7, 14, 30] as const).map((d) => (
                 <button
                   key={d}
@@ -854,7 +972,7 @@ export function AdminAiBrain() {
                   className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                     windowDays === d
                       ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-200 hover:text-white"
+                      : "text-slate-300 hover:text-white"
                   }`}
                 >
                   {d}d
@@ -875,7 +993,7 @@ export function AdminAiBrain() {
                 ) : (
                   <GraduationCap size={14} />
                 )}
-                <span>{studying ? "Studying System Data..." : "Study System Data"}</span>
+                <span>{studying ? "Studying..." : "Study System Data"}</span>
               </Button>
             ) : (
               <Button
@@ -890,7 +1008,7 @@ export function AdminAiBrain() {
                 ) : (
                   <Sparkles size={14} />
                 )}
-                <span>{scanning ? "Analyzing Business..." : "Run AI Ops Scan"}</span>
+                <span>{scanning ? "Analyzing..." : "Run AI Ops Scan"}</span>
               </Button>
             )}
 
@@ -911,7 +1029,7 @@ export function AdminAiBrain() {
               title="Management Telegram alerts for processing & delivery delays"
             >
               <BellRing size={13} className={tgConfig.enabled ? "text-emerald-300" : ""} />
-              <span>Telegram Alerts</span>
+              <span className="hidden sm:inline">Telegram</span>
               {(tgPreview?.totalIssues ?? 0) > 0 && (
                 <span className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-rose-500 text-white">
                   {tgPreview!.totalIssues}
@@ -936,7 +1054,7 @@ export function AdminAiBrain() {
               title="Configure AI models per task"
             >
               <SlidersHorizontal size={13} />
-              <span>Models</span>
+              <span className="hidden sm:inline">Models</span>
             </Button>
 
             <Button
@@ -945,7 +1063,7 @@ export function AdminAiBrain() {
               variant="ghost"
               disabled={loading}
               onClick={() => loadDashboard(windowDays)}
-              className="text-slate-200 hover:text-white hover:bg-white/10 rounded-xl h-9 px-3 cursor-pointer"
+              className="text-slate-200 hover:text-white hover:bg-white/10 rounded-xl h-9 px-2.5 border border-white/10 cursor-pointer"
               title="Refresh"
             >
               <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
@@ -1393,30 +1511,45 @@ export function AdminAiBrain() {
       )}
 
       {/* Sub-Navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+      <div className="bg-slate-100/90 border border-slate-200/80 rounded-2xl p-1.5 flex flex-wrap items-center gap-1.5">
         {(brainMode === "learning"
           ? [
-              { id: "learn", label: "Business Understanding", icon: GraduationCap },
+              { id: "learn", label: "Business Understanding", icon: GraduationCap, badge: 0 },
+              {
+                id: "audit",
+                label: "Data Analysis, Fraud & Compliance",
+                icon: ShieldCheck,
+                badge: telemetry?.fraudAndCompliance?.fraudWatch.alerts.length || 0,
+              },
               {
                 id: "memory",
                 label: `Learned Knowledge (${activeMemoriesCount}${unverifiedLearnedCount > 0 ? ` · ${unverifiedLearnedCount} to review` : ""})`,
                 icon: BookOpen,
+                badge: 0,
               },
-              { id: "chat", label: "Test & Teach AI Chat", icon: MessageSquare },
+              { id: "chat", label: "Test & Teach AI Chat", icon: MessageSquare, badge: 0 },
             ]
           : [
-              { id: "overview", label: "Overview & Bottlenecks", icon: Activity },
+              { id: "overview", label: "Overview & Bottlenecks", icon: Activity, badge: 0 },
+              {
+                id: "audit",
+                label: "Data Analysis, Fraud & Compliance",
+                icon: ShieldCheck,
+                badge: telemetry?.fraudAndCompliance?.fraudWatch.alerts.length || 0,
+              },
               {
                 id: "insights",
                 label: `Improvement Proposals (${newInsightsCount} new)`,
                 icon: Lightbulb,
+                badge: 0,
               },
               {
                 id: "memory",
                 label: `Business Brain Memory (${activeMemoriesCount})`,
                 icon: BookOpen,
+                badge: 0,
               },
-              { id: "chat", label: "Ask AI Brain", icon: MessageSquare },
+              { id: "chat", label: "Ask AI Brain", icon: MessageSquare, badge: 0 },
             ]
         ).map((tab) => {
           const Icon = tab.icon;
@@ -1426,18 +1559,426 @@ export function AdminAiBrain() {
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id as any)}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 active
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
+                  ? "bg-slate-900 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
               }`}
             >
-              <Icon size={14} />
+              <Icon size={14} className={active ? "text-indigo-300" : "text-slate-400"} />
               <span>{tab.label}</span>
+              {tab.badge > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                    active ? "bg-rose-500 text-white" : "bg-rose-100 text-rose-700"
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              )}
             </button>
           );
         })}
       </div>
+
+      {/* ===================================================================== */}
+      {/* DATA ANALYSIS, FRAUD DETECTION & COMPLIANCE AUDIT TAB                 */}
+      {/* ===================================================================== */}
+      {subTab === "audit" && telemetry?.fraudAndCompliance && (() => {
+        const fc = telemetry.fraudAndCompliance;
+        const fin = fc.financialAnalytics;
+        const fw = fc.fraudWatch;
+        const comp = fc.complianceAudit;
+
+        return (
+          <div className="space-y-5">
+            {/* Top 4 Executive Governance Scorecards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {/* Card 1: Fraud Risk Radar */}
+              <div className={`bg-white rounded-2xl border p-4 shadow-2xs border-t-4 ${
+                fw.riskLevel === "high"
+                  ? "border-t-rose-600 border-rose-200"
+                  : fw.riskLevel === "medium"
+                  ? "border-t-amber-500 border-amber-200"
+                  : "border-t-emerald-500 border-slate-200"
+              }`}>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                    Potential Fraud Radar
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                    fw.riskLevel === "high"
+                      ? "bg-rose-100 text-rose-800"
+                      : fw.riskLevel === "medium"
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-emerald-100 text-emerald-800"
+                  }`}>
+                    {fw.riskLevel} risk
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-2">
+                  <span className={`text-2xl font-black ${
+                    fw.alerts.length > 0 ? "text-rose-600" : "text-emerald-600"
+                  }`}>
+                    {fw.alerts.length}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    red-flag signal(s) ({windowDays}d)
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-slate-700 mt-1">
+                  Flagged Exposure: ฿{fw.totalAmountFlagged.toLocaleString()}
+                </p>
+              </div>
+
+              {/* Card 2: System Compliance Score */}
+              <div className={`bg-white rounded-2xl border p-4 shadow-2xs border-t-4 ${
+                comp.complianceScore >= 90
+                  ? "border-t-emerald-500 border-slate-200"
+                  : comp.complianceScore >= 75
+                  ? "border-t-amber-500 border-amber-200"
+                  : "border-t-rose-500 border-rose-200"
+              }`}>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                    System Compliance Score
+                  </span>
+                  <ShieldCheck size={15} className={comp.complianceScore >= 90 ? "text-emerald-600" : "text-amber-600"} />
+                </div>
+                <div className="mt-2 flex items-baseline gap-2">
+                  <span className={`text-2xl font-black ${
+                    comp.complianceScore >= 90 ? "text-emerald-600" : comp.complianceScore >= 75 ? "text-amber-600" : "text-rose-600"
+                  }`}>
+                    {comp.complianceScore}/100
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    {comp.passCount} pass · {comp.warningCount} warn · {comp.failCount} fail
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Tax/Bill #, Petty Cash Receipts, Shifts, Wallet &amp; Roles
+                </p>
+              </div>
+
+              {/* Card 3: Revenue & Margin Data */}
+              <div className="bg-white rounded-2xl border border-slate-200 border-t-4 border-t-indigo-500 p-4 shadow-2xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                    Revenue &amp; Order Data ({windowDays}d)
+                  </span>
+                  <TrendingUp size={15} className="text-indigo-600" />
+                </div>
+                <div className="mt-2 flex items-baseline gap-2">
+                  <span className="text-2xl font-black text-slate-900">
+                    ฿{fin.totalRevenue.toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1 font-medium">
+                  {fin.completedOrders.toLocaleString()} completed · Avg ฿{fin.avgOrderValue.toLocaleString()}/order · {fin.cancelRatePct}% cancel
+                </p>
+              </div>
+
+              {/* Card 4: Operating Outflows (Petty Cash + Chemicals) */}
+              <div className="bg-white rounded-2xl border border-slate-200 border-t-4 border-t-sky-500 p-4 shadow-2xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                    Petty Cash &amp; Chemical Spend ({windowDays}d)
+                  </span>
+                  <Receipt size={15} className="text-sky-600" />
+                </div>
+                <div className="mt-2 flex items-baseline gap-2">
+                  <span className="text-2xl font-black text-sky-700">
+                    ฿{(fin.totalPettyCashExpense + fin.supplyTotalSpendInWindow).toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1 font-medium">
+                  Petty Cash ฿{fin.totalPettyCashExpense.toLocaleString()} · Chemicals ฿{fin.supplyChemicalSpendInWindow.toLocaleString()} · Refunds ฿{fin.totalRefundAmount.toLocaleString()}
+                </p>
+              </div>
+            </div>
+
+            {/* Section 1: Potential Fraud & Financial Leakage Alerts */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+              <div className="p-4 border-b border-slate-100 bg-rose-50/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                    <AlertTriangle size={16} className="text-rose-600" />
+                    <span>1. Potential Fraud &amp; Financial Leakage Detection (ตรวจจับความเสี่ยงทุจริตและรอยรั่วทางการเงิน)</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Automated audit of Wallet ADJUST_ADD credits, Paid Order Unlocks, Cashier Shift cash variances, Petty Cash missing receipts/duplicates, unpaid COD, and heavy discounts.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setSubTab("chat");
+                    void handleAskBrain(
+                      `Give me a detailed Fraud & Financial Leakage investigation for the last ${windowDays} days based on the ${fw.alerts.length} flagged signals, including which staff or orders I should audit first.`
+                    );
+                  }}
+                  className="h-8 px-3 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <Sparkles size={13} />
+                  <span>Ask AI to Investigate All Flags</span>
+                </Button>
+              </div>
+
+              {fw.alerts.length === 0 ? (
+                <div className="p-8 text-center text-xs text-emerald-700 space-y-2">
+                  <CheckCircle2 size={28} className="mx-auto text-emerald-500" />
+                  <p className="font-black text-sm">No Potential Fraud Anomalies Detected ({windowDays}d)</p>
+                  <p className="text-slate-500">
+                    All wallet credits, paid orders, cashier shifts, and petty cash claims passed automated fraud checks.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {fw.alerts.map((alert) => (
+                    <div key={alert.id} className="p-4 flex flex-col lg:flex-row lg:items-start justify-between gap-3 hover:bg-slate-50/70">
+                      <div className="space-y-1.5 flex-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase border ${
+                            alert.severity === "critical"
+                              ? "bg-rose-100 text-rose-800 border-rose-300"
+                              : alert.severity === "warning"
+                              ? "bg-amber-100 text-amber-800 border-amber-300"
+                              : "bg-sky-100 text-sky-800 border-sky-300"
+                          }`}>
+                            {alert.severity}
+                          </span>
+                          <span className="text-xs font-black text-slate-900">{alert.title}</span>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">{alert.summary}</p>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          {alert.actors.length > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold">
+                              Actors: {alert.actors.join(", ")}
+                            </span>
+                          )}
+                          {alert.evidenceIds.length > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-mono text-[10px] font-bold">
+                              Evidence: {alert.evidenceIds.slice(0, 5).join(" • ")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-emerald-800 bg-emerald-50/70 border border-emerald-200/70 rounded-lg px-2.5 py-1.5 font-medium">
+                          <strong>Recommended Control:</strong> {alert.recommendation}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setSubTab("chat");
+                          void handleAskBrain(
+                            `Investigate this fraud alert in detail: "${alert.title}" (${alert.summary}). Actors: ${alert.actors.join(", ")}. Evidence: ${alert.evidenceIds.join(", ")}. What exact steps should I take to verify and lock down this loophole?`
+                          );
+                        }}
+                        className="h-8 px-3 text-xs font-bold rounded-xl shrink-0 cursor-pointer"
+                      >
+                        <MessageSquare size={12} className="mr-1.5" />
+                        Investigate with AI
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Section 2: System-Wide Compliance Audit (6 Pillars) */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+              <div className="p-4 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                    <ShieldCheck size={16} className="text-emerald-600" />
+                    <span>2. Whole-System Compliance Audit (ตรวจสอบความถูกต้องตามมาตรฐานบัญชีและ SOP)</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Continuous compliance checks across Billing/VAT, Thai Accounting Petty Cash Docs, POS Shift Controls, Wallet Governance, QC Photos, and Access Roles.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+                {comp.checks.map((chk) => (
+                  <div
+                    key={chk.id}
+                    className={`rounded-xl border p-3.5 space-y-2 ${
+                      chk.status === "pass"
+                        ? "border-emerald-200 bg-emerald-50/20"
+                        : chk.status === "warning"
+                        ? "border-amber-200 bg-amber-50/25"
+                        : "border-rose-200 bg-rose-50/25"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        {chk.pillar}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                        chk.status === "pass"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : chk.status === "warning"
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-rose-100 text-rose-800"
+                      }`}>
+                        {chk.status} · {chk.ratePct}%
+                      </span>
+                    </div>
+                    <h4 className="text-xs font-black text-slate-900">{chk.title}</h4>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          chk.status === "pass"
+                            ? "bg-emerald-500"
+                            : chk.status === "warning"
+                            ? "bg-amber-500"
+                            : "bg-rose-500"
+                        }`}
+                        style={{ width: `${Math.max(4, Math.min(100, chk.ratePct))}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">{chk.detail}</p>
+                    <p className="text-[10.5px] font-semibold text-slate-700 pt-1 border-t border-slate-200/70">
+                      → {chk.actionRequired}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Section 3: Data Analysis Breakdown + Section 4: Future Automation Roadmap */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Payment Channels & Petty Cash Data Analysis */}
+              <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 space-y-4">
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                  <TrendingUp size={16} className="text-indigo-600" />
+                  <span>3. Business Data Analysis ({windowDays}d Revenue &amp; Expense Mix)</span>
+                </h3>
+
+                <div className="space-y-2.5">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    Revenue by Payment Channel
+                  </div>
+                  <div className="space-y-2">
+                    {fin.paymentChannelBreakdown.map((ch) => {
+                      const sharePct =
+                        fin.totalRevenue > 0
+                          ? Math.round((ch.amount / fin.totalRevenue) * 100)
+                          : 0;
+                      return (
+                        <div
+                          key={ch.channel}
+                          className="p-2.5 rounded-xl border border-slate-100 bg-slate-50/60 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between text-xs gap-2">
+                            <span className="font-bold text-slate-800 truncate">{ch.channel}</span>
+                            <span className="text-slate-600 font-semibold shrink-0">
+                              {ch.count} orders ·{" "}
+                              <strong className="text-slate-900">
+                                ฿{ch.amount.toLocaleString()}
+                              </strong>{" "}
+                              <span className="text-[10px] text-indigo-600 font-black">
+                                ({sharePct}%)
+                              </span>
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-sky-500"
+                              style={{ width: `${Math.max(3, sharePct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {fin.pettyCashTopCategories.length > 0 && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                      Top Petty Cash Expense Categories
+                    </div>
+                    <div className="space-y-2">
+                      {fin.pettyCashTopCategories.map((pc) => {
+                        const sharePct =
+                          fin.totalPettyCashExpense > 0
+                            ? Math.round((pc.amount / fin.totalPettyCashExpense) * 100)
+                            : 0;
+                        return (
+                          <div
+                            key={pc.category}
+                            className="p-2.5 rounded-xl border border-slate-100 bg-rose-50/30 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <span className="font-bold text-slate-800 truncate pr-2">
+                                {pc.category}
+                              </span>
+                              <span className="text-slate-600 font-semibold shrink-0">
+                                {pc.count} tx ·{" "}
+                                <strong className="text-rose-700">
+                                  ฿{pc.amount.toLocaleString()}
+                                </strong>{" "}
+                                <span className="text-[10px] text-rose-600 font-black">
+                                  ({sharePct}%)
+                                </span>
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-rose-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-rose-500"
+                                style={{ width: `${Math.max(4, sharePct)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Future Full-Business Automation Roadmap */}
+              <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 space-y-3">
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                  <Sparkles size={16} className="text-sky-600" />
+                  <span>4. Full-Business Automation Roadmap (แผนระบบอัตโนมัติในอนาคต)</span>
+                </h3>
+                <div className="space-y-2.5">
+                  {fc.automationReadiness.map((auto) => (
+                    <div key={auto.id} className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/50 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600">
+                          {auto.area}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase ${
+                          auto.status === "active"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : auto.status === "ready_next"
+                            ? "bg-sky-100 text-sky-800"
+                            : "bg-amber-100 text-amber-800"
+                        }`}>
+                          {auto.status === "active"
+                            ? "Active Now"
+                            : auto.status === "ready_next"
+                            ? "Ready to Automate Next"
+                            : "Learning Data"}
+                        </span>
+                      </div>
+                      <div className="text-xs font-black text-slate-900">{auto.title}</div>
+                      <p className="text-[11px] text-slate-600 leading-relaxed">{auto.description}</p>
+                      <div className="text-[10px] font-bold text-slate-500 pt-0.5">
+                        Live Signal: {auto.liveMetric}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {loading && !telemetry ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-slate-400 text-sm flex items-center justify-center gap-2">
@@ -1655,8 +2196,9 @@ export function AdminAiBrain() {
                               </div>
                             )}
                             {(!isAnswered || isEditingAnswer) && (
-                              <div className="flex items-center gap-2 pt-1">
-                                <Input
+                              <div className="flex flex-col sm:flex-row sm:items-end gap-2 pt-1">
+                                <textarea
+                                  rows={2}
                                   value={questionAnswers[q.id] || ""}
                                   onChange={(e) =>
                                     setQuestionAnswers((prev) => ({
@@ -1664,35 +2206,37 @@ export function AdminAiBrain() {
                                       [q.id]: e.target.value,
                                     }))
                                   }
-                                  placeholder="Type how your business handles this (Thai or English)..."
-                                  className="h-8 text-xs bg-white flex-1"
+                                  placeholder="Type how your business handles this (Thai or English · Shift+Enter for new line)..."
+                                  className="w-full min-h-[58px] max-h-[140px] rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-400 resize-y flex-1"
                                   onKeyDown={(e) => {
-                                    if (e.key === "Enter") {
+                                    if (e.key === "Enter" && !e.shiftKey) {
                                       e.preventDefault();
                                       handleAnswerQuestion(q);
                                     }
                                   }}
                                 />
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  disabled={savingQuestionId === q.id || !(questionAnswers[q.id] || "").trim()}
-                                  onClick={() => handleAnswerQuestion(q)}
-                                  className="h-8 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold cursor-pointer shrink-0"
-                                >
-                                  {savingQuestionId === q.id ? "Saving..." : "Teach AI"}
-                                </Button>
-                                {isEditingAnswer && (
+                                <div className="flex items-center gap-1.5 shrink-0">
                                   <Button
                                     type="button"
                                     size="sm"
-                                    variant="ghost"
-                                    onClick={() => setEditingQuestionIds((prev) => ({ ...prev, [q.id]: false }))}
-                                    className="h-8 px-2 text-[11px] text-slate-500 cursor-pointer shrink-0"
+                                    disabled={savingQuestionId === q.id || !(questionAnswers[q.id] || "").trim()}
+                                    onClick={() => handleAnswerQuestion(q)}
+                                    className="h-9 px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold cursor-pointer shrink-0"
                                   >
-                                    Cancel
+                                    {savingQuestionId === q.id ? "Saving..." : "Teach AI"}
                                   </Button>
-                                )}
+                                  {isEditingAnswer && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() => setEditingQuestionIds((prev) => ({ ...prev, [q.id]: false }))}
+                                      className="h-9 px-2.5 text-[11px] text-slate-500 cursor-pointer shrink-0"
+                                    >
+                                      Cancel
+                                    </Button>
+                                  )}
+                                </div>
                               </div>
                             )}
                           </div>
@@ -2502,119 +3046,351 @@ export function AdminAiBrain() {
       {/* TAB 4: TEST & TEACH CHAT / ASK AI BRAIN                               */}
       {/* ===================================================================== */}
       {subTab === "chat" && (
-        <div className="bg-white border border-slate-200 rounded-2xl shadow-2xs flex flex-col h-[620px] overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-black text-slate-800">
-              {brainMode === "learning" ? (
-                <GraduationCap size={15} className="text-emerald-600" />
-              ) : (
-                <Brain size={15} className="text-indigo-600" />
-              )}
-              <span>
-                {brainMode === "learning"
-                  ? "Test & Teach AI Business Brain (English / ภาษาไทย)"
-                  : "Ask TLS AI Operations Brain (English / ภาษาไทย)"}
-              </span>
-            </div>
-            <span className="text-[11px] text-slate-400">
-              Grounded in {activeMemoriesCount} learned business rules + {windowDays}-day system data
-            </span>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {chatMessages.map((msg, idx) => (
-              <div
-                key={idx}
-                className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
-              >
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+          {/* Main Chat Workspace */}
+          <div className="xl:col-span-8 2xl:col-span-9 bg-white border border-slate-200/90 rounded-2xl shadow-sm flex flex-col h-[calc(100vh-235px)] min-h-[640px] max-h-[900px] overflow-hidden">
+            {/* Chat Header */}
+            <div className="px-5 py-3.5 border-b border-slate-100 bg-gradient-to-r from-slate-50 via-white to-indigo-50/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5">
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-line ${
-                    msg.role === "user"
-                      ? "bg-slate-900 text-white"
-                      : "bg-indigo-50/70 border border-indigo-200/80 text-slate-800"
+                  className={`w-8 h-8 rounded-xl flex items-center justify-center border shadow-2xs ${
+                    brainMode === "learning"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-600"
+                      : "bg-indigo-50 border-indigo-200 text-indigo-600"
                   }`}
                 >
-                  <div>{msg.content}</div>
-                  <div className="flex items-center justify-between gap-3 mt-1.5">
-                    {msg.model ? (
-                      <div className="text-[10px] text-indigo-500 font-semibold">
-                        Answered via {msg.model}
+                  {brainMode === "learning" ? <GraduationCap size={16} /> : <Brain size={16} />}
+                </div>
+                <div>
+                  <h3 className="text-xs font-black text-slate-900">
+                    {brainMode === "learning"
+                      ? "Test & Teach AI Business Brain (English / ภาษาไทย)"
+                      : "Ask TLS AI Operations Brain (English / ภาษาไทย)"}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Grounded in <strong className="text-slate-700">{activeMemoriesCount}</strong> learned rules ·{" "}
+                    <strong className="text-slate-700">{windowDays}-day</strong> live PostgreSQL telemetry
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200/80 text-[10px] font-bold text-indigo-700">
+                  <Sparkles size={11} />
+                  {modelRouting.chat}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleClearChat}
+                  disabled={chatLoading}
+                  className="h-8 px-2.5 rounded-xl text-[11px] font-bold text-slate-600 hover:text-slate-900 gap-1 cursor-pointer"
+                  title="Start a fresh conversation"
+                >
+                  <RotateCcw size={12} />
+                  <span>New Chat</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* Scrollable Message Thread */}
+            <div
+              ref={chatScrollRef}
+              className="flex-1 overflow-y-auto px-5 py-5 space-y-5 bg-slate-50/40"
+            >
+              {chatMessages.map((msg, idx) => {
+                const isUser = msg.role === "user";
+                return (
+                  <div
+                    key={idx}
+                    className={`flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`}
+                  >
+                    {!isUser && (
+                      <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-xs shrink-0 mt-0.5">
+                        <Bot size={16} />
                       </div>
-                    ) : (
-                      <span />
                     )}
-                    {idx > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => handleSaveChatToMemory(msg.content)}
-                        className={`text-[10px] font-bold underline cursor-pointer ${
-                          msg.role === "user"
-                            ? "text-emerald-300 hover:text-emerald-200"
-                            : "text-indigo-600 hover:text-indigo-800"
+
+                    <div
+                      className={`rounded-2xl transition-all ${
+                        isUser
+                          ? "max-w-[78%] bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 text-white px-4 py-3 shadow-sm"
+                          : "flex-1 max-w-[92%] bg-white border border-slate-200/90 text-slate-800 px-5 py-4 shadow-2xs"
+                      }`}
+                    >
+                      {isUser ? (
+                        <div className="text-[13px] leading-relaxed whitespace-pre-wrap">
+                          {msg.content}
+                        </div>
+                      ) : (
+                        <AiMarkdown content={msg.content} />
+                      )}
+
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 mt-3 pt-2.5 border-t ${
+                          isUser ? "border-white/10" : "border-slate-100"
                         }`}
                       >
-                        + Save to Brain Memory
-                      </button>
+                        <div className="flex items-center gap-2">
+                          {msg.model ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[10px] font-bold">
+                              <Sparkles size={10} />
+                              {msg.model}
+                            </span>
+                          ) : (
+                            <span className={`text-[10px] font-semibold ${isUser ? "text-slate-400" : "text-slate-400"}`}>
+                              {isUser ? "Management" : "TLS AI Brain"}
+                            </span>
+                          )}
+                        </div>
+
+                        {idx > 0 && (
+                          <div className="flex items-center gap-1.5">
+                            {!isUser && (
+                              <button
+                                type="button"
+                                onClick={() => handleCopyMessage(idx, msg.content)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-bold text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+                              >
+                                {copiedMsgIdx === idx ? (
+                                  <>
+                                    <Check size={11} className="text-emerald-600" />
+                                    <span className="text-emerald-700">Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy size={11} />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleSaveChatToMemory(msg.content)}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-bold transition-colors cursor-pointer ${
+                                isUser
+                                  ? "text-emerald-300 hover:text-emerald-200 hover:bg-white/10"
+                                  : "text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50"
+                              }`}
+                            >
+                              <BookOpen size={11} />
+                              <span>Save to Brain Memory</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {isUser && (
+                      <div className="w-8 h-8 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-xs shrink-0 mt-0.5">
+                        <User size={15} />
+                      </div>
                     )}
+                  </div>
+                );
+              })}
+
+              {chatLoading && (
+                <div className="flex items-start gap-3">
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                    <Loader2 size={15} className="animate-spin" />
+                  </div>
+                  <div className="bg-white border border-indigo-200/80 rounded-2xl px-4 py-3 shadow-2xs flex items-center gap-2.5 text-xs text-indigo-700 font-semibold">
+                    <span>
+                      {brainMode === "learning"
+                        ? "AI Brain is analyzing your live data & business memory..."
+                        : "AI Brain is auditing live PostgreSQL telemetry, fraud & compliance signals..."}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Generous Multi-Line Auto-Growing Composer */}
+            <div className="p-3.5 border-t border-slate-200/80 bg-white shrink-0">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAskBrain();
+                }}
+                className="rounded-2xl border border-slate-200 bg-slate-50/70 focus-within:bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-100 transition-all p-2.5 space-y-2"
+              >
+                <textarea
+                  ref={chatTextareaRef}
+                  rows={3}
+                  value={chatInput}
+                  disabled={chatLoading}
+                  onChange={(e) => {
+                    setChatInput(e.target.value);
+                    const el = e.target;
+                    el.style.height = "auto";
+                    el.style.height = `${Math.min(180, Math.max(76, el.scrollHeight))}px`;
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      if (chatInput.trim() && !chatLoading) {
+                        handleAskBrain();
+                        if (chatTextareaRef.current) {
+                          chatTextareaRef.current.style.height = "76px";
+                        }
+                      }
+                    }
+                  }}
+                  placeholder={
+                    brainMode === "learning"
+                      ? "Ask for a fraud audit, compliance check, financial analysis — or teach the AI how your team handles customers (English / ภาษาไทย)..."
+                      : "Ask about potential fraud, compliance gaps, branch revenue, chemical spend, or automation plans..."
+                  }
+                  className="w-full min-h-[76px] max-h-[180px] resize-none bg-transparent px-1.5 py-1 text-[13px] leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none"
+                />
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                  <span className="text-[11px] text-slate-400 font-medium pl-1">
+                    Press <kbd className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-mono text-[10px]">Enter</kbd> to send ·{" "}
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-mono text-[10px]">Shift + Enter</kbd> for new line
+                  </span>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={chatLoading || !chatInput.trim()}
+                    className="h-9 px-5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold gap-1.5 shadow-xs cursor-pointer"
+                  >
+                    {chatLoading ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Send size={13} />
+                    )}
+                    <span>{brainMode === "learning" ? "Send Message" : "Ask AI Brain"}</span>
+                  </Button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          {/* Right Intelligence Rail: Live Pulse + Categorized Quick-Action Prompts */}
+          <div className="xl:col-span-4 2xl:col-span-3 flex flex-col gap-3.5">
+            {/* Live Business Pulse Snapshot */}
+            {telemetry?.fraudAndCompliance && (
+              <div className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-2xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                    <Activity size={13} className="text-indigo-600" />
+                    Live {windowDays}d Pulse
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab("audit")}
+                    className="text-[10.5px] font-bold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+                  >
+                    Full Audit →
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="rounded-xl bg-rose-50/70 border border-rose-200/70 p-2.5">
+                    <div className="text-[10px] font-bold text-rose-700 uppercase">Fraud Flags</div>
+                    <div className="text-lg font-black text-rose-700 leading-tight mt-0.5">
+                      {telemetry.fraudAndCompliance.fraudWatch.alerts.length}
+                    </div>
+                    <div className="text-[10px] text-rose-600/90 font-semibold truncate">
+                      ฿{telemetry.fraudAndCompliance.fraudWatch.totalAmountFlagged.toLocaleString()} flagged
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-emerald-50/70 border border-emerald-200/70 p-2.5">
+                    <div className="text-[10px] font-bold text-emerald-700 uppercase">Compliance</div>
+                    <div className="text-lg font-black text-emerald-700 leading-tight mt-0.5">
+                      {telemetry.fraudAndCompliance.complianceAudit.complianceScore}/100
+                    </div>
+                    <div className="text-[10px] text-emerald-700/80 font-semibold truncate">
+                      {telemetry.fraudAndCompliance.complianceAudit.passCount} pass · {telemetry.fraudAndCompliance.complianceAudit.failCount} fail
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-indigo-50/70 border border-indigo-200/70 p-2.5">
+                    <div className="text-[10px] font-bold text-indigo-700 uppercase">Revenue</div>
+                    <div className="text-sm font-black text-indigo-950 leading-tight mt-1 truncate">
+                      ฿{telemetry.fraudAndCompliance.financialAnalytics.totalRevenue.toLocaleString()}
+                    </div>
+                    <div className="text-[10px] text-indigo-600 font-semibold truncate">
+                      {telemetry.fraudAndCompliance.financialAnalytics.completedOrders.toLocaleString()} completed
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
+                    <div className="text-[10px] font-bold text-slate-500 uppercase">Brain Memory</div>
+                    <div className="text-lg font-black text-slate-900 leading-tight mt-0.5">
+                      {activeMemoriesCount}
+                    </div>
+                    <div className="text-[10px] text-slate-500 font-semibold truncate">
+                      active rules
+                    </div>
                   </div>
                 </div>
               </div>
-            ))}
-            {chatLoading && (
-              <div className="flex items-center gap-2 text-xs text-indigo-600 px-2">
-                <Loader2 size={14} className="animate-spin" />
-                <span>
-                  {brainMode === "learning"
-                    ? "AI Brain is checking its business memory..."
-                    : "AI Brain is analyzing live database telemetry..."}
-                </span>
-              </div>
             )}
-          </div>
 
-          <div className="p-3 border-t border-slate-100 bg-slate-50/50 space-y-2">
-            <div className="flex flex-wrap gap-1.5">
-              {(brainMode === "learning" ? LEARNING_QUICK_PROMPTS : OPS_QUICK_PROMPTS).map((qp) => (
-                <button
-                  key={qp}
-                  type="button"
-                  disabled={chatLoading}
-                  onClick={() => handleAskBrain(qp)}
-                  className="text-[11px] font-semibold bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 rounded-full px-2.5 py-1 transition-colors cursor-pointer"
-                >
-                  {qp}
-                </button>
-              ))}
+            {/* Categorized Quick-Action Prompt Cards */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-2xs space-y-3 flex-1">
+              <div>
+                <h4 className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                  <Zap size={14} className="text-amber-500" />
+                  <span>One-Click AI Investigations</span>
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Run a deep executive check across your live business data.
+                </p>
+              </div>
+              <div className="space-y-2">
+                {(brainMode === "learning" ? LEARNING_QUICK_PROMPTS : OPS_QUICK_PROMPTS).map((qp) => {
+                  const toneStyles =
+                    qp.tone === "rose"
+                      ? "border-rose-200/80 bg-rose-50/40 hover:bg-rose-50 hover:border-rose-300"
+                      : qp.tone === "emerald"
+                      ? "border-emerald-200/80 bg-emerald-50/40 hover:bg-emerald-50 hover:border-emerald-300"
+                      : qp.tone === "sky"
+                      ? "border-sky-200/80 bg-sky-50/40 hover:bg-sky-50 hover:border-sky-300"
+                      : "border-indigo-200/80 bg-indigo-50/40 hover:bg-indigo-50 hover:border-indigo-300";
+                  const badgeStyles =
+                    qp.tone === "rose"
+                      ? "bg-rose-100 text-rose-700"
+                      : qp.tone === "emerald"
+                      ? "bg-emerald-100 text-emerald-700"
+                      : qp.tone === "sky"
+                      ? "bg-sky-100 text-sky-700"
+                      : "bg-indigo-100 text-indigo-700";
+                  const Icon =
+                    qp.tone === "rose"
+                      ? ShieldAlert
+                      : qp.tone === "emerald"
+                      ? ShieldCheck
+                      : qp.tone === "sky"
+                      ? Zap
+                      : BarChart3;
+
+                  return (
+                    <button
+                      key={qp.id}
+                      type="button"
+                      disabled={chatLoading}
+                      onClick={() => handleAskBrain(qp.prompt)}
+                      className={`w-full text-left p-3 rounded-xl border transition-all cursor-pointer disabled:opacity-50 space-y-1 ${toneStyles}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black uppercase ${badgeStyles}`}>
+                          <Icon size={11} />
+                          {qp.tag}
+                        </span>
+                        <Send size={11} className="text-slate-400" />
+                      </div>
+                      <div className="text-xs font-black text-slate-900 leading-snug">
+                        {qp.title}
+                      </div>
+                      <div className="text-[11px] text-slate-600 leading-snug">
+                        {qp.subtitle}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleAskBrain();
-              }}
-              className="flex items-center gap-2"
-            >
-              <Input
-                value={chatInput}
-                disabled={chatLoading}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder={
-                  brainMode === "learning"
-                    ? "Test what the AI knows or explain how your business / customer chat works..."
-                    : "Ask about bottlenecks, departments, riders, billing, complaints, or workflow improvements..."
-                }
-                className="flex-1 h-9 text-xs bg-white"
-              />
-              <Button
-                type="submit"
-                size="sm"
-                disabled={chatLoading || !chatInput.trim()}
-                className="h-9 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold gap-1.5 cursor-pointer"
-              >
-                <Send size={13} />
-                <span>{brainMode === "learning" ? "Send" : "Ask"}</span>
-              </Button>
-            </form>
           </div>
         </div>
       )}

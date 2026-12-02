@@ -1,0 +1,898 @@
+import { GoogleGenAI } from "@google/genai";
+import { prisma } from "@/lib/prisma";
+import {
+  PRODUCTION_DATA_START_DATE,
+  clampToProductionStart,
+} from "./fraud-compliance-audit";
+
+export interface CopilotTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export type CopilotProposedAction =
+  | {
+      type: "create_task";
+      label: string;
+      title: string;
+      description: string;
+      priority: "low" | "medium" | "high" | "urgent";
+      jobId?: string;
+      assignedToName?: string;
+    }
+  | {
+      type: "add_job_note";
+      label: string;
+      jobId: string;
+      note: string;
+    }
+  | {
+      type: "draft_customer_reply";
+      label: string;
+      channel: string;
+      customerName?: string;
+      replyText: string;
+    }
+  | {
+      type: "draft_marketing_campaign";
+      label: string;
+      campaignTitle: string;
+      targetAudience: string;
+      offerHook: string;
+      channel: string;
+      copyText: string;
+    }
+  | {
+      type: "navigate_tab";
+      label: string;
+      tab: string;
+      reason?: string;
+    }
+  | {
+      type: "open_job";
+      label: string;
+      jobId: string;
+    }
+  | {
+      type: "open_create_job";
+      label: string;
+      reason?: string;
+    };
+
+export interface StaffCopilotResult {
+  reply: string;
+  suggestedFollowUps: string[];
+  proposedActions: CopilotProposedAction[];
+  modelUsed: string;
+  lookedUpEntities: {
+    ordersCount: number;
+    customersCount: number;
+    servicesCount: number;
+    tasksCount: number;
+    hasSalesMarketingData?: boolean;
+  };
+}
+
+export interface StaffUserContext {
+  id: string;
+  name: string;
+  email?: string;
+  role: string;
+  department?: string | null;
+  branchId?: string | null;
+}
+
+const TLS_SYSTEM_HOWTO_GUIDE: Record<string, { title: string; steps: string[] }> = {
+  dashboard: {
+    title: "Dashboard (Overview & Live Pulse)",
+    steps: [
+      "View today's active orders, revenue, and branch status at a glance.",
+      "Use the top-right '+ Create New Job' button to book a new pickup/delivery or walk-in laundry order anytime.",
+      "Click 'Wallet Approvals' in the top bar to review pending customer wallet top-up slips.",
+    ],
+  },
+  jobs: {
+    title: "All Jobs (Order Management)",
+    steps: [
+      "Search by Order ID (#2026...), customer name, phone, or Bill No., or filter by stage (Pending, Pickup, Process, Checker/Ready, Delivery, Completed).",
+      "Click any order row to open the Edit Job modal where you can update status/sub-status, upload bag/bill photos, edit items, assign riders, or chat with the customer.",
+      "Always attach a Bag Photo and Bill Photo before moving an order to Delivery or Completed.",
+    ],
+  },
+  pos: {
+    title: "POS Terminal (In-Store Walk-in & Cashier Shift)",
+    steps: [
+      "Before taking walk-in cash/QR payments, make sure your branch Cashier Shift is opened.",
+      "Select or search the customer (or walk-in), add services from the menu (Member/VIP rates apply automatically if eligible), and choose the payment channel (Cash, PromptPay, Card, Wallet).",
+      "At the end of the day/shift, close your Cashier Shift and enter the actual counted cash so the system reconciles expected vs actual cash.",
+    ],
+  },
+  inbox: {
+    title: "Omnichannel Social Inbox (WhatsApp, LINE OA, Gmail, Messenger)",
+    steps: [
+      "Pick a channel tab at the top (All, WhatsApp, LINE OA, Mail, etc.) and click a customer conversation on the left.",
+      "Type your reply in the bottom multi-line box (Enter to send, Shift+Enter for new line) or click a Quick Template pill (EN / TH / TH+EN).",
+      "Use the right panel (Customer 360°) to check their Wallet Balance, use the Quick Distance Cal to quote delivery fees (฿30 min / ฿10 per km), or click '+ Create Laundry Job for Customer'.",
+    ],
+  },
+  dispatch: {
+    title: "Dispatch Schedule (Rider Pickup & Delivery)",
+    steps: [
+      "View scheduled pickups and deliveries grouped by time slot and branch.",
+      "Assign or reassign an active rider to an order, and check overdue slots highlighted in red.",
+    ],
+  },
+  "item-check": {
+    title: "Item Count & Department QC",
+    steps: [
+      "Use this board to log garment item counts when bags arrive and track handoffs between Wash, Iron, Dry Clean, and Checker/Packing.",
+      "Flag any missing items, stains, or damaged hardware (zippers/buttons) immediately and create a Task if CSO needs to inform the customer.",
+    ],
+  },
+  customers: {
+    title: "Customers (CRM & Wallets)",
+    steps: [
+      "Search customers by name, phone, or Member ID to view order history, garment preferences/remarks, and wallet balance.",
+      "Use Top Up to record verified member wallet top-ups (requires slip/approval).",
+    ],
+  },
+  tasks: {
+    title: "Tasks (Internal Team Coordination)",
+    steps: [
+      "Create tasks for customer complaints, missing items, tax invoices, or branch follow-ups and link the Order ID.",
+      "Update status (To Do → In Progress → Stuck → Done) and leave internal notes so CSO, Operations, and Accounting stay aligned.",
+    ],
+  },
+  supplies: {
+    title: "Order Supplies (Branch Stock & Monthly Chemical Tracking)",
+    steps: [
+      "1) 'Branch Stock': Storefront staff update their current remaining stock balance here (saved monthly for head office).",
+      "2) 'Branch Orders': Click '+ Make Supply Order' to request detergent, softener, packaging, or chemicals from Head Office.",
+      "3) 'Usage & Cost Report': View monthly consumption and average monthly chemical spending per branch.",
+    ],
+  },
+  "petty-cash": {
+    title: "Petty Cash (Branch Expenses)",
+    steps: [
+      "Record branch cash expenses with category, amount, invoice number, and always upload a clear receipt photo for Thai accounting compliance.",
+    ],
+  },
+  reports: {
+    title: "Reports & Analytics",
+    steps: [
+      "View revenue trends, branch breakdowns, payment channel mix, and AI sales forecasts.",
+    ],
+  },
+  marketing: {
+    title: "Marketing & Promos",
+    steps: [
+      "Create and manage voucher/coupon campaigns, track redemption performance, and plan seasonal or building-targeted promotions.",
+    ],
+  },
+  "top-spenders": {
+    title: "Top Spenders (VIP & Retention)",
+    steps: [
+      "Identify highest-spending customers and VIPs to reward loyalty or win back members whose order frequency has dropped.",
+    ],
+  },
+  "building-report": {
+    title: "Building BD Report (Condos & Hotels)",
+    steps: [
+      "See which condominiums, residences, and hotels generate the most laundry orders so sales/BD can target high-potential buildings.",
+    ],
+  },
+  "ai-brain": {
+    title: "TLS AI Business Brain (Admin & Management Only)",
+    steps: [
+      "'Business Understanding': Click 'Study System Data' to let AI learn your latest operations and answer its clarifying questions.",
+      "'Data Analysis, Fraud & Compliance': Review live fraud red flags, 6-pillar compliance scores, revenue/chemical analytics, and automation readiness.",
+      "'Learned Knowledge': Review, confirm, or teach SOP rules and customer chat samples.",
+    ],
+  },
+};
+
+function extractOrderTokens(text: string): string[] {
+  const matches = new Set<string>();
+  // Match #2026008270 or 2026008270 or Bill No like PK040/1967 or BKK-...
+  const idRegex = /#?(\d{6,12})/g;
+  let m: RegExpExecArray | null;
+  while ((m = idRegex.exec(text)) !== null) {
+    matches.add(m[1]);
+  }
+  const billRegex = /\b([A-Z]{2,4}\d{2,4}\/\d{2,6})\b/gi;
+  while ((m = billRegex.exec(text)) !== null) {
+    matches.add(m[1]);
+  }
+  return Array.from(matches).slice(0, 6);
+}
+
+function extractPhoneTokens(text: string): string[] {
+  const cleaned = text.replace(/[-\s()]/g, "");
+  const matches = cleaned.match(/(\+?\d{9,13})/g) || [];
+  return Array.from(new Set(matches)).slice(0, 4);
+}
+
+function extractSearchTerms(text: string): string[] {
+  // Pull meaningful non-stopword tokens (both EN and TH) for customer/service lookup
+  const stopWords = new Set([
+    "the", "and", "for", "with", "this", "that", "from", "have", "what", "when", "where",
+    "please", "check", "find", "show", "help", "need", "want", "order", "orders", "customer",
+    "customers", "price", "prices", "task", "tasks", "note", "notes", "reply", "draft",
+    "status", "today", "branch", "rider", "riders", "wallet", "balance", "create", "open",
+    "about", "how", "much", "does", "cost", "can", "you", "our", "their", "his", "her",
+    "ช่วย", "ดู", "เช็ค", "ตรวจสอบ", "ราคา", "ออเดอร์", "ลูกค้า", "งาน", "สร้าง", "หน่อย", "ครับ", "ค่ะ",
+  ]);
+  const tokens = text
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !stopWords.has(t.toLowerCase()) && !/^\d+$/.test(t));
+  return Array.from(new Set(tokens)).slice(0, 6);
+}
+
+export async function gatherStaffCopilotContext(params: {
+  message: string;
+  history: CopilotTurn[];
+  user: StaffUserContext;
+  currentTab?: string;
+}) {
+  const recentText = [
+    ...params.history.slice(-4).map((h) => h.content),
+    params.message,
+  ].join("\n");
+  const lower = recentText.toLowerCase();
+
+  const orderTokens = extractOrderTokens(recentText);
+  const phoneTokens = extractPhoneTokens(recentText);
+  const searchTerms = extractSearchTerms(params.message);
+
+  const wantsPricing =
+    /price|cost|rate|menu|quote|service|kilo|dry clean|iron|curtain|bedding|duvet|shoe|bag|ราคา|ค่าซัก|ซักแห้ง|รีด|ผ้านวม|ผ้าม่าน/.test(
+      lower
+    );
+  const wantsOrdersOverview =
+    /stuck|late|delay|overdue|unpaid|today|pending|recent|active|ค้าง|ล่าช้า|ยังไม่จ่าย|วันนี้|ออเดอร์/.test(
+      lower
+    );
+  const wantsRiders =
+    /rider|pickup|deliver|dispatch|driver|ไรเดอร์|รับผ้า|ส่งผ้า|จัดส่ง/.test(lower);
+  const wantsTasks =
+    /task|ticket|complaint|issue|todo|assign|งาน|ร้องเรียน|ปัญหา|ติดตาม/.test(lower);
+  const wantsSalesAndMarketing =
+    /sale|revenue|trend|market|marketing|promo|promotion|campaign|voucher|coupon|growth|retention|vip|dormant|building|condo|hotel|top spender|broadcast|facebook|instagram|tiktok|ad |ads|ยอดขาย|รายได้|การตลาด|โปรโมชั่น|แคมเปญ|คูปอง|แนวโน้ม|ตลาด|ลูกค้าประจำ|คอนโด/.test(
+      lower
+    ) ||
+    ["marketing", "reports", "top-spenders", "building-report", "dashboard"].includes(
+      params.currentTab || ""
+    );
+
+  const isExecutive =
+    params.user.role === "admin" ||
+    params.user.role === "superadmin" ||
+    params.user.department === "management";
+
+  const now = new Date();
+  const thirtyDaysAgo = clampToProductionStart(
+    new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
+  );
+  const sevenDaysAgo = clampToProductionStart(
+    new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
+  );
+  const fourteenDaysAgo = clampToProductionStart(
+    new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000)
+  );
+
+  const [
+    branches,
+    memories,
+    matchedOrders,
+    recentActiveOrders,
+    matchedCustomers,
+    serviceItems,
+    openTasks,
+    riders,
+    salesWindowJobs,
+    customerSegmentStats,
+    recentVouchers,
+  ] = await Promise.all([
+    prisma.shopLocation.findMany({
+      select: { id: true, name: true, area: true, phone: true, isPosEnabled: true },
+    }),
+    prisma.aiBrainMemory.findMany({
+      where: { isActive: true },
+      orderBy: [{ confidence: "desc" }, { updatedAt: "desc" }],
+      take: 45,
+      select: { category: true, title: true, content: true, source: true },
+    }),
+    // 1. Direct Order Lookup by ID / Bill No / Phone / Search term
+    orderTokens.length > 0 || phoneTokens.length > 0 || searchTerms.length > 0
+      ? prisma.job.findMany({
+          where: {
+            createdAt: { gte: PRODUCTION_DATA_START_DATE },
+            OR: [
+              ...orderTokens.map((tok) => ({ id: { contains: tok, mode: "insensitive" as const } })),
+              ...orderTokens.map((tok) => ({ billNo: { contains: tok, mode: "insensitive" as const } })),
+              ...phoneTokens.map((ph) => ({
+                customerPhone: { contains: ph.slice(-8) },
+              })),
+              ...searchTerms.slice(0, 3).map((term) => ({
+                customerName: { contains: term, mode: "insensitive" as const },
+              })),
+            ],
+          },
+          select: {
+            id: true,
+            status: true,
+            subStatus: true,
+            customerName: true,
+            customerPhone: true,
+            branchId: true,
+            serviceType: true,
+            totalAmount: true,
+            fee: true,
+            isPaid: true,
+            isShopPaid: true,
+            billNo: true,
+            remark: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+        })
+      : Promise.resolve([]),
+    // 2. Active/Stuck/Unpaid Orders Snapshot if asked
+    wantsOrdersOverview
+      ? prisma.job.findMany({
+          where: {
+            createdAt: { gte: PRODUCTION_DATA_START_DATE },
+            status: { notIn: ["completed", "cancel", "cancelled"] },
+          },
+          select: {
+            id: true,
+            status: true,
+            subStatus: true,
+            customerName: true,
+            customerPhone: true,
+            branchId: true,
+            totalAmount: true,
+            fee: true,
+            isPaid: true,
+            isShopPaid: true,
+            isStuck: true,
+            billNo: true,
+            createdAt: true,
+          },
+          orderBy: { updatedAt: "asc" },
+          take: 15,
+        })
+      : Promise.resolve([]),
+    // 3. Customer Lookup
+    phoneTokens.length > 0 || searchTerms.length > 0
+      ? prisma.customer.findMany({
+          where: {
+            OR: [
+              ...phoneTokens.map((ph) => ({ phone: { contains: ph.slice(-8) } })),
+              ...searchTerms.slice(0, 4).map((term) => ({
+                name: { contains: term, mode: "insensitive" as const },
+              })),
+              ...searchTerms.slice(0, 2).map((term) => ({
+                memberId: { contains: term, mode: "insensitive" as const },
+              })),
+            ],
+          },
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            creditBalance: true,
+            isMember: true,
+            isVIP: true,
+            isCorporate: true,
+            memberId: true,
+            defaultAddress: true,
+            roomNo: true,
+            remark: true,
+            companyName: true,
+          },
+          take: 8,
+        })
+      : Promise.resolve([]),
+    // 4. Service Menu & Pricing
+    wantsPricing
+      ? prisma.serviceItem.findMany({
+          select: {
+            name: true,
+            nameEn: true,
+            category: true,
+            price: true,
+            memberPrice: true,
+            unit: true,
+          },
+          take: 120,
+        })
+      : Promise.resolve([]),
+    // 5. Open Tasks
+    wantsTasks || params.currentTab === "tasks"
+      ? prisma.task.findMany({
+          where: {
+            isArchived: false,
+            status: { not: "done" },
+            createdAt: { gte: PRODUCTION_DATA_START_DATE },
+          },
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            priority: true,
+            jobId: true,
+            assignedToName: true,
+            dueDate: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 15,
+        })
+      : Promise.resolve([]),
+    // 6. Active Riders
+    wantsRiders || params.currentTab === "dispatch" || params.currentTab === "riders"
+      ? prisma.rider.findMany({
+          where: { isActive: true },
+          select: {
+            id: true,
+            name: true,
+            nickname: true,
+            phone: true,
+            status: true,
+            branchId: true,
+          },
+          take: 25,
+        })
+      : Promise.resolve([]),
+    // 7. Sales Velocity & Service/Branch Demand (Oct 2026+ live data)
+    wantsSalesAndMarketing
+      ? prisma.job.findMany({
+          where: {
+            createdAt: { gte: thirtyDaysAgo },
+            status: { notIn: ["cancel", "cancelled"] },
+          },
+          select: {
+            id: true,
+            branchId: true,
+            serviceType: true,
+            totalAmount: true,
+            fee: true,
+            paymentChannel: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 2500,
+        })
+      : Promise.resolve([]),
+    // 8. Customer Growth & Segments
+    wantsSalesAndMarketing
+      ? Promise.all([
+          prisma.customer.count(),
+          prisma.customer.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
+          prisma.customer.count({ where: { isMember: true } }),
+          prisma.customer.count({ where: { isVIP: true } }),
+          prisma.customer.count({ where: { isCorporate: true } }),
+        ])
+      : Promise.resolve(null),
+    // 9. Active Voucher & Promo Campaigns
+    wantsSalesAndMarketing
+      ? prisma.customerVoucher.findMany({
+          where: { issuedAt: { gte: PRODUCTION_DATA_START_DATE } },
+          select: { name: true, status: true, discountType: true, discountValue: true },
+          take: 1000,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const branchNameMap = new Map(branches.map((b) => [b.id, b.name]));
+
+  // Aggregate Sales & Marketing Intelligence if requested
+  let salesAndMarketing: Record<string, any> | undefined;
+  if (wantsSalesAndMarketing) {
+    let rev30d = 0;
+    let revLast7d = 0;
+    let ordersLast7d = 0;
+    let revPrev7d = 0;
+    let ordersPrev7d = 0;
+    const branchRev: Record<string, { orders: number; revenue: number }> = {};
+    const serviceRev: Record<string, { orders: number; revenue: number }> = {};
+    const channelRev: Record<string, { orders: number; revenue: number }> = {};
+
+    for (const j of salesWindowJobs) {
+      const amt = Number(j.totalAmount || j.fee || 0);
+      rev30d += amt;
+      if (j.createdAt >= sevenDaysAgo) {
+        revLast7d += amt;
+        ordersLast7d += 1;
+      } else if (j.createdAt >= fourteenDaysAgo) {
+        revPrev7d += amt;
+        ordersPrev7d += 1;
+      }
+      const bName = j.branchId ? branchNameMap.get(j.branchId) || j.branchId : "Unassigned";
+      branchRev[bName] = branchRev[bName] || { orders: 0, revenue: 0 };
+      branchRev[bName].orders += 1;
+      branchRev[bName].revenue += amt;
+
+      const sType = (j.serviceType || "General").trim();
+      serviceRev[sType] = serviceRev[sType] || { orders: 0, revenue: 0 };
+      serviceRev[sType].orders += 1;
+      serviceRev[sType].revenue += amt;
+
+      const ch = (j.paymentChannel || "Unspecified").trim();
+      channelRev[ch] = channelRev[ch] || { orders: 0, revenue: 0 };
+      channelRev[ch].orders += 1;
+      channelRev[ch].revenue += amt;
+    }
+
+    const voucherMap: Record<string, { issued: number; used: number; discount: string }> = {};
+    for (const v of recentVouchers) {
+      const key = v.name || "Unnamed Promo";
+      if (!voucherMap[key]) {
+        voucherMap[key] = {
+          issued: 0,
+          used: 0,
+          discount: `${v.discountType} ${v.discountValue}`,
+        };
+      }
+      voucherMap[key].issued += 1;
+      if (v.status === "USED") voucherMap[key].used += 1;
+    }
+
+    const wowRevGrowthPct =
+      revPrev7d > 0 ? Math.round(((revLast7d - revPrev7d) / revPrev7d) * 100) : null;
+    const wowOrderGrowthPct =
+      ordersPrev7d > 0 ? Math.round(((ordersLast7d - ordersPrev7d) / ordersPrev7d) * 100) : null;
+
+    salesAndMarketing = {
+      baselineNote: "Live production data (Oct 2026 onwards)",
+      revenue30d: Math.round(rev30d),
+      orders30d: salesWindowJobs.length,
+      avgOrderValue30d:
+        salesWindowJobs.length > 0 ? Math.round(rev30d / salesWindowJobs.length) : 0,
+      last7d: { revenue: Math.round(revLast7d), orders: ordersLast7d },
+      prev7d: { revenue: Math.round(revPrev7d), orders: ordersPrev7d },
+      weekOverWeekRevGrowthPct: wowRevGrowthPct,
+      weekOverWeekOrderGrowthPct: wowOrderGrowthPct,
+      topBranches: Object.entries(branchRev)
+        .map(([branch, stats]) => ({ branch, orders: stats.orders, revenue: Math.round(stats.revenue) }))
+        .sort((a, b) => b.revenue - a.revenue)
+        .slice(0, 6),
+      topServices: Object.entries(serviceRev)
+        .map(([service, stats]) => ({ service, orders: stats.orders, revenue: Math.round(stats.revenue) }))
+        .sort((a, b) => b.revenue - a.revenue)
+        .slice(0, 8),
+      paymentChannels: Object.entries(channelRev)
+        .map(([channel, stats]) => ({ channel, orders: stats.orders, revenue: Math.round(stats.revenue) }))
+        .sort((a, b) => b.revenue - a.revenue)
+        .slice(0, 6),
+      customerSegments: customerSegmentStats
+        ? {
+            totalCustomers: customerSegmentStats[0],
+            newCustomersLast30d: customerSegmentStats[1],
+            members: customerSegmentStats[2],
+            vips: customerSegmentStats[3],
+            corporateAccounts: customerSegmentStats[4],
+          }
+        : undefined,
+      voucherCampaigns: Object.entries(voucherMap)
+        .map(([name, s]) => ({
+          name,
+          issued: s.issued,
+          used: s.used,
+          redemptionRatePct: s.issued > 0 ? Math.round((s.used / s.issued) * 100) : 0,
+          discount: s.discount,
+        }))
+        .sort((a, b) => b.issued - a.issued)
+        .slice(0, 8),
+    };
+  }
+  const combinedOrdersMap = new Map<string, any>();
+  for (const o of [...matchedOrders, ...recentActiveOrders]) {
+    if (!combinedOrdersMap.has(o.id)) {
+      combinedOrdersMap.set(o.id, {
+        ...o,
+        branchName: o.branchId ? branchNameMap.get(o.branchId) || o.branchId : "Unassigned",
+        total: Number(o.totalAmount || o.fee || 0),
+      });
+    }
+  }
+  const orders = Array.from(combinedOrdersMap.values()).slice(0, 18);
+
+  return {
+    staffUser: {
+      name: params.user.name,
+      role: params.user.role,
+      department: params.user.department || "general",
+      branchName: params.user.branchId
+        ? branchNameMap.get(params.user.branchId) || params.user.branchId
+        : "All Branches",
+      isExecutive,
+      currentTab: params.currentTab || "dashboard",
+    },
+    branches,
+    orders,
+    customers: matchedCustomers,
+    serviceItems,
+    openTasks,
+    riders: riders.map((r) => ({
+      ...r,
+      branchName: r.branchId ? branchNameMap.get(r.branchId) || r.branchId : "Unassigned",
+    })),
+    businessMemory: memories,
+    systemHowToGuide: TLS_SYSTEM_HOWTO_GUIDE,
+    ...(salesAndMarketing ? { salesAndMarketing } : {}),
+  };
+}
+
+const STAFF_COPILOT_SCHEMA = {
+  type: "object",
+  properties: {
+    reply: {
+      type: "string",
+      description:
+        "Clear, friendly, conversational Markdown response helping the staff member with their task. Use the same language they wrote in (English, Thai, or natural Thai/English mix). Ask a brief clarifying question if needed to complete their task.",
+    },
+    suggestedFollowUps: {
+      type: "array",
+      description:
+        "2 to 3 short, natural follow-up questions or next actions the staff member might want to click next (same language as user).",
+      items: { type: "string" },
+    },
+    proposedActions: {
+      type: "array",
+      description:
+        "0 to 3 concrete interactive actions the staff member can execute with 1-click confirmation. Only include when genuinely helpful for their request.",
+      items: {
+        type: "object",
+        properties: {
+          type: {
+            type: "string",
+            enum: [
+              "create_task",
+              "add_job_note",
+              "draft_customer_reply",
+              "draft_marketing_campaign",
+              "navigate_tab",
+              "open_job",
+              "open_create_job",
+            ],
+          },
+          label: { type: "string", description: "Short button/card title" },
+          title: { type: "string", description: "For create_task: concise task title" },
+          description: { type: "string", description: "For create_task: clear task details" },
+          priority: {
+            type: "string",
+            enum: ["low", "medium", "high", "urgent"],
+            description: "For create_task",
+          },
+          jobId: { type: "string", description: "For create_task, add_job_note, or open_job: exact Order ID" },
+          assignedToName: { type: "string", description: "Optional staff/department name for create_task" },
+          note: { type: "string", description: "For add_job_note: internal staff note text to append" },
+          channel: { type: "string", description: "For draft_customer_reply or draft_marketing_campaign: WhatsApp, LINE OA, Facebook/IG, or Email" },
+          customerName: { type: "string", description: "For draft_customer_reply" },
+          replyText: { type: "string", description: "For draft_customer_reply: ready-to-send customer message" },
+          campaignTitle: { type: "string", description: "For draft_marketing_campaign: catchy campaign name" },
+          targetAudience: { type: "string", description: "For draft_marketing_campaign: e.g. Sukhumvit Condo Residents, Dormant VIP Members, Hotels/Airbnb" },
+          offerHook: { type: "string", description: "For draft_marketing_campaign: key promo offer or value proposition" },
+          copyText: { type: "string", description: "For draft_marketing_campaign: ready-to-post or broadcast marketing copy (EN/TH)" },
+          tab: {
+            type: "string",
+            enum: [
+              "dashboard",
+              "jobs",
+              "pos",
+              "customers",
+              "inbox",
+              "services",
+              "dispatch",
+              "riders",
+              "tasks",
+              "supplies",
+              "petty-cash",
+              "reports",
+              "marketing",
+              "top-spenders",
+              "building-report",
+              "ai-brain",
+            ],
+            description: "For navigate_tab: target /admin tab ID",
+          },
+          reason: { type: "string", description: "Short explanation for navigate_tab or open_create_job" },
+        },
+        required: ["type", "label"],
+      },
+    },
+  },
+  required: ["reply", "suggestedFollowUps", "proposedActions"],
+};
+
+export async function runStaffCopilotWithGemini(params: {
+  message: string;
+  history: CopilotTurn[];
+  context: Awaited<ReturnType<typeof gatherStaffCopilotContext>>;
+  apiKey?: string | null;
+  primaryModel: string;
+  fallbackModel?: string;
+}): Promise<StaffCopilotResult> {
+  const counts = {
+    ordersCount: params.context.orders.length,
+    customersCount: params.context.customers.length,
+    servicesCount: params.context.serviceItems.length,
+    tasksCount: params.context.openTasks.length,
+    hasSalesMarketingData: Boolean((params.context as any).salesAndMarketing),
+  };
+
+  if (!params.apiKey) {
+    return {
+      reply:
+        "I'm ready to assist you, but the **Gemini API Key** isn't configured yet. Please ask an Admin to add it in **AI Brain → Models** so I can have full live conversations and assist with your tasks.",
+      suggestedFollowUps: ["Open AI Brain settings"],
+      proposedActions: params.context.staffUser.isExecutive
+        ? [{ type: "navigate_tab", label: "Open AI Brain Settings", tab: "ai-brain", reason: "Configure Gemini API Key" }]
+        : [],
+      modelUsed: "offline-fallback",
+      lookedUpEntities: counts,
+    };
+  }
+
+  const client = new GoogleGenAI({ apiKey: params.apiKey });
+
+  const systemInstruction = `You are the **TLS AI Assistant** — a smart, proactive, conversational AI advisor, system teacher, operations helper, and sales/marketing strategist built directly into That Laundry Shop's staff portal (/admin).
+
+YOUR MISSION:
+Communicate naturally with internal staff, deeply understand their needs and problems, teach and guide them through any issue they face, analyze live sales activities & Bangkok/Pattaya laundry market trends, and help them execute marketing & operational tasks fast!
+
+CAPABILITIES & RULES:
+1. **Smart Troubleshooter & Patient Teacher**: When a user is stuck, confused, or facing an issue (system usage, billing, wallet, rider delay, customer complaint, POS shift, stock update), first diagnose *why* it happens, explain clearly in plain language, and teach them **step-by-step** how to solve it using \`systemHowToGuide\` and \`businessMemory\`. Ask a helpful clarifying question if anything is unclear, and offer a 1-click \`navigate_tab\` or \`open_job\` button to take them straight there!
+2. **Sales Activity, Market Trends & Marketing Strategist**:
+   - Whenever the user asks about sales, revenue, growth, market trends, customer segments, vouchers, or marketing, analyze \`salesAndMarketing\` (live Oct 2026+ data: 7d vs prior 7d growth %, 30d revenue & AOV, top branches, top service categories, customer segments, and voucher redemption rates).
+   - Connect their live numbers to real Thailand / Bangkok (Sukhumvit, Phatthanakan) & Pattaya laundry market opportunities: expat condo buildings, Airbnb/hotel linen turnarounds, seasonal bedding/duvet & rainy-season express drying promos, member wallet top-up bundles, VIP win-back campaigns, and corporate accounts.
+   - Proactively offer ready-to-launch campaign ideas and propose a \`draft_marketing_campaign\` card with target audience, offer hook, and bilingual (EN / TH) broadcast or social copy they can copy in 1 click!
+3. **Grounded in Live Data**: Use ONLY real Order IDs, customer names, wallet balances, service prices, sales figures, voucher stats, riders, tasks, and SOP rules from LIVE_CONTEXT. Never invent numbers or prices. Live production data baseline is October 2026 onwards (June–Sept 2026 was testing).
+4. **Actionable 1-Click Assistance**: Whenever helpful, propose 1-click actions:
+   - \`draft_marketing_campaign\`: Ready-to-send WhatsApp/LINE broadcast, Facebook/IG post, or condo promo copy.
+   - \`create_task\`: Create a real Task (operations follow-up, complaint resolution, or marketing launch task).
+   - \`add_job_note\`: Record an internal timestamped note on a specific Order (\`jobId\`).
+   - \`draft_customer_reply\`: Ready-to-send polite CSO reply for WhatsApp/LINE/Email.
+   - \`open_job\`, \`open_create_job\`, or \`navigate_tab\`: Jump straight to the relevant order or screen.
+5. **Role & Language Awareness**: Speak naturally in the exact language the user writes in (English, Thai / ภาษาไทย, or natural Thai-English mix). Current user: **${params.context.staffUser.name}** (Role: \`${params.context.staffUser.role}\`, Dept: \`${params.context.staffUser.department}\`, Branch: \`${params.context.staffUser.branchName}\`, Viewing: \`${params.context.staffUser.currentTab}\`). Do not expose sensitive executive fraud audits to non-executive staff.
+6. **Formatting**: Use clean Markdown (headings, bullet points, bold numbers, compact tables). Keep answers scannable and high-value inside the side drawer.
+7. Return valid JSON matching the requested schema.`;
+
+  const transcript = params.history
+    .slice(-10)
+    .map((t) => `${t.role === "user" ? params.context.staffUser.name : "TLS AI Copilot"}: ${t.content}`)
+    .join("\n\n");
+
+  const fullInput = `LIVE_CONTEXT:\n${JSON.stringify(params.context)}\n\n${
+    transcript ? `CONVERSATION HISTORY:\n${transcript}\n\n` : ""
+  }CURRENT MESSAGE FROM ${params.context.staffUser.name}:\n${params.message}`;
+
+  const tryModel = async (modelName: string) => {
+    const interaction = await client.interactions.create({
+      model: modelName,
+      system_instruction: systemInstruction,
+      input: fullInput,
+      response_format: STAFF_COPILOT_SCHEMA,
+      store: false,
+    });
+    const text = interaction.output_text?.trim() || "";
+    if (!text) return null;
+    return { text, modelUsed: modelName };
+  };
+
+  let raw: { text: string; modelUsed: string } | null = null;
+  try {
+    raw = await tryModel(params.primaryModel);
+  } catch (err) {
+    if (params.fallbackModel && params.fallbackModel !== params.primaryModel) {
+      console.warn(`[Staff Copilot] Primary model "${params.primaryModel}" failed; falling back to "${params.fallbackModel}"`, err);
+      raw = await tryModel(params.fallbackModel);
+    } else {
+      throw err;
+    }
+  }
+
+  if (!raw) {
+    return {
+      reply: "I didn't receive a response from the AI model just now. Please try sending your message again!",
+      suggestedFollowUps: ["Try again"],
+      proposedActions: [],
+      modelUsed: params.primaryModel,
+      lookedUpEntities: counts,
+    };
+  }
+
+  const parsed = JSON.parse(raw.text);
+  const reply = String(parsed.reply || "").trim() || "How can I help you with your task today?";
+  const suggestedFollowUps = Array.isArray(parsed.suggestedFollowUps)
+    ? parsed.suggestedFollowUps.map((s: any) => String(s)).filter(Boolean).slice(0, 3)
+    : [];
+
+  const proposedActions: CopilotProposedAction[] = Array.isArray(parsed.proposedActions)
+    ? parsed.proposedActions
+        .slice(0, 3)
+        .map((a: any): CopilotProposedAction | null => {
+          if (!a || !a.type || !a.label) return null;
+          switch (a.type) {
+            case "create_task":
+              if (!a.title) return null;
+              return {
+                type: "create_task",
+                label: String(a.label),
+                title: String(a.title),
+                description: String(a.description || ""),
+                priority: (["low", "medium", "high", "urgent"].includes(a.priority)
+                  ? a.priority
+                  : "medium") as "low" | "medium" | "high" | "urgent",
+                jobId: a.jobId ? String(a.jobId).replace(/^#/, "") : undefined,
+                assignedToName: a.assignedToName ? String(a.assignedToName) : undefined,
+              };
+            case "add_job_note":
+              if (!a.jobId || !a.note) return null;
+              return {
+                type: "add_job_note",
+                label: String(a.label),
+                jobId: String(a.jobId).replace(/^#/, ""),
+                note: String(a.note),
+              };
+            case "draft_customer_reply":
+              if (!a.replyText) return null;
+              return {
+                type: "draft_customer_reply",
+                label: String(a.label),
+                channel: String(a.channel || "WhatsApp"),
+                customerName: a.customerName ? String(a.customerName) : undefined,
+                replyText: String(a.replyText),
+              };
+            case "draft_marketing_campaign":
+              if (!a.copyText) return null;
+              return {
+                type: "draft_marketing_campaign",
+                label: String(a.label),
+                campaignTitle: String(a.campaignTitle || a.label),
+                targetAudience: String(a.targetAudience || "All Customers"),
+                offerHook: String(a.offerHook || ""),
+                channel: String(a.channel || "LINE OA / WhatsApp Broadcast"),
+                copyText: String(a.copyText),
+              };
+            case "navigate_tab":
+              if (!a.tab) return null;
+              return {
+                type: "navigate_tab",
+                label: String(a.label),
+                tab: String(a.tab),
+                reason: a.reason ? String(a.reason) : undefined,
+              };
+            case "open_job":
+              if (!a.jobId) return null;
+              return {
+                type: "open_job",
+                label: String(a.label),
+                jobId: String(a.jobId).replace(/^#/, ""),
+              };
+            case "open_create_job":
+              return {
+                type: "open_create_job",
+                label: String(a.label),
+                reason: a.reason ? String(a.reason) : undefined,
+              };
+            default:
+              return null;
+          }
+        })
+        .filter((x: CopilotProposedAction | null): x is CopilotProposedAction => x !== null)
+    : [];
+
+  return {
+    reply,
+    suggestedFollowUps,
+    proposedActions,
+    modelUsed: raw.modelUsed,
+    lookedUpEntities: counts,
+  };
+}
