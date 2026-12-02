@@ -14322,7 +14322,7 @@ function AdminPageContent() {
       {/* Silent Background Auto-Recurring Orders Worker */}
       <AutoRecurringWorker />
 
-      {/* Always-Available Conversational AI Staff Copilot (All /admin Staff) */}
+      {/* Always-Available Conversational TLS AI Assistant (All Staff Except Riders) */}
       <AdminAiCopilot
         currentUser={user}
         activeTab={activeTab}
