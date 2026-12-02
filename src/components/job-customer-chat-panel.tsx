@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { getClientAuthHeaders } from '@/lib/client-auth';
 import { compressRiderImage } from '@/lib/rider-image-upload';
+import { isWhatsAppNonPhoneId } from '@/lib/social-helpers';
 import {
   getCustomerJobChatThreadsAction,
   getConversationMessagesAction,
@@ -697,15 +698,20 @@ export function JobCustomerChatPanel({
   };
 
   const handleOpenExternalWhatsApp = () => {
+    const extIdCandidate =
+      activeConversation?.externalContactId &&
+      !isWhatsAppNonPhoneId(activeConversation.externalContactId)
+        ? activeConversation.externalContactId
+        : '';
     const rawPhone =
       activeConversation?.contactPhone ||
       customerPhone ||
       secondaryPhone ||
-      activeConversation?.externalContactId ||
+      extIdCandidate ||
       '';
     const digits = rawPhone.replace(/\D/g, '');
     if (!digits) {
-      toast.error('No phone number available');
+      toast.error('ลูกค้ารายนี้ไม่มีเบอร์โทรศัพท์ (ใช้ WhatsApp ID) กรุณาส่งผ่านช่องแชทนี้โดยตรง');
       return;
     }
     const normalized = digits.startsWith('0') ? `66${digits.slice(1)}` : digits;

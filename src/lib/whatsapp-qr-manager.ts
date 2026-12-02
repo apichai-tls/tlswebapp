@@ -12,6 +12,13 @@ import {
   getLiveMessagingDisabledReason,
 } from '@/lib/messaging-env-guard';
 import { formatDisplayPhone, formatPhoneForWhatsApp } from '@/lib/social-helpers';
+import {
+  extractWhatsAppLidDigits,
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  normalizeWhatsAppLidContactId,
+  resolveWhatsAppCloudCredentials,
+} from '@/lib/whatsapp-cloud-api';
 import { SocialMessageAttachment } from '@/types/social-inbox';
 
 export interface WhatsAppQrState {
@@ -37,6 +44,8 @@ interface GlobalWhatsAppSingleton {
   sentMessageIds: Set<string>;
   lastInboundKeys: Map<string, any>;
   lidToPhoneMap: Map<string, string>;
+  lidToExternalIdMap: Map<string, string>;
+  externalIdToLidMap: Map<string, string>;
   backfilledChatJids: Map<string, number>;
   connectedAtMs: number;
   autoStartChecked: boolean;
@@ -91,6 +100,8 @@ function getSingleton(): GlobalWhatsAppSingleton {
       sentMessageIds: new Set<string>(),
       lastInboundKeys: new Map<string, any>(),
       lidToPhoneMap: new Map<string, string>(),
+      lidToExternalIdMap: new Map<string, string>(),
+      externalIdToLidMap: new Map<string, string>(),
       backfilledChatJids: new Map<string, number>(),
       connectedAtMs: 0,
       autoStartChecked: false,
@@ -114,6 +125,8 @@ function getSingleton(): GlobalWhatsAppSingleton {
   const inst = globalForWa.__tlsWhatsAppQrSingleton;
   if (!inst.instanceId) inst.instanceId = crypto.randomUUID();
   if (!inst.lidToPhoneMap) inst.lidToPhoneMap = new Map<string, string>();
+  if (!inst.lidToExternalIdMap) inst.lidToExternalIdMap = new Map<string, string>();
+  if (!inst.externalIdToLidMap) inst.externalIdToLidMap = new Map<string, string>();
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
   if (inst.sigtermRegistered === undefined) inst.sigtermRegistered = false;
@@ -1036,93 +1049,143 @@ export async function startWhatsAppQrConnection(
         );
         if (!phoneDigits || phoneDigits.length < 6) return;
 
+        let resolvedExternalContactId = phoneDigits;
+
+        const rememberLidExternalIdPair = (lidDigitsKey: string, extId: string) => {
+          if (!lidDigitsKey || !extId) return;
+          s.lidToExternalIdMap.set(lidDigitsKey, extId);
+          if (s.lidToExternalIdMap.size > 5000) {
+            const oldest = s.lidToExternalIdMap.keys().next().value;
+            if (oldest) s.lidToExternalIdMap.delete(oldest);
+          }
+          s.externalIdToLidMap.set(extId, lidDigitsKey);
+          if (s.externalIdToLidMap.size > 5000) {
+            const oldest = s.externalIdToLidMap.keys().next().value;
+            if (oldest) s.externalIdToLidMap.delete(oldest);
+          }
+        };
+
         // Prevent unresolved WhatsApp @lid (14-15 digit internal Linked Identity like 70046772645922)
-        // from ever creating ghost duplicate threads alongside the customer's real phone number!
+        // from creating ghost duplicate threads, while correlating username/BSUID @lid threads cleanly!
         if (remoteJid.endsWith('@lid')) {
-          const rawLidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+          const rawLidDigits = extractWhatsAppLidDigits(remoteJid);
           if (rawLidDigits && phoneDigits === rawLidDigits) {
-            let resolvedFromDb = '';
-            // Only the text-correlation match is confident enough to remember for later messages from this LID.
-            let isHighConfidenceMatch = false;
+            const cachedExternalId = s.lidToExternalIdMap.get(rawLidDigits);
+            if (cachedExternalId) {
+              resolvedExternalContactId = cachedExternalId;
+            } else {
+              let resolvedFromDb = '';
+              // Only the text-correlation match is confident enough to remember for later messages from this LID.
+              let isHighConfidenceMatch = false;
 
-            // 1. Inbound text + timestamp correlation with the Meta Cloud API copy.
-            //    Use a tight ±30s window for short replies (2-5 chars like "test") and ±90s for >= 6 chars,
-            //    always requiring strictly 1 matching conversation so replies across customers never collide.
-            if (!m.key.fromMe && textBody && textBody.length >= 2 && Number.isFinite(createdAtMs)) {
-              const windowMs = textBody.length < 6 ? 30_000 : 90_000;
-              try {
-                const cloudMatches = await prisma.socialMessage.findMany({
-                  where: {
-                    channel: 'whatsapp',
-                    direction: 'inbound',
-                    text: { equals: textBody },
-                    createdAt: {
-                      gte: new Date(createdAtMs - windowMs),
-                      lte: new Date(createdAtMs + windowMs),
+              const tryFindCloudTextCorrelation = async (): Promise<string> => {
+                if (m.key.fromMe || !textBody || textBody.length < 2 || !Number.isFinite(createdAtMs)) {
+                  return '';
+                }
+                const windowMs = textBody.length < 6 ? 30_000 : 90_000;
+                try {
+                  const cloudMatches = await prisma.socialMessage.findMany({
+                    where: {
+                      channel: 'whatsapp',
+                      direction: 'inbound',
+                      text: { equals: textBody },
+                      createdAt: {
+                        gte: new Date(createdAtMs - windowMs),
+                        lte: new Date(createdAtMs + windowMs),
+                      },
                     },
-                  },
-                  select: { conversationId: true },
-                  take: 5,
-                });
-                const distinctConvIds = Array.from(
-                  new Set(cloudMatches.map((r) => r.conversationId).filter(Boolean))
-                );
-                if (distinctConvIds.length === 1) {
-                  const convRow = await prisma.socialConversation.findUnique({
-                    where: { id: distinctConvIds[0] },
-                    select: { externalContactId: true },
+                    select: { conversationId: true },
+                    take: 5,
                   });
-                  const candDigits = String(convRow?.externalContactId || '').replace(/\D/g, '');
-                  if (candDigits.length >= 7 && candDigits.length <= 15 && candDigits !== rawLidDigits) {
-                    resolvedFromDb = candDigits;
-                    isHighConfidenceMatch = true;
+                  const distinctConvIds = Array.from(
+                    new Set(cloudMatches.map((r) => r.conversationId).filter(Boolean))
+                  );
+                  if (distinctConvIds.length === 1) {
+                    const convRow = await prisma.socialConversation.findUnique({
+                      where: { id: distinctConvIds[0] },
+                      select: { externalContactId: true },
+                    });
+                    const rawConvExt = String(convRow?.externalContactId || '').trim();
+                    if (isWhatsAppBsuid(rawConvExt)) {
+                      return rawConvExt;
+                    }
+                    const candDigits = rawConvExt.replace(/\D/g, '');
+                    if (candDigits.length >= 7 && candDigits.length <= 15 && candDigits !== rawLidDigits) {
+                      return candDigits;
+                    }
                   }
-                }
-              } catch {}
-            }
+                } catch {}
+                return '';
+              };
 
-            // 2. Contact name lookup: only conversations active within the last 15 minutes, and only
-            //    when exactly one matches (duplicate names like 2x "Anthony" must not be guessed).
-            const pushNameLookup = String(m.pushName || '').trim();
-            if (!resolvedFromDb && !m.key.fromMe && pushNameLookup.length >= 3) {
-              try {
-                const nameMatches = await prisma.socialConversation.findMany({
-                  where: {
-                    channel: 'whatsapp',
-                    contactName: { equals: pushNameLookup, mode: 'insensitive' },
-                    lastMessageAt: { gte: new Date(Date.now() - 15 * 60 * 1000) },
-                  },
-                  orderBy: { lastMessageAt: 'desc' },
-                  select: { externalContactId: true },
-                  take: 5,
-                });
-                const realPhoneMatches = Array.from(
-                  new Set(
-                    nameMatches
-                      .map((r) => String(r.externalContactId || '').replace(/\D/g, ''))
-                      .filter((d) => d.length >= 7 && d.length <= 13 && d !== rawLidDigits)
-                  )
-                );
-                if (realPhoneMatches.length === 1) {
-                  resolvedFromDb = realPhoneMatches[0];
-                }
-              } catch {}
-            }
-
-            if (resolvedFromDb) {
-              phoneDigits = resolvedFromDb;
-              // NEVER write heuristic guesses into Baileys' own lid-mapping store: Baileys uses it to
-              // route OUTBOUND encryption (PN -> LID), so a wrong pair could deliver messages to the wrong person.
-              // Only keep high-confidence matches in our in-memory map for this process.
-              if (isHighConfidenceMatch) {
-                rememberLidMapping(remoteJid, resolvedFromDb);
+              // 1. Inbound text + timestamp correlation with the Meta Cloud API copy.
+              //    If QR arrives slightly ahead of the Cloud API webhook on an inbound message, wait 1500ms once and re-check.
+              resolvedFromDb = await tryFindCloudTextCorrelation();
+              if (!resolvedFromDb && !m.key.fromMe && !opts.isHistorySync && textBody.length >= 2) {
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+                resolvedFromDb = await tryFindCloudTextCorrelation();
               }
-            } else if (rawLidDigits.length >= 14) {
-              // Skip creating a ghost +7004... thread; Meta Cloud API delivers the real phone number
-              console.warn(
-                `[WhatsApp QR Bridge] Skipping unresolved @lid (${rawLidDigits}) to prevent ghost duplicate thread.`
-              );
-              return;
+              if (resolvedFromDb) {
+                isHighConfidenceMatch = true;
+              }
+
+              // 2. Contact name lookup: only conversations active within the last 15 minutes, and only
+              //    when exactly one matches (duplicate names like 2x "Anthony" must not be guessed).
+              const pushNameLookup = String(m.pushName || '').trim();
+              if (!resolvedFromDb && !m.key.fromMe && pushNameLookup.length >= 3) {
+                try {
+                  const nameMatches = await prisma.socialConversation.findMany({
+                    where: {
+                      channel: 'whatsapp',
+                      contactName: { equals: pushNameLookup, mode: 'insensitive' },
+                      lastMessageAt: { gte: new Date(Date.now() - 15 * 60 * 1000) },
+                    },
+                    orderBy: { lastMessageAt: 'desc' },
+                    select: { externalContactId: true },
+                    take: 5,
+                  });
+                  const distinctMatches = Array.from(
+                    new Set(
+                      nameMatches
+                        .map((r) => {
+                          const raw = String(r.externalContactId || '').trim();
+                          if (isWhatsAppBsuid(raw)) return raw;
+                          const d = raw.replace(/\D/g, '');
+                          return d.length >= 7 && d.length <= 13 && d !== rawLidDigits ? d : '';
+                        })
+                        .filter(Boolean)
+                    )
+                  );
+                  if (distinctMatches.length === 1) {
+                    resolvedFromDb = distinctMatches[0];
+                  }
+                } catch {}
+              }
+
+              if (resolvedFromDb) {
+                resolvedExternalContactId = resolvedFromDb;
+                if (isWhatsAppBsuid(resolvedFromDb)) {
+                  // Always remember BSUID <-> LID pair in our memory map for outbound QR/echo routing
+                  rememberLidExternalIdPair(rawLidDigits, resolvedFromDb);
+                } else if (isHighConfidenceMatch) {
+                  // NEVER write heuristic guesses into Baileys' own lid-mapping store: Baileys uses it to
+                  // route OUTBOUND encryption (PN -> LID), so a wrong pair could deliver messages to the wrong person.
+                  rememberLidMapping(remoteJid, resolvedFromDb);
+                }
+              } else if (rawLidDigits.length >= 14) {
+                const cloudCreds = resolveWhatsAppCloudCredentials();
+                if (!cloudCreds.isConfigured) {
+                  // QR-only mode: preserve the thread under `lid:<digits>` so username/hidden-phone chats still sync & reply!
+                  resolvedExternalContactId = normalizeWhatsAppLidContactId(remoteJid);
+                  rememberLidExternalIdPair(rawLidDigits, resolvedExternalContactId);
+                } else {
+                  // Skip creating a ghost +7004... thread; Meta Cloud API delivers the real phone number or BSUID
+                  console.warn(
+                    `[WhatsApp QR Bridge] Skipping unresolved @lid (${rawLidDigits}) to prevent ghost duplicate thread.`
+                  );
+                  return;
+                }
+              }
             }
           }
         }
@@ -1226,9 +1289,10 @@ export async function startWhatsAppQrConnection(
               const filename = `wa-${safeId}.${ext}`;
 
               // 1. Primary: Upload directly to Google Cloud Storage for permanent retention
+              const safeEntityExt = resolvedExternalContactId.replace(/[^a-zA-Z0-9._-]/g, '_');
               let mediaUrl: string | null = await uploadBufferToGcs(rawBuffer, {
                 entityType: 'system',
-                entityId: `wa_${phoneDigits}`,
+                entityId: `wa_${safeEntityExt}`,
                 subType: 'chat',
                 contentType: mime,
                 extension: ext,
@@ -1263,7 +1327,9 @@ export async function startWhatsAppQrConnection(
         if (!textBody && attachments.length === 0) return;
 
         const fromMe = Boolean(m.key.fromMe);
-        const displayPhone = formatDisplayPhone(phoneDigits, '66');
+        const isNonPhoneExt =
+          isWhatsAppBsuid(resolvedExternalContactId) || isWhatsAppLidId(resolvedExternalContactId);
+        const displayPhone = isNonPhoneExt ? '' : formatDisplayPhone(resolvedExternalContactId, '66');
         const pushName = !fromMe && m.pushName ? String(m.pushName).trim() : '';
 
         const {
@@ -1273,7 +1339,7 @@ export async function startWhatsAppQrConnection(
 
         if (!fromMe) {
           if (m.key?.id && m.key?.remoteJid) {
-            s.lastInboundKeys.set(phoneDigits, m.key);
+            s.lastInboundKeys.set(resolvedExternalContactId, m.key);
             if (s.lastInboundKeys.size > 400) {
               const oldest = s.lastInboundKeys.keys().next().value;
               if (oldest) s.lastInboundKeys.delete(oldest);
@@ -1281,9 +1347,9 @@ export async function startWhatsAppQrConnection(
           }
           await recordInboundSocialMessageInternal({
             channel: 'whatsapp',
-            externalContactId: phoneDigits,
-            contactName: pushName || displayPhone,
-            contactPhone: displayPhone,
+            externalContactId: resolvedExternalContactId,
+            contactName: pushName || displayPhone || resolvedExternalContactId,
+            contactPhone: displayPhone || undefined,
             text: textBody || '📷 [Sent a photo via WhatsApp]',
             attachments: attachments.length > 0 ? attachments : undefined,
             messageId: msgId ? `msg_wa_in_${msgId}` : undefined,
@@ -1294,8 +1360,8 @@ export async function startWhatsAppQrConnection(
           // Sent by Admin from WhatsApp phone app or WhatsApp Web! Sync into Omnichannel Hub too!
           await recordOutboundSocialMessageFromSystemInternal({
             channel: 'whatsapp',
-            externalContactId: phoneDigits,
-            contactPhone: displayPhone,
+            externalContactId: resolvedExternalContactId,
+            contactPhone: displayPhone || undefined,
             text: textBody || '📷 [Sent a photo via WhatsApp]',
             imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
             attachments: attachments.length > 0 ? attachments : undefined,
@@ -1623,10 +1689,12 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
 
           if (parsed.kind === 'mark_read' && parsed.phone) {
             if (s.sock && s.state.status === 'connected') {
-              const digits = String(parsed.phone).replace(/\D/g, '');
-              const lastKey = s.lastInboundKeys.get(digits);
+              const rawKey = String(parsed.phone).trim();
+              const digits = rawKey.replace(/\D/g, '');
+              const lastKey = s.lastInboundKeys.get(rawKey) || s.lastInboundKeys.get(digits);
               if (lastKey && typeof s.sock.readMessages === 'function') {
                 await s.sock.readMessages([lastKey]).catch(() => {});
+                s.lastInboundKeys.delete(rawKey);
                 s.lastInboundKeys.delete(digits);
               }
             }
@@ -1860,11 +1928,27 @@ async function executeLocalWhatsAppQrSend(params: {
   }
 
   try {
-    const e164 = formatPhoneForWhatsApp(params.phone, params.countryCode || '66');
-    if (!e164 || e164.length < 7) {
-      return { ok: false, error: 'Invalid WhatsApp phone number' };
+    const rawTarget = String(params.phone || '').trim();
+    let jid = '';
+    if (isWhatsAppLidId(rawTarget)) {
+      const lidDigits = extractWhatsAppLidDigits(rawTarget);
+      if (!lidDigits || lidDigits.length < 6) {
+        return { ok: false, error: 'Invalid WhatsApp LID' };
+      }
+      jid = `${lidDigits}@lid`;
+    } else if (isWhatsAppBsuid(rawTarget)) {
+      const mappedLid = s.externalIdToLidMap.get(rawTarget);
+      if (!mappedLid) {
+        return { ok: false, error: 'No cached WhatsApp LID for BSUID' };
+      }
+      jid = `${mappedLid}@lid`;
+    } else {
+      const e164 = formatPhoneForWhatsApp(rawTarget, params.countryCode || '66');
+      if (!e164 || e164.length < 7) {
+        return { ok: false, error: 'Invalid WhatsApp phone number' };
+      }
+      jid = `${e164}@s.whatsapp.net`;
     }
-    const jid = `${e164}@s.whatsapp.net`;
     const text = (params.text || '').trim();
     const imageAtts = (params.attachments || []).filter((a) => a.type === 'image' && a.url);
     const videoAtts = (params.attachments || []).filter((a) => a.type === 'video' && a.url);
@@ -2018,15 +2102,18 @@ export async function markWhatsAppChatReadOnDevice(phoneOrExtId?: string | null)
   if (isLiveMessagingDisabled()) return;
   try {
     if (!phoneOrExtId) return;
-    const digits = String(phoneOrExtId).replace(/\D/g, '');
-    if (digits.length < 7) return;
+    const rawKey = String(phoneOrExtId).trim();
+    const isNonPhone = isWhatsAppBsuid(rawKey) || isWhatsAppLidId(rawKey);
+    const digits = isNonPhone ? '' : rawKey.replace(/\D/g, '');
+    const lookupKey = isNonPhone ? rawKey : digits;
+    if (!lookupKey || (!isNonPhone && digits.length < 7)) return;
 
     const s = getSingleton();
     if (s.sock && s.state.status === 'connected') {
-      const lastKey = s.lastInboundKeys.get(digits);
+      const lastKey = s.lastInboundKeys.get(lookupKey);
       if (lastKey && typeof s.sock.readMessages === 'function') {
         await s.sock.readMessages([lastKey]);
-        s.lastInboundKeys.delete(digits);
+        s.lastInboundKeys.delete(lookupKey);
       }
       return;
     }
@@ -2034,7 +2121,7 @@ export async function markWhatsAppChatReadOnDevice(phoneOrExtId?: string | null)
     // If another Cloud Run instance holds the live QR socket, forward the read-receipt signal to it
     const lease = await readSocketLeaseFromDb(5000);
     if (isAnotherInstanceActivelyHoldingLease(lease)) {
-      const payload = JSON.stringify({ kind: 'mark_read', phone: digits });
+      const payload = JSON.stringify({ kind: 'mark_read', phone: lookupKey });
       await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${payload})`.catch(
         () => {}
       );

@@ -4,6 +4,21 @@ import {
   getLiveMessagingDisabledReason,
 } from '@/lib/messaging-env-guard';
 import type { SocialChannelConfig, SocialMessageAttachment } from '@/types/social-inbox';
+import {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  extractWhatsAppLidDigits,
+  normalizeWhatsAppLidContactId,
+} from '@/lib/social-helpers';
+
+export {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  extractWhatsAppLidDigits,
+  normalizeWhatsAppLidContactId,
+};
 
 const META_GRAPH_VERSION = 'v21.0';
 
@@ -313,6 +328,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
   phoneNumberId: string;
   accessToken: string;
   toPhoneE164: string;
+  toBsuid?: string;
   customerName?: string;
   text?: string;
   resolvedImageUrls?: string[];
@@ -333,12 +349,19 @@ export async function sendWhatsAppCloudApiMessage(opts: {
   }
   const phoneId = (opts.phoneNumberId || '').trim();
   const token = (opts.accessToken || '').trim();
-  const to = (opts.toPhoneE164 || '').replace(/\D/g, '');
+  const rawTarget = (opts.toBsuid || opts.toPhoneE164 || '').trim();
+  const targetIsBsuid = isWhatsAppBsuid(rawTarget);
+  const toDigits = targetIsBsuid ? '' : rawTarget.replace(/\D/g, '');
+  const recipientPayload: { recipient: string } | { to: string } | null = targetIsBsuid
+    ? { recipient: rawTarget }
+    : toDigits
+    ? { to: toDigits }
+    : null;
 
-  if (!phoneId || !token || !to) {
+  if (!phoneId || !token || !recipientPayload) {
     return {
       delivered: false,
-      error: 'Missing Phone Number ID, Access Token, or recipient phone number',
+      error: 'Missing Phone Number ID, Access Token, or recipient phone/ID',
     };
   }
 
@@ -373,7 +396,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           ...contextPayload,
           type: 'image',
           image: {
@@ -403,7 +426,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           ...contextPayload,
           type: 'text',
           text: {
@@ -432,7 +455,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'image',
           image: {
             link: imgUrl,
@@ -461,7 +484,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'video',
           video: {
             link: vid.url,
@@ -490,7 +513,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
         body: JSON.stringify({
           messaging_product: 'whatsapp',
           recipient_type: 'individual',
-          to,
+          ...recipientPayload,
           type: 'document',
           document: {
             link: doc.url,
@@ -542,7 +565,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
           body: JSON.stringify({
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
-            to,
+            ...recipientPayload,
             type: 'template',
             template: {
               name: 'tls_customer_update',

@@ -39,6 +39,7 @@ import {
   getJobRealAssignmentMetaAction,
   type JobRealAssignmentMeta,
   saveDispatchAutoSimStateAction,
+  triggerAutoAssignLiveNowAction,
 } from "@/actions/db";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -342,7 +343,10 @@ export function AdminDispatchAutoSim({
 
   const [isDbLoaded, setIsDbLoaded] = useState(false);
   const [syncStatus, setSyncStatus] = useState<"loading" | "synced" | "saving" | "error">("loading");
-  const [isAutoAssignRunning, setIsAutoAssignRunning] = useState(false);
+  const serverAutoTriggerRef = useRef<{ inFlight: boolean; lastRunAt: number }>({
+    inFlight: false,
+    lastRunAt: 0,
+  });
   const [historicalJobsForDate, setHistoricalJobsForDate] = useState<Job[]>([]);
   const [realMetaByJobId, setRealMetaByJobId] = useState<Record<string, JobRealAssignmentMeta>>({});
   const fetchedMetaIdsRef = useRef<Set<string>>(new Set());
@@ -742,6 +746,35 @@ export function AdminDispatchAutoSim({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbStateKey]);
 
+  // Single-source-of-truth Server-Side Auto-Assign trigger (never auto-commits under logged-in user's name)
+  const requestServerAutoAssign = async (force = false) => {
+    if (isLiveArchiveMode) return;
+    const now = Date.now();
+    if (serverAutoTriggerRef.current.inFlight) return;
+    if (!force && now - serverAutoTriggerRef.current.lastRunAt < 6000) return;
+
+    serverAutoTriggerRef.current.inFlight = true;
+    serverAutoTriggerRef.current.lastRunAt = now;
+    try {
+      const res = (await triggerAutoAssignLiveNowAction()) as {
+        success?: boolean;
+        newlyAssigned?: number;
+        newlyAdded?: number;
+        markedDone?: number;
+      };
+      if (res?.success && ((res.newlyAssigned ?? 0) > 0 || (res.newlyAdded ?? 0) > 0 || (res.markedDone ?? 0) > 0)) {
+        await loadFromDb();
+        import("@/lib/api")
+          .then((m) => m.api.reconcileDelta(0))
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.warn("[AutoAssignLive] Server trigger failed:", err);
+    } finally {
+      serverAutoTriggerRef.current.inFlight = false;
+    }
+  };
+
   // Auto-Assign Live (2-Way Full Live Sync):
   // 1) Auto-pull today's jobs on initial open AND new jobs created mid-day into Unassigned Queue
   // 2) Keep finished legs in place and mark them as DONE when real job status completes
@@ -754,13 +787,7 @@ export function AdminDispatchAutoSim({
     const jobById = new Map<string, Job>();
     for (const j of mergedLiveJobs) jobById.set(j.id, j);
 
-    const promotionsToCommit: Array<{
-      taskId: string;
-      jobId: string;
-      legType: "pickup" | "delivery";
-      scheduledAt: Date;
-      riderId: string;
-    }> = [];
+    let needsServerAutoAssign = false;
 
     setSimState((prev) => {
       const newTasksToAppend: SerializedSimTask[] = [];
@@ -834,20 +861,7 @@ export function AdminDispatchAutoSim({
             }
             changed = true;
           } else if (curRec?.isPreStaged && isRunnable) {
-            const schedDt = new Date(task.scheduledAtIso);
-            nextAssignments[task.taskId] = {
-              ...curRec,
-              isPreStaged: false,
-              syncedToRealJob: true,
-            };
-            promotionsToCommit.push({
-              taskId: task.taskId,
-              jobId: task.jobId,
-              legType: task.legType,
-              scheduledAt: isNaN(schedDt.getTime()) ? new Date() : schedDt,
-              riderId: curRec.simRiderId,
-            });
-            changed = true;
+            needsServerAutoAssign = true;
           }
         }
       };
@@ -994,21 +1008,15 @@ export function AdminDispatchAutoSim({
       };
     });
 
-    if (promotionsToCommit.length > 0) {
-      for (const promo of promotionsToCommit) {
-        void syncRealJobRiderAssignment(
-          { taskId: promo.taskId, jobId: promo.jobId, legType: promo.legType, scheduledAt: promo.scheduledAt },
-          promo.riderId,
-          { actorName: "Auto-Assign Live", actorRole: "system" }
-        );
-      }
+    if (needsServerAutoAssign) {
+      void requestServerAutoAssign();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDbLoaded, mergedLiveJobs, todayKey, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]);
 
-  // Auto-Assign Live: automatically start Auto-Assign whenever >= 09:50 Asia/Bangkok, at least 1 rider is online/busy, and unassigned tasks exist (including Wave 5 Not Ready pre-staging)
+  // Auto-Assign Live: trigger server-side Auto-Assign whenever >= 09:50 Asia/Bangkok, at least 1 rider is online/busy, and unassigned tasks exist
   useEffect(() => {
-    if (isLiveArchiveMode || !isDbLoaded || isAutoAssignRunning) return;
+    if (isLiveArchiveMode || !isDbLoaded) return;
     const AUTO_ASSIGN_START_MINUTES = 9 * 60 + 50; // 09:50 Asia/Bangkok
     const tryStartAutoAssign = () => {
       const hasOnlineRider = riders.some((r) => {
@@ -1026,7 +1034,7 @@ export function AdminDispatchAutoSim({
         return true;
       });
       if (hasUnassignedTask) {
-        setIsAutoAssignRunning(true);
+        void requestServerAutoAssign();
       }
     };
 
@@ -1044,7 +1052,8 @@ export function AdminDispatchAutoSim({
     tryStartAutoAssign();
   }, [
     isDbLoaded,
-    isAutoAssignRunning,
+    isLiveArchiveMode,
+    todayKey,
     riders,
     simState.riderOnlineOverrides,
     simState.simTasks,
@@ -1727,49 +1736,27 @@ export function AdminDispatchAutoSim({
     return { nextState: currentState, assignedTaskId: null };
   };
 
-  // Staggered drip timer when "Auto Assign" is running (ทยอยกระจายงานทีละใบ + Sync Rider จริงสำหรับงานพร้อมวิ่ง)
-  useEffect(() => {
-    if (!isAutoAssignRunning) return;
-
-    const timer = setInterval(() => {
-      const curState = simStateRef.current;
-      const { nextState, assignedTaskId, assignedTask, assignedRiderId, isPreStaged } =
-        assignOneNextTask(curState);
-      if (!assignedTaskId) {
-        setIsAutoAssignRunning(false);
-        return;
-      }
-      setSimState(nextState);
-      if (assignedTask && assignedRiderId && !isPreStaged) {
-        void syncRealJobRiderAssignment(
-          {
-            taskId: assignedTask.taskId,
-            jobId: assignedTask.job.id,
-            legType: assignedTask.legType,
-            scheduledAt: assignedTask.scheduledAt,
-          },
-          assignedRiderId,
-          { actorName: "Auto-Assign Live", actorRole: "system" }
-        );
-      }
-    }, 150);
-
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAutoAssignRunning, riders, shopLocations]);
-
   // Resume auto-assign for a card that was manually parked in Unassigned Queue
-  const handleResumeAutoAssignTask = (taskId: string) => {
-    setSimState((prev) => {
-      if (!prev.manualUnassignedTaskIds?.[taskId]) return prev;
-      const nextManual = { ...(prev.manualUnassignedTaskIds || {}) };
-      delete nextManual[taskId];
-      return {
-        ...prev,
-        manualUnassignedTaskIds: nextManual,
-      };
-    });
+  const handleResumeAutoAssignTask = async (taskId: string) => {
+    const cur = simStateRef.current;
+    if (!cur.manualUnassignedTaskIds?.[taskId]) return;
+    const nextManual = { ...(cur.manualUnassignedTaskIds || {}) };
+    delete nextManual[taskId];
+    const nextState: PersistedSimState = {
+      ...cur,
+      manualUnassignedTaskIds: nextManual,
+      updatedAt: new Date().toISOString(),
+    };
+    setSimState(nextState);
     toast.info("Auto-Assign resumed (ปลดล็อกงานกลับเข้าคิวอัตโนมัติแล้ว)");
+    try {
+      const serialized = JSON.stringify(nextState);
+      const res = await saveDispatchAutoSimStateAction(dbStateKey, serialized);
+      if (res.success) {
+        lastSavedJsonRef.current = serialized;
+      }
+    } catch {}
+    void requestServerAutoAssign(true);
   };
 
   // Cancel an assigned job -> return it to Unassigned, exclude cancelled rider, and clear real Job rider assignment
@@ -2077,21 +2064,6 @@ export function AdminDispatchAutoSim({
   const applyUnlockRerouteAndSync = (updated: PersistedSimState, taskId: string) => {
     const next = maybeRerouteNewlyUnlockedTask(updated, taskId);
     setSimState(next);
-    const rec = next.assignments[taskId];
-    const ser = next.simTasks.find((t) => t.taskId === taskId);
-    if (rec && ser && rec.syncedToRealJob) {
-      const schedDt = new Date(ser.scheduledAtIso);
-      void syncRealJobRiderAssignment(
-        {
-          taskId,
-          jobId: ser.jobId,
-          legType: ser.legType,
-          scheduledAt: isNaN(schedDt.getTime()) ? new Date() : schedDt,
-        },
-        rec.simRiderId,
-        { actorName: "Auto-Assign Live", actorRole: "system" }
-      );
-    }
   };
 
   const toggleTaskReady = (taskId: string) => {

@@ -8,7 +8,7 @@ import {
   recordOutboundSocialMessageFromSystemInternal,
   updateOutboundSocialMessageStatusInternal,
 } from '@/lib/social-inbox-internal';
-import { resolveWhatsAppCloudCredentials } from '@/lib/whatsapp-cloud-api';
+import { isWhatsAppBsuid, resolveWhatsAppCloudCredentials } from '@/lib/whatsapp-cloud-api';
 import { formatDisplayPhone } from '@/lib/social-helpers';
 import { SocialMessageAttachment } from '@/types/social-inbox';
 import { checkRateLimit, getRequestClientIp } from '@/lib/rate-limit';
@@ -330,13 +330,22 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          // 1B. Handle Inbound Customer Messages (`from` phone digits or `user_id` fallback)
+          // 1B. Handle Inbound Customer Messages (`from` phone digits or `from_user_id` / `user_id` BSUID fallback)
           const contacts = Array.isArray(val?.contacts) ? val.contacts : [];
           const messages = Array.isArray(val?.messages) ? val.messages : [];
 
           for (const msg of messages) {
             const fromDigits = String(msg?.from || '').replace(/\D/g, '');
-            const fromUserId = String(msg?.user_id || '').trim();
+            const rawFromUserId = String(msg?.from_user_id || msg?.user_id || '').trim();
+
+            const contactProfile =
+              contacts.find(
+                (c: any) =>
+                  (fromDigits && String(c?.wa_id || '') === fromDigits) ||
+                  (rawFromUserId && String(c?.user_id || '') === rawFromUserId)
+              ) || (!fromDigits && messages.length === 1 && contacts.length === 1 ? contacts[0] : undefined);
+
+            const fromUserId = rawFromUserId || String(contactProfile?.user_id || '').trim();
             const senderExtId = fromDigits || fromUserId;
             if (!senderExtId) continue;
 
@@ -347,14 +356,15 @@ export async function POST(req: NextRequest) {
                 ? new Date(msgTimestampSec * 1000).toISOString()
                 : undefined;
 
-            const contactProfile = contacts.find(
-              (c: any) =>
-                (fromDigits && String(c?.wa_id) === fromDigits) ||
-                (fromUserId && String(c?.user_id) === fromUserId)
-            );
             const displayPhone = fromDigits ? formatDisplayPhone(fromDigits, defaultCc) : '';
+            const rawUsername = String(contactProfile?.profile?.username || '').trim();
+            const contactHandle = rawUsername
+              ? rawUsername.startsWith('@')
+                ? rawUsername
+                : `@${rawUsername}`
+              : undefined;
             const profileName =
-              contactProfile?.profile?.name || displayPhone || senderExtId;
+              contactProfile?.profile?.name || contactHandle || undefined;
 
             const { textBody, attachments, pendingMediaJob } = extractWhatsAppCloudMessageContent(
               msg,
@@ -369,6 +379,7 @@ export async function POST(req: NextRequest) {
                 externalContactId: senderExtId,
                 contactName: profileName,
                 contactPhone: displayPhone || undefined,
+                contactHandle,
                 text: textBody,
                 attachments: attachments.length > 0 ? attachments : undefined,
                 pendingMediaJob,
@@ -386,11 +397,22 @@ export async function POST(req: NextRequest) {
           }
 
           // 1C. Handle Meta Cloud API Coexistence Outbound Echoes (`smb_message_echoes` -> `val.message_echoes`)
-          // Uses `to` phone digits when available and supports `to_user_id` when phone number is omitted.
+          // Uses `to` phone digits when available and supports `to_user_id` / `recipient` / `user_id` when phone number is omitted.
           const messageEchoes = Array.isArray(val?.message_echoes) ? val.message_echoes : [];
           for (const echo of messageEchoes) {
             const toDigits = String(echo?.to || '').replace(/\D/g, '');
-            const toUserId = String(echo?.to_user_id || '').trim();
+            const rawToUserId = String(
+              echo?.to_user_id || echo?.recipient || echo?.user_id || ''
+            ).trim();
+
+            const contactProfile =
+              contacts.find(
+                (c: any) =>
+                  (toDigits && String(c?.wa_id || '') === toDigits) ||
+                  (rawToUserId && String(c?.user_id || '') === rawToUserId)
+              ) || (!toDigits && messageEchoes.length === 1 && contacts.length === 1 ? contacts[0] : undefined);
+
+            const toUserId = rawToUserId || String(contactProfile?.user_id || '').trim();
             const recipientExtId = toDigits || toUserId;
             if (!recipientExtId) continue;
 
@@ -401,13 +423,14 @@ export async function POST(req: NextRequest) {
                 ? new Date(echoTimestampSec * 1000).toISOString()
                 : undefined;
 
-            const contactProfile = contacts.find(
-              (c: any) =>
-                (toDigits && String(c?.wa_id) === toDigits) ||
-                (toUserId && String(c?.user_id) === toUserId)
-            );
             const displayPhone = toDigits ? formatDisplayPhone(toDigits, defaultCc) : undefined;
-            const contactName = contactProfile?.profile?.name || undefined;
+            const rawUsername = String(contactProfile?.profile?.username || '').trim();
+            const contactHandle = rawUsername
+              ? rawUsername.startsWith('@')
+                ? rawUsername
+                : `@${rawUsername}`
+              : undefined;
+            const contactName = contactProfile?.profile?.name || contactHandle || undefined;
 
             const { textBody, attachments, pendingMediaJob } = extractWhatsAppCloudMessageContent(
               echo,
@@ -421,6 +444,7 @@ export async function POST(req: NextRequest) {
                 externalContactId: recipientExtId,
                 contactName,
                 contactPhone: displayPhone,
+                contactHandle,
                 text: textBody,
                 attachments: attachments.length > 0 ? attachments : undefined,
                 pendingMediaJob,
@@ -442,12 +466,15 @@ export async function POST(req: NextRequest) {
           for (const chunk of historyChunks) {
             const threads = Array.isArray(chunk?.threads) ? chunk.threads : [];
             for (const thread of threads) {
-              const threadDigits = String(thread?.id || '').replace(/\D/g, '');
-              const threadExtId = threadDigits || String(thread?.id || '').trim();
+              const rawThreadId = String(thread?.id || '').trim();
+              const threadIsBsuid = isWhatsAppBsuid(rawThreadId);
+              const threadDigits = threadIsBsuid ? '' : rawThreadId.replace(/\D/g, '');
+              const threadExtId = threadIsBsuid ? rawThreadId : threadDigits || rawThreadId;
               if (!threadExtId) continue;
-              const threadDisplayPhone = threadDigits
-                ? formatDisplayPhone(threadDigits, defaultCc)
-                : undefined;
+              const threadDisplayPhone =
+                !threadIsBsuid && threadDigits
+                  ? formatDisplayPhone(threadDigits, defaultCc)
+                  : undefined;
               const histMsgs = Array.isArray(thread?.messages) ? thread.messages : [];
               for (const hMsg of histMsgs) {
                 const wamid = String(hMsg?.id || '').trim() || undefined;
@@ -457,9 +484,11 @@ export async function POST(req: NextRequest) {
                     ? new Date(tsSec * 1000).toISOString()
                     : undefined;
                 const fromDigits = String(hMsg?.from || '').replace(/\D/g, '');
+                const hFromUserId = String(hMsg?.from_user_id || hMsg?.user_id || '').trim();
                 const isFromBusiness = Boolean(
                   (businessDisplayDigits && fromDigits === businessDisplayDigits) ||
-                    (fromDigits && threadDigits && fromDigits !== threadDigits)
+                    (fromDigits && threadDigits && fromDigits !== threadDigits) ||
+                    (threadIsBsuid && hFromUserId && hFromUserId !== threadExtId)
                 );
 
                 const { textBody, attachments, pendingMediaJob } =

@@ -235,10 +235,46 @@ async function commitRealJobRiderOnServer(
 ): Promise<boolean> {
   if (!job?.id || !riderId || String(job.id).startsWith("SIM-")) return false;
   try {
+    const freshJob = await prisma.job.findUnique({
+      where: { id: job.id },
+      select: {
+        id: true,
+        type: true,
+        status: true,
+        pickupRiderId: true,
+        deliveryRiderId: true,
+        riderId: true,
+        legsJson: true,
+      },
+    });
+    if (!freshJob) return false;
+
+    const existingRiderId = getRealRiderIdForLeg(freshJob, legType);
+    if (existingRiderId === riderId) {
+      job.status = freshJob.status;
+      job.legsJson = freshJob.legsJson;
+      if (legType === "pickup") {
+        job.pickupRiderId = freshJob.pickupRiderId;
+      } else {
+        job.deliveryRiderId = freshJob.deliveryRiderId;
+      }
+      return true;
+    }
+    if (existingRiderId && existingRiderId !== riderId) {
+      job.status = freshJob.status;
+      job.legsJson = freshJob.legsJson;
+      if (legType === "pickup") {
+        job.pickupRiderId = freshJob.pickupRiderId;
+      } else {
+        job.deliveryRiderId = freshJob.deliveryRiderId;
+      }
+      return false;
+    }
+
     let parsedLegs: any = {};
-    if (job.legsJson) {
+    if (freshJob.legsJson) {
       try {
-        parsedLegs = JSON.parse(job.legsJson);
+        parsedLegs = JSON.parse(freshJob.legsJson);
       } catch {}
     }
     const schedIso = scheduledAtIso || new Date().toISOString();
@@ -270,9 +306,9 @@ async function commitRealJobRiderOnServer(
       legsJson: updatedLegsJson,
       ...(legType === "pickup" ? { pickupRiderId: riderId } : { deliveryRiderId: riderId }),
     };
-    if (legType === "pickup" && (job.status === "pending" || job.status === "tba")) {
+    if (legType === "pickup" && (freshJob.status === "pending" || freshJob.status === "tba")) {
       updateData.status = "pickup";
-    } else if (job.status === "tba") {
+    } else if (freshJob.status === "tba") {
       updateData.status = "pending";
     }
     await prisma.job.update({

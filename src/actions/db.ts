@@ -14468,6 +14468,20 @@ export async function saveDispatchAutoSimStateAction(dateKey: string, stateJson:
   }
 }
 
+export async function triggerAutoAssignLiveNowAction() {
+  try {
+    const authUser = await assertServerActionAuthorized({ requireWrite: true });
+    if ((authUser.role || "").toLowerCase() === "rider" && !hasAutoAssignLiveAccess(authUser)) {
+      throw new Error("403 Forbidden: Riders are not permitted to run Auto-Assign Live.");
+    }
+    const { runAutoAssignLiveOnServer } = await import("@/lib/auto-assign-live-runner");
+    return await runAutoAssignLiveOnServer();
+  } catch (err: any) {
+    console.error("[triggerAutoAssignLiveNowAction] Error:", err);
+    return { success: false, error: err?.message || "Failed to run Auto-Assign Live" };
+  }
+}
+
 export interface JobRealAssignmentMeta {
   jobId: string;
   createdAtIso: string;

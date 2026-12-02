@@ -87,6 +87,10 @@ import {
   type WhatsAppQrState,
 } from '@/lib/whatsapp-qr-manager';
 import {
+  isWhatsAppBsuid,
+  isWhatsAppLidId,
+  isWhatsAppNonPhoneId,
+  normalizeWhatsAppLidContactId,
   resolveWhatsAppCloudCredentials,
   verifyWhatsAppCloudConnection,
   sendWhatsAppCloudApiMessage,
@@ -1332,20 +1336,28 @@ export async function createWhatsAppChatAction(input: {
     });
 
     const countryCode = input.countryCode || '66';
-    const e164Phone = formatPhoneForWhatsApp(input.phone, countryCode);
+    const rawPhoneOrId = (input.phone || '').trim();
+    const targetIsBsuid = isWhatsAppBsuid(rawPhoneOrId);
+    const targetIsLid = isWhatsAppLidId(rawPhoneOrId);
+    const targetIsNonPhone = targetIsBsuid || targetIsLid;
+    const e164Phone = targetIsBsuid
+      ? rawPhoneOrId
+      : targetIsLid
+      ? normalizeWhatsAppLidContactId(rawPhoneOrId)
+      : formatPhoneForWhatsApp(rawPhoneOrId, countryCode);
 
-    if (!e164Phone || e164Phone.length < 7) {
+    if (!e164Phone || (!targetIsNonPhone && e164Phone.length < 7)) {
       return {
         success: false,
-        error: 'Please enter a valid phone number for WhatsApp.',
+        error: 'Please enter a valid phone number or WhatsApp ID.',
       };
     }
 
-    const displayPhone = formatDisplayPhone(e164Phone, countryCode);
+    const displayPhone = targetIsNonPhone ? '' : formatDisplayPhone(e164Phone, countryCode);
     const config = await loadSocialChannelConfig();
 
     // Check if phone matches an existing CRM customer
-    const phoneKey = normalizePhoneKey(e164Phone);
+    const phoneKey = targetIsNonPhone ? '' : normalizePhoneKey(e164Phone);
     const allCustomers = await prisma.customer.findMany({
       select: {
         id: true,
@@ -1360,10 +1372,12 @@ export async function createWhatsAppChatAction(input: {
 
     let matchedCustomer = input.customerId
       ? allCustomers.find((c) => c.id === input.customerId)
-      : allCustomers.find((c) => normalizePhoneKey(c.phone) === phoneKey);
+      : phoneKey
+      ? allCustomers.find((c) => normalizePhoneKey(c.phone) === phoneKey)
+      : undefined;
 
     // Optionally create a new CRM customer if requested and not found
-    if (!matchedCustomer && input.createCrmCustomerIfNew && input.contactName?.trim()) {
+    if (!matchedCustomer && !targetIsNonPhone && input.createCrmCustomerIfNew && input.contactName?.trim()) {
       const localPhone = e164Phone.startsWith('66') ? `0${e164Phone.slice(2)}` : `+${e164Phone}`;
       const createdCust = await prisma.customer.create({
         data: {
@@ -1389,13 +1403,13 @@ export async function createWhatsAppChatAction(input: {
       input.contactName?.trim() ||
       matchedCustomer?.name ||
       displayPhone ||
-      `WhatsApp +${e164Phone}`;
+      (targetIsNonPhone ? e164Phone : `WhatsApp +${e164Phone}`);
 
-    // Check if a WhatsApp conversation already exists for this phone or customer
+    // Check if a WhatsApp conversation already exists for this phone/ID or customer
     const existingConv = await findSocialConversationForContact({
       channel: 'whatsapp',
       externalContactId: e164Phone,
-      contactPhone: displayPhone,
+      contactPhone: displayPhone || undefined,
       customerId: matchedCustomer?.id,
     });
 
@@ -1406,8 +1420,10 @@ export async function createWhatsAppChatAction(input: {
         ...existingConv,
         externalContactId: e164Phone,
         contactName: resolvedName || existingConv.contactName,
-        contactPhone: displayPhone,
-        contactHandle: `+${e164Phone}`,
+        contactPhone: displayPhone || existingConv.contactPhone,
+        contactHandle: targetIsNonPhone
+          ? existingConv.contactHandle || e164Phone
+          : `+${e164Phone}`,
         customerId: matchedCustomer?.id || existingConv.customerId || null,
         customerName: matchedCustomer?.name || existingConv.customerName || null,
         customerMemberId:
@@ -1424,7 +1440,7 @@ export async function createWhatsAppChatAction(input: {
         externalContactId: e164Phone,
         contactName: resolvedName,
         contactPhone: displayPhone,
-        contactHandle: `+${e164Phone}`,
+        contactHandle: targetIsNonPhone ? e164Phone : `+${e164Phone}`,
         customerId: matchedCustomer?.id || null,
         customerName: matchedCustomer?.name || null,
         customerMemberId: matchedCustomer?.memberId || null,
@@ -1478,11 +1494,12 @@ export async function createWhatsAppChatAction(input: {
       }
 
       // Priority 2: Automatic fallback to Official Meta WhatsApp Business Cloud API if QR is unlinked or failed
-      if (status !== 'delivered' && !qrUncertain && waCreds.isConfigured) {
+      if (status !== 'delivered' && !qrUncertain && !targetIsLid && waCreds.isConfigured) {
         const cloudSend = await sendWhatsAppCloudApiMessage({
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
           toPhoneE164: e164Phone,
+          toBsuid: targetIsBsuid ? e164Phone : undefined,
           customerName: conversation.customerName || conversation.contactName,
           text: msgText,
         });
@@ -1866,9 +1883,12 @@ export async function sendSocialMessageAction(input: {
     }
     // 2. WhatsApp Live Delivery (Cloud API, Self-Hosted/QR Gateway API, or Live Web/App Bridge)
     else if (conv.channel === 'whatsapp') {
-      const targetPhone = conv.externalContactId || conv.contactPhone || '';
+      const targetRaw = (conv.externalContactId || conv.contactPhone || '').trim();
+      const targetIsBsuid = isWhatsAppBsuid(targetRaw);
+      const targetIsLid = isWhatsAppLidId(targetRaw);
+      const targetIsNonPhone = isWhatsAppNonPhoneId(targetRaw);
       const cc = config.whatsapp.defaultCountryCode || '66';
-      const e164 = formatPhoneForWhatsApp(targetPhone, cc);
+      const e164 = targetIsNonPhone ? targetRaw : formatPhoneForWhatsApp(targetRaw, cc);
       const waBody =
         resolvedImageUrls.length > 0 && outboundTextWithQuote
           ? `${outboundTextWithQuote}\n\n📷 Photo: ${resolvedImageUrls.join('\n')}`
@@ -1876,15 +1896,17 @@ export async function sendSocialMessageAction(input: {
           ? `📷 Photo: ${resolvedImageUrls.join('\n')}`
           : outboundTextWithQuote;
 
-      whatsappUrl = buildWhatsAppUrl(targetPhone, waBody, cc);
-      whatsappWebUrl = buildWhatsAppWebUrl(targetPhone, waBody, cc);
-      whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetPhone, waBody, cc);
+      if (!targetIsNonPhone) {
+        whatsappUrl = buildWhatsAppUrl(targetRaw, waBody, cc);
+        whatsappWebUrl = buildWhatsAppWebUrl(targetRaw, waBody, cc);
+        whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetRaw, waBody, cc);
+      }
 
       // Priority 1: Built-in Direct WhatsApp QR Link (Linked Devices — 100% synced onto WhatsApp Web & Mobile App!)
       let waQrSendUncertain = false;
       if (hasQrLinked) {
         const qrRes = await sendDirectWhatsAppQrMessage({
-          phone: targetPhone,
+          phone: targetRaw,
           countryCode: cc,
           text: outboundTextWithQuote,
           attachments,
@@ -1899,15 +1921,15 @@ export async function sendSocialMessageAction(input: {
           if (qrRes.uncertain) {
             // QR holder claimed it and may already have delivered it — never resend via Cloud API (duplicate risk)
             waQrSendUncertain = true;
-          } else if (!waCreds.isConfigured) {
-            // No Cloud API to fall back to: surface the failure instead of leaving the bubble as "sent"
+          } else if (targetIsLid || !waCreds.isConfigured) {
+            // @lid cannot fall back to Cloud API (or Cloud API is unconfigured): surface failure instead of leaving "sent"
             status = 'failed';
           }
         }
       }
 
       // Priority 2: Official Meta WhatsApp Business Cloud API (Primary when QR is unlinked, or instant automatic fallback if QR send failed)
-      if (status !== 'delivered' && !waQrSendUncertain && waCreds.isConfigured) {
+      if (status !== 'delivered' && !waQrSendUncertain && !targetIsLid && waCreds.isConfigured) {
         deliveryMethod = 'whatsapp_cloud_api';
         const targetReplyMsg = input.replyTo?.messageId
           ? await prisma.socialMessage.findUnique({
@@ -1923,6 +1945,7 @@ export async function sendSocialMessageAction(input: {
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
           toPhoneE164: e164,
+          toBsuid: targetIsBsuid ? targetRaw : undefined,
           customerName: conv.customerName || conv.contactName,
           text: replyWamid ? text : outboundTextWithQuote,
           resolvedImageUrls,
@@ -2049,6 +2072,14 @@ export async function sendSocialMessageAction(input: {
     // 5. Gmail / Email Live Delivery via SMTP
     else if (conv.channel === 'email') {
       deliveryMethod = 'gmail_smtp';
+      const targetEmail = (conv.externalContactId || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        return {
+          success: false,
+          error:
+            'รายการ Booking นี้ไม่มีอีเมลลูกค้า กรุณาติดต่อลูกค้าทาง WhatsApp หรือโทรศัพท์แทน',
+        };
+      }
       const customSubj = (input.emailSubject || '').trim();
       const rawLastSubj = (conv.lastMessageText || '').match(/^📧\s+([^\n]+)/)?.[1]?.trim();
       const replySubject = customSubj

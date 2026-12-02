@@ -78,6 +78,7 @@ import {
   buildWhatsAppProtocolUrl,
   normalizePhoneKey,
   getChannelColorClasses,
+  isWhatsAppNonPhoneId,
 } from '@/lib/social-helpers';
 import {
   getSocialInboxFastAction,
@@ -564,6 +565,10 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   // Launch WhatsApp in Docked Companion Popup Window, Native App, or Web Tab
   const openWhatsAppBridgeWindow = useCallback(
     (phone: string, text?: string, preferredMode?: 'companion_popup' | 'native_app' | 'web_tab') => {
+      if (isWhatsAppNonPhoneId(phone)) {
+        toast.info('ลูกค้ารายนี้ใช้ WhatsApp ID (ซ่อนเบอร์โทร) กรุณาส่งข้อความผ่านช่องแชทนี้โดยตรง');
+        return;
+      }
       const mode = preferredMode || config?.whatsapp?.launchTarget || 'companion_popup';
       const cc = config?.whatsapp?.defaultCountryCode || '66';
 
@@ -1603,7 +1608,11 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           ? customerIndex.byLineId.get(conv.externalContactId.trim())
           : null) ||
         (() => {
-          const pk = normalizePhoneKey(conv.contactPhone || conv.externalContactId);
+          const phoneSource =
+            conv.channel === 'whatsapp' && isWhatsAppNonPhoneId(conv.externalContactId)
+              ? conv.contactPhone
+              : conv.contactPhone || conv.externalContactId;
+          const pk = normalizePhoneKey(phoneSource);
           return pk.length >= 8 ? customerIndex.byPhone.get(pk) : null;
         })();
       const isRawPhoneName = /^[+\d][\d\s-]{5,}$/.test((conv.contactName || '').trim());
@@ -1783,9 +1792,12 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       const byLineId = customerIndex.byLineId.get(activeConversation.externalContactId.trim());
       if (byLineId) return byLineId;
     }
-    const pk = normalizePhoneKey(
-      activeConversation.contactPhone || activeConversation.externalContactId
-    );
+    const activePhoneSource =
+      activeConversation.channel === 'whatsapp' &&
+      isWhatsAppNonPhoneId(activeConversation.externalContactId)
+        ? activeConversation.contactPhone
+        : activeConversation.contactPhone || activeConversation.externalContactId;
+    const pk = normalizePhoneKey(activePhoneSource);
     if (pk.length >= 8) {
       const byPhone = customerIndex.byPhone.get(pk);
       if (byPhone) return byPhone;
@@ -2004,7 +2016,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     const resolvedPhone =
       getDisplayPhone(linkedCustomer?.phone) ||
       getDisplayPhone(activeConversation?.contactPhone) ||
-      (activeConversation?.channel === 'whatsapp'
+      (activeConversation?.channel === 'whatsapp' &&
+      !isWhatsAppNonPhoneId(activeConversation.externalContactId)
         ? getDisplayPhone(`+${activeConversation.externalContactId}`)
         : '');
     const contactChannel: 'line' | 'whatsapp' | null =
@@ -2818,6 +2831,16 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   ) => {
     if (!activeConversation) return;
 
+    if (
+      activeConversation.channel === 'email' &&
+      !String(activeConversation.externalContactId || '').includes('@')
+    ) {
+      toast.error(
+        'รายการ Booking นี้ไม่มีอีเมลลูกค้า กรุณาติดต่อลูกค้าทาง WhatsApp หรือโทรศัพท์แทน'
+      );
+      return;
+    }
+
     const allAttachments: SocialMessageAttachment[] = [...stagedAttachments];
     if (attachmentUrl.trim()) {
       allAttachments.push({ type: 'image', url: attachmentUrl.trim(), name: 'Image Link' });
@@ -2840,6 +2863,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     // Open WhatsApp window synchronously BEFORE async server call so browser popup blocker never blocks it
     if (
       activeConversation.channel === 'whatsapp' &&
+      !isWhatsAppNonPhoneId(activeConversation.externalContactId) &&
       (forceWhatsAppTarget || (!hasDirectWaApi && openWaWebOnSend))
     ) {
       openWhatsAppBridgeWindow(
@@ -3793,7 +3817,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                         const headerPhone =
                           getDisplayPhone(activeConversation.contactPhone) ||
                           getDisplayPhone(linkedCustomer?.phone) ||
-                          (activeConversation.channel === 'whatsapp'
+                          (activeConversation.channel === 'whatsapp' &&
+                          !isWhatsAppNonPhoneId(activeConversation.externalContactId)
                             ? getDisplayPhone(`+${activeConversation.externalContactId}`)
                             : '');
                         if (!headerPhone) return null;
@@ -3813,6 +3838,29 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                           </button>
                         );
                       })()}
+                      {activeConversation.channel === 'whatsapp' &&
+                        isWhatsAppNonPhoneId(activeConversation.externalContactId) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const copyVal =
+                                activeConversation.contactHandle?.startsWith('@')
+                                  ? activeConversation.contactHandle
+                                  : activeConversation.externalContactId;
+                              navigator.clipboard.writeText(copyVal);
+                              toast.success(`Copied ${copyVal}`);
+                            }}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100 cursor-pointer shrink-0"
+                            title="WhatsApp Username / ID (ซ่อนเบอร์โทร) — คลิกเพื่อคัดลอก"
+                          >
+                            <span>
+                              {activeConversation.contactHandle?.startsWith('@')
+                                ? activeConversation.contactHandle
+                                : `WA ID: ${activeConversation.externalContactId.slice(0, 14)}…`}
+                            </span>
+                            <Copy size={9} />
+                          </button>
+                        )}
                       {activeConversation.channel === 'line' && (
                         <button
                           type="button"
@@ -4255,6 +4303,66 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
 
               {/* Unified Full-Width Modern Message Composer Card */}
               <div className="p-2.5 bg-white border-t border-slate-200/90 space-y-1.5 shrink-0">
+                {activeConversation.channel === 'email' &&
+                !String(activeConversation.externalContactId || '').includes('@') ? (
+                  (() => {
+                    const bookingPhoneRaw =
+                      activeConversation.contactPhone ||
+                      (activeConversation.externalContactId?.startsWith('booking:')
+                        ? activeConversation.externalContactId.slice('booking:'.length)
+                        : '');
+                    const bookingPhoneDigits = String(bookingPhoneRaw || '').replace(/\D/g, '');
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs">
+                        <div className="text-amber-900 font-semibold">
+                          📋 อีเมลแจ้ง Booking นี้ไม่มีที่อยู่อีเมลของลูกค้า — ไม่สามารถตอบกลับทางอีเมลได้
+                          {bookingPhoneRaw ? ` (เบอร์ลูกค้า: ${bookingPhoneRaw})` : ''}
+                        </div>
+                        {bookingPhoneDigits.length >= 7 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={creatingWaChat}
+                            onClick={async () => {
+                              try {
+                                setCreatingWaChat(true);
+                                const cleanName = (activeConversation.contactName || '')
+                                  .replace(/^📋\s*/, '')
+                                  .trim();
+                                const res = await createWhatsAppChatAction({
+                                  phone: bookingPhoneRaw,
+                                  countryCode: config?.whatsapp?.defaultCountryCode || '66',
+                                  contactName: cleanName || undefined,
+                                  customerId: linkedCustomer?.id || activeConversation.customerId || null,
+                                });
+                                if (res.success && res.conversation) {
+                                  if (res.conversations) setConversations(res.conversations);
+                                  if (res.messages) setMessages(res.messages);
+                                  setSelectedConvId(res.conversation.id);
+                                  setChannelFilter('all');
+                                  toast.success(
+                                    `เปิดห้องแชท WhatsApp ของ ${res.conversation.contactName} แล้ว`
+                                  );
+                                } else {
+                                  toast.error(res.error || 'ไม่สามารถเปิดแชท WhatsApp ได้');
+                                }
+                              } catch (err: any) {
+                                toast.error(err?.message || 'เปิดแชท WhatsApp ไม่สำเร็จ');
+                              } finally {
+                                setCreatingWaChat(false);
+                              }
+                            }}
+                            className="h-7 px-3 bg-[#25D366] hover:bg-[#1ebe5d] text-slate-950 font-bold text-xs rounded-lg gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <MessageCircle size={13} />
+                            <span>เปิดแชท WhatsApp ลูกค้า</span>
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <>
                 {activeConversation.channel === 'email' && (
                   <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-xl bg-rose-50/70 border border-rose-200/80 text-xs">
                     <span className="font-bold text-rose-800 shrink-0">
@@ -4444,6 +4552,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                       </span>
 
                       {activeConversation.channel === 'whatsapp' &&
+                        !isWhatsAppNonPhoneId(activeConversation.externalContactId) &&
                         waQrState?.status !== 'connected' &&
                         !(
                           config?.whatsapp?.mode === 'cloud_api' &&
@@ -4485,6 +4594,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -5654,7 +5765,8 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         initialName={activeConversation?.contactName || ''}
         initialPhone={
           getDisplayPhone(activeConversation?.contactPhone) ||
-          (activeConversation?.channel === 'whatsapp'
+          (activeConversation?.channel === 'whatsapp' &&
+          !isWhatsAppNonPhoneId(activeConversation.externalContactId)
             ? getDisplayPhone(`+${activeConversation.externalContactId}`)
             : '')
         }
