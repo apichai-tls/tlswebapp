@@ -147,7 +147,7 @@ interface PersistedSimState {
 const DEFAULT_SETTINGS: SimSettings = {
   maxRadiusKm: 6,
   maxActiveStops: 10,
-  maxDailyJobs: 40,
+  maxDailyJobs: 60,
   shiftEndHour: null,
   respectStrictTimeWindows: true,
   ignoreNonMeetupTimeWindows: false,
@@ -2695,6 +2695,9 @@ export function AdminDispatchAutoSim({
                 <option value={30}>30 jobs/day (งาน/วัน)</option>
                 <option value={35}>35 jobs/day (งาน/วัน)</option>
                 <option value={40}>40 jobs/day (งาน/วัน)</option>
+                <option value={45}>45 jobs/day (งาน/วัน)</option>
+                <option value={50}>50 jobs/day (งาน/วัน)</option>
+                <option value={60}>60 jobs/day (งาน/วัน)</option>
               </select>
             </div>
 

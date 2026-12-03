@@ -1379,14 +1379,41 @@ export async function createWhatsAppChatAction(input: {
     // Optionally create a new CRM customer if requested and not found
     if (!matchedCustomer && !targetIsNonPhone && input.createCrmCustomerIfNew && input.contactName?.trim()) {
       const localPhone = e164Phone.startsWith('66') ? `0${e164Phone.slice(2)}` : `+${e164Phone}`;
+      const { primeCustomerCache, invalidateDbCache } = await import('@/lib/db-cache');
       const createdCust = await prisma.customer.create({
         data: {
-          name: input.contactName.trim(),
+          name: input.contactName.trim().toUpperCase(),
           phone: localPhone,
+          isWhatsapp: true,
+          whatsappId: localPhone,
+          isNew: true,
+          sourceSystem: 'social_inbox',
           branchId: input.branchId || authUser.branchId || 'ONLINE',
           brand: 'that_laundry_shop',
         },
       });
+      try {
+        primeCustomerCache(createdCust);
+        invalidateDbCache('customers');
+      } catch {}
+      await prisma.activityLog
+        .create({
+          data: {
+            entityType: 'customer',
+            entityId: createdCust.id,
+            action: 'create',
+            userId: authUser.id,
+            userName: authUser.name || authUser.email,
+            details: JSON.stringify({
+              name: createdCust.name,
+              phone: createdCust.phone,
+              branchId: createdCust.branchId,
+              sourceSystem: 'social_inbox',
+              trigger: 'whatsapp_direct_chat',
+            }),
+          },
+        })
+        .catch(() => {});
       matchedCustomer = {
         id: createdCust.id,
         name: createdCust.name,

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { resolveRequestUser } from '@/lib/server-auth';
+import { invalidateDbCache } from '@/lib/db-cache';
 import {
   ensureDailyRiderOfflineReset,
   getRiderGpsTimestampsMap,
@@ -40,19 +41,57 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: 'Forbidden: Cannot update another rider location' }, { status: 403 });
     }
 
-    if (typeof lat === 'number' && typeof lng === 'number') {
+    const existingRider = await prisma.rider.findUnique({
+      where: { id: riderId },
+      select: { id: true, status: true, isActive: true },
+    });
+    if (!existingRider) {
+      return NextResponse.json({ error: 'Rider not found' }, { status: 404 });
+    }
+    if (existingRider.isActive === false) {
+      return NextResponse.json({ error: 'Forbidden: Rider account is inactive' }, { status: 403 });
+    }
+
+    const hasCoords = typeof lat === 'number' && typeof lng === 'number';
+    const shouldEnsureOnline =
+      body.ensureOnline !== false &&
+      existingRider.status === 'offline' &&
+      (hasCoords || Boolean(heartbeat));
+
+    const updateData: Record<string, any> = {};
+    if (hasCoords) {
+      updateData.currentLat = lat;
+      updateData.currentLng = lng;
+    }
+    if (shouldEnsureOnline) {
+      updateData.status = 'online';
+    }
+
+    if (Object.keys(updateData).length > 0) {
       await prisma.rider.update({
         where: { id: riderId },
-        data: {
-          currentLat: lat,
-          currentLng: lng,
-        },
+        data: updateData,
       });
     }
+
     const gpsUpdatedAt = await recordRiderGpsTimestamp(riderId);
     riderLocationCache = null;
 
-    return NextResponse.json({ ok: true, gpsUpdatedAt });
+    if (shouldEnsureOnline) {
+      invalidateDbCache('riders');
+      console.log(
+        `[rider-location] Restored rider ${riderId} status offline -> online on active ${hasCoords ? 'GPS' : 'heartbeat'}`
+      );
+      import('@/lib/auto-assign-live-runner')
+        .then(({ triggerAutoAssignLiveBackground }) => triggerAutoAssignLiveBackground())
+        .catch(() => {});
+    }
+
+    return NextResponse.json({
+      ok: true,
+      gpsUpdatedAt,
+      status: shouldEnsureOnline ? 'online' : existingRider.status,
+    });
   } catch (err) {
     console.error('[rider-location] Failed to update GPS:', err);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

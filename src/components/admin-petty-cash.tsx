@@ -39,6 +39,7 @@ import {
   Layers,
   ArrowRight,
   X,
+  Lock,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -90,7 +91,7 @@ interface PettyCashTx {
   paymentMethod?: string | null;
   receiptUrls: string[];
   slipUrls: string[];
-  status: "PENDING" | "APPROVED" | "REJECTED" | "VOID";
+  status: "PENDING" | "REVIEWED" | "APPROVED" | "REJECTED" | "VOID";
   replenishmentReportId?: string | null;
   transactionDate: string | Date;
   createdById?: string | null;
@@ -1067,6 +1068,16 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     nextUrls: string[]
   ) => {
     if (!previewTx) return;
+    if (!canEditTx(previewTx)) {
+      toast.error(
+        previewTx.replenishmentReportId
+          ? "รายการนี้ได้ทำเบิกไปแล้ว ไม่สามารถแก้ไขไฟล์แนบได้"
+          : previewTx.status === "VOID"
+            ? "รายการที่ยกเลิก (VOID) แล้วไม่สามารถแก้ไขไฟล์แนบได้"
+            : "คุณไม่มีสิทธิ์แก้ไขไฟล์แนบของรายการนี้"
+      );
+      return;
+    }
     const payload =
       subType === "receipts"
         ? { receiptUrls: nextUrls, slipUrls: previewTx.slipUrls || [] }
@@ -1145,6 +1156,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
       // 2. Attachment Preview Modal (for existing transactions)
       if (previewTx) {
+        if (!canEditTx(previewTx)) return;
         e.preventDefault();
         if (previewPasteTarget === "slips") {
           handleUploadFiles(
@@ -1221,6 +1233,24 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     }
   };
 
+  const getDefaultPettyCashBranchId = (
+    holderId?: string | null,
+    holderName?: string | null,
+    fallbackBranchId?: string | null
+  ): string => {
+    const lowerName = (holderName || "").trim().toLowerCase();
+    if (
+      holderId === "6448f2cb-2c11-46c8-99e7-559f8c52f782" ||
+      holderId === "d1982383-7eeb-478c-9e0c-dc76c1536de2" ||
+      lowerName.includes("arthid") ||
+      lowerName.includes("artid") ||
+      lowerName.includes("titinan")
+    ) {
+      return "shop-head";
+    }
+    return fallbackBranchId || (branchFilter !== "ALL" ? branchFilter : "HQ");
+  };
+
   // Open Create Modal — Sender/Holder defaults to logged-in user, or presetRecipient when TOPUP
   const handleOpenCreateModal = (
     mode: "EXPENSE" | "TOPUP" | "TRANSFER" | "RETURN",
@@ -1235,9 +1265,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     const fixedHolderId = (mode === "TOPUP" && presetRecipient?.id) ? presetRecipient.id : (currentUser?.id || "");
     const fixedHolderName = (mode === "TOPUP" && presetRecipient?.name) ? presetRecipient.name : (currentUser?.name || currentUser?.email || "Current User");
     const fixedBranchId =
-      (mode === "TOPUP" && presetRecipient?.branchId)
-        ? presetRecipient.branchId
-        : (currentUser?.branchId || (branchFilter !== "ALL" ? branchFilter : "HQ"));
+      mode === "TOPUP" && presetRecipient
+        ? getDefaultPettyCashBranchId(presetRecipient.id, presetRecipient.name, presetRecipient.branchId)
+        : getDefaultPettyCashBranchId(fixedHolderId, fixedHolderName, currentUser?.branchId);
 
     setFormHolderId(fixedHolderId);
     setFormHolderName(fixedHolderName);
@@ -1315,10 +1345,46 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     };
   });
 
+  const isTxOwner = useCallback(
+    (tx: PettyCashTx | null | undefined): boolean => {
+      if (!tx || !currentUser?.id) return false;
+      return tx.createdById === currentUser.id || tx.holderId === currentUser.id;
+    },
+    [currentUser?.id]
+  );
+
+  const canEditTx = useCallback(
+    (tx: PettyCashTx | null | undefined): boolean => {
+      if (!tx) return false;
+      if (tx.replenishmentReportId) return false;
+      if (tx.status === "VOID") return false;
+      return canApproveOrTopUp || isTxOwner(tx);
+    },
+    [canApproveOrTopUp, isTxOwner]
+  );
+
+  const canVoidTx = useCallback(
+    (tx: PettyCashTx | null | undefined): boolean => {
+      if (!tx) return false;
+      if (tx.replenishmentReportId) return false;
+      if (tx.status === "VOID") return false;
+      return canApproveOrTopUp || isTxOwner(tx);
+    },
+    [canApproveOrTopUp, isTxOwner]
+  );
+
   // Open Edit Modal
   const handleOpenEditModal = (tx: PettyCashTx) => {
-    if (tx.type === "EXPENSE" && tx.status === "APPROVED") {
-      toast.error("ใบเบิกที่อนุมัติ (APPROVED) แล้วไม่สามารถแก้ไขรายละเอียดได้");
+    if (tx.replenishmentReportId) {
+      toast.error("รายการนี้ได้ทำเบิกไปแล้ว ไม่สามารถแก้ไขข้อมูลได้");
+      return;
+    }
+    if (tx.status === "VOID") {
+      toast.error("รายการที่ยกเลิก (VOID) แล้วไม่สามารถแก้ไขข้อมูลได้");
+      return;
+    }
+    if (!canApproveOrTopUp && !isTxOwner(tx)) {
+      toast.error("เฉพาะเจ้าของรายการ หรือฝ่ายบัญชี/ผู้ดูแลระบบเท่านั้นที่สามารถแก้ไขรายการนี้ได้");
       return;
     }
     setEditingTx(tx);
@@ -1393,6 +1459,27 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     }
   };
 
+  // Available wallet balance for DEBIT (EXPENSE / RETURN) — editing adds back original amount if same active holder
+  const availableWalletBalance = useMemo(() => {
+    const baseBal = holderSummaries.find((h) => h.holderId === formHolderId)?.currentBalance ?? 0;
+    const refundSelf =
+      editingTx &&
+      editingTx.holderId === formHolderId &&
+      editingTx.direction === "DEBIT" &&
+      editingTx.status !== "REJECTED" &&
+      editingTx.status !== "VOID"
+        ? Number(editingTx.amount) || 0
+        : 0;
+    return Math.round((baseBal + refundSelf) * 100) / 100;
+  }, [holderSummaries, formHolderId, editingTx]);
+
+  const parsedFormAmount = parseFloat(formAmount);
+  const isExpenseOverdrawn =
+    (txMode === "EXPENSE" || txMode === "RETURN") &&
+    !isNaN(parsedFormAmount) &&
+    parsedFormAmount > 0 &&
+    Math.round((availableWalletBalance - parsedFormAmount) * 100) / 100 < 0;
+
   // Submit Create or Edit Transaction
   const handleSubmitTransaction = async () => {
     const amt = parseFloat(formAmount);
@@ -1402,6 +1489,12 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     }
     if (!formHolderId || !formHolderName) {
       toast.error("ไม่พบข้อมูลผู้ทำรายการ");
+      return;
+    }
+    if ((txMode === "EXPENSE" || txMode === "RETURN") && Math.round((availableWalletBalance - amt) * 100) / 100 < 0) {
+      toast.error(
+        `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`
+      );
       return;
     }
 
@@ -1578,20 +1671,20 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     }
   };
 
-  // Approve immediately
+  // Mark individual expense transaction as REVIEWED by Accounting
   const handleQuickApprove = async (tx: PettyCashTx) => {
     setIsReviewing(true);
     try {
       const res = await reviewPettyCashTransactionAction({
         id: tx.id,
-        action: "APPROVE",
+        action: "REVIEW",
       });
       if (res.success) {
-        toast.success(`อนุมัติรายการ ${tx.txNumber || ""} เรียบร้อยแล้ว`);
+        toast.success(`ตรวจสอบรายการ ${tx.txNumber || ""} เรียบร้อยแล้ว (Reviewed)`);
         await loadData();
         window.dispatchEvent(new Event("petty-cash-updated"));
       } else {
-        toast.error(res.error || "ไม่สามารถอนุมัติรายการได้");
+        toast.error(res.error || "ไม่สามารถยืนยันการตรวจสอบรายการได้");
       }
     } finally {
       setIsReviewing(false);
@@ -1657,23 +1750,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     return t.direction === "CREDIT" ? -amt : amt;
   }, []);
 
-  // Unclaimed & APPROVED (or PENDING for Accounting custodians/submitters) transactions for a holder
+  // Unclaimed & REVIEWED (or REVIEWED/APPROVED for non-EXPENSE transfers/returns) transactions for a holder
   // Includes both DEBIT (EXPENSE / TRANSFER_OUT / ADJUST_DEDUCT) and non-TOPUP CREDIT returns (TRANSFER_IN / RETURN / ADJUST_ADD)
   // so Net Replenishment always reconciles 1:1 with Quota - Current Balance.
   const getUnclaimedExpenseTxsForHolder = useCallback(
     (targetHolderId: string): PettyCashTx[] => {
       if (!targetHolderId) return [];
-      const targetSummary = holderSummaries.find((h) => h.holderId === targetHolderId);
-      const allowPendingForAccounting = Boolean(targetSummary?.isAccounting || canApproveOrTopUp);
       return transactions.filter(
         (t) =>
           t.holderId === targetHolderId &&
-          (t.status === "APPROVED" || (allowPendingForAccounting && t.status === "PENDING")) &&
           !t.replenishmentReportId &&
+          (t.type === "EXPENSE" ? t.status === "REVIEWED" : t.status === "REVIEWED" || t.status === "APPROVED") &&
           (t.direction === "DEBIT" || t.type === "TRANSFER_IN" || t.type === "RETURN" || t.type === "ADJUST_ADD")
       );
     },
-    [transactions, holderSummaries, canApproveOrTopUp]
+    [transactions]
   );
 
   // Open Submit Replenishment Report Modal
@@ -1909,6 +2000,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     let topupTxCount = 0;
     let transferTxCount = 0;
     let approvedExpenseTotal = 0;
+    let reviewedExpenseTotal = 0;
     const categorySpendMap = new Map<string, { category: string; amount: number; count: number }>();
 
     const accountingIds = new Set(accountingCustodians.map((h) => h.holderId));
@@ -1927,6 +2019,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           expenseTxCount += 1;
           if (t.status === "APPROVED") {
             approvedExpenseTotal = Math.round((approvedExpenseTotal + amt) * 100) / 100;
+          } else if (t.status === "REVIEWED") {
+            reviewedExpenseTotal = Math.round((reviewedExpenseTotal + amt) * 100) / 100;
           }
           const catName = t.category || "Transfer to Store";
           const prev = categorySpendMap.get(catName) || { category: catName, amount: 0, count: 0 };
@@ -1938,6 +2032,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         expenseTxCount += 1;
         if (t.status === "APPROVED") {
           approvedExpenseTotal = Math.round((approvedExpenseTotal + amt) * 100) / 100;
+        } else if (t.status === "REVIEWED") {
+          reviewedExpenseTotal = Math.round((reviewedExpenseTotal + amt) * 100) / 100;
         }
         const catName = t.category || "Uncategorized";
         const prev = categorySpendMap.get(catName) || { category: catName, amount: 0, count: 0 };
@@ -1981,6 +2077,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       topupTxCount,
       transferTxCount,
       approvedExpenseTotal,
+      reviewedExpenseTotal,
       categoryBreakdown,
       visibleHolderSummaries,
     };
@@ -2041,6 +2138,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       }
     } catch {}
 
+    let asOfDateLabel: string | null = null;
+    try {
+      if (dateTo) {
+        asOfDateLabel = fmtThaiDateBE(new Date(`${dateTo}T00:00:00`));
+      }
+    } catch {}
+
     const printedDateBE = fmtThaiDateBE(new Date());
 
     // Section 1: Expense items only (exclude TOPUP / TRANSFER / RETURN / REJECTED / VOID) sorted chronologically
@@ -2063,6 +2167,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         holderName: string;
         shortName: string;
         limit: number;
+        openingBalance: number;
         currentBalance: number;
         periodExpense: number;
       }
@@ -2075,7 +2180,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         holderName: h.holderName,
         shortName,
         limit: getHolderLimit(h.holderId, h.isAccounting),
-        currentBalance: Math.round((Number(h.currentBalance) || 0) * 100) / 100,
+        openingBalance: Math.round((Number(h.openingBalance) || 0) * 100) / 100,
+        currentBalance: Math.round((Number(h.closingBalance) || 0) * 100) / 100,
         periodExpense: 0,
       });
     }
@@ -2083,12 +2189,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     for (const t of expenseItems) {
       if (!custodianMap.has(t.holderId)) {
         const shortName = (t.holderName || "").trim().split(/\s+/)[0] || t.holderName;
+        const fallbackSum = holderSummaries.find((hs) => hs.holderId === t.holderId);
         custodianMap.set(t.holderId, {
           holderId: t.holderId,
           holderName: t.holderName,
           shortName,
           limit: getHolderLimit(t.holderId, false),
-          currentBalance: 0,
+          openingBalance: Math.round((Number(fallbackSum?.openingBalance) || 0) * 100) / 100,
+          currentBalance: Math.round((Number(fallbackSum?.closingBalance) || 0) * 100) / 100,
           periodExpense: 0,
         });
       }
@@ -2137,6 +2245,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
     const totalQuotaLimit =
       Math.round(custodians.reduce((s, c) => s + c.limit, 0) * 100) / 100;
+    const totalOpeningBalance =
+      Math.round(custodians.reduce((s, c) => s + c.openingBalance, 0) * 100) / 100;
     const totalNetCashBalance =
       Math.round(custodians.reduce((s, c) => s + c.currentBalance, 0) * 100) / 100;
 
@@ -2153,11 +2263,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
     return {
       thaiPeriodLabel,
+      asOfDateLabel,
       printedDateBE,
       selectedHolderLabel,
       selectedCategoryLabel,
       isSingleCustodian,
       totalQuotaLimit,
+      totalOpeningBalance,
       totalExpenseInPeriod,
       totalNetCashBalance,
       thaiBahtTotalText: toThaiBahtText(totalExpenseInPeriod),
@@ -2303,9 +2415,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       return;
     }
 
+    const rep = thaiAccountingReport;
+    const autoTopupNeeded = Math.max(0, Math.round((rep.totalQuotaLimit - rep.totalNetCashBalance) * 100) / 100);
+    const csvBalanceLabel = rep.asOfDateLabel
+      ? `เงินสดคงเหลือสุทธิ ณ ${rep.asOfDateLabel} (Period Ending Balance)`
+      : "เงินสดคงเหลือสุทธิ (Current Balance)";
+
     const summaryRows: any[][] = [
       ["รายงานสรุปเงินสดย่อย (PETTY CASH REPLENISHMENT & USAGE REPORT)"],
       ["ช่วงเวลาที่เลือก (Period)", periodLabel],
+      ["ผู้รับผิดชอบ (Wallet / Custodian)", rep.selectedHolderLabel],
+      ["วงเงินงบประมาณ (Wallet Budget)", rep.totalQuotaLimit.toFixed(2)],
+      ["ยอดยกมาต้นงวด (Opening Balance)", rep.totalOpeningBalance.toFixed(2)],
+      ["ยอดใช้จ่ายในงวดนี้ (Total Spent)", (-rep.totalExpenseInPeriod).toFixed(2)],
+      [csvBalanceLabel, rep.totalNetCashBalance.toFixed(2)],
+      ["ยอดที่บริษัทต้องเติมคืนให้เต็มงบ (Auto Top-Up Needed)", autoTopupNeeded.toFixed(2)],
       ["วันที่ส่งออก (Exported At)", format(new Date(), "dd/MM/yyyy HH:mm")],
       ["ผู้ส่งออก (Exported By)", currentUser?.name || currentUser?.email || "-"],
       [],
@@ -2402,7 +2526,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               const statusHtml =
                 t.status === "APPROVED"
                   ? `<span class="badge badge-green">Approved</span>`
-                  : `<span class="badge badge-amber">Pending</span>`;
+                  : t.status === "REVIEWED"
+                    ? `<span class="badge badge-blue">Reviewed</span>`
+                    : `<span class="badge badge-amber">Pending</span>`;
               return `
                 <tr>
                   <td style="text-align:center;color:#64748b;font-weight:600;">${idx + 1}</td>
@@ -2487,7 +2613,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   <title>${escapeHtml(fileTitle)}</title>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    @page { size: A4 portrait; margin: 12mm 12mm; }
+    @page { size: A4 portrait; margin: 9mm 10mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     body {
       font-family: 'Noto Sans Thai', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -2535,7 +2661,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       background: #ffffff;
       border-radius: 14px;
       box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
-      padding: 13mm 13mm 14mm 13mm;
+      padding: 9mm 10mm 11mm 10mm;
       overflow: hidden;
     }
     @media print {
@@ -2551,10 +2677,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       }
     }
     .accent-bar {
-      height: 5px;
+      height: 3px;
       background: linear-gradient(90deg, #4f46e5, #2563eb);
       border-radius: 99px;
-      margin-bottom: 14px;
+      margin-bottom: 8px;
     }
     th.num, td.num, .num {
       text-align: right !important;
@@ -2565,10 +2691,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      gap: 12px;
+      gap: 10px;
       border-bottom: 1.5px solid #e2e8f0;
-      padding-bottom: 12px;
-      margin-bottom: 14px;
+      padding-bottom: 7px;
+      margin-bottom: 9px;
     }
     .doc-badge {
       display: inline-block;
@@ -2576,29 +2702,29 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #4338ca;
       border: 1px solid #c7d2fe;
       border-radius: 99px;
-      padding: 2px 9px;
-      font-size: 9px;
+      padding: 1.5px 7px;
+      font-size: 8.5px;
       font-weight: 800;
       letter-spacing: 0.04em;
       text-transform: uppercase;
-      margin-bottom: 4px;
+      margin-bottom: 2px;
     }
     .company-name {
-      font-size: 17px;
+      font-size: 14.5px;
       font-weight: 800;
       color: #0f172a;
-      margin: 0 0 2px 0;
+      margin: 0 0 1px 0;
       letter-spacing: -0.01em;
     }
     .report-sub {
-      font-size: 11px;
+      font-size: 10px;
       color: #475569;
       margin: 0;
     }
     .meta-line {
-      font-size: 10.5px;
+      font-size: 9.5px;
       color: #475569;
-      margin-top: 5px;
+      margin-top: 2px;
     }
     .period-right {
       text-align: right;
@@ -2607,28 +2733,28 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     .period-pill {
       display: inline-block;
       border: 1px solid #cbd5e1;
-      border-radius: 8px;
-      padding: 4px 10px;
-      font-size: 10.5px;
+      border-radius: 7px;
+      padding: 2.5px 8px;
+      font-size: 9.5px;
       font-weight: 700;
       color: #0f172a;
       background: #f8fafc;
     }
     .print-date {
-      font-size: 9.5px;
+      font-size: 8.5px;
       color: #64748b;
-      margin-top: 4px;
+      margin-top: 2px;
     }
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
-      gap: 10px;
-      margin-bottom: 16px;
+      gap: 6px;
+      margin-bottom: 9px;
     }
     .kpi-card {
       border: 1px solid #e2e8f0;
-      border-radius: 10px;
-      padding: 10px 12px;
+      border-radius: 7px;
+      padding: 5px 8px;
       background: #ffffff;
     }
     .kpi-card.hero {
@@ -2637,7 +2763,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #ffffff;
     }
     .kpi-label {
-      font-size: 9.5px;
+      font-size: 8.5px;
+      line-height: 1.2;
       font-weight: 600;
       color: #64748b;
     }
@@ -2645,9 +2772,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #e0e7ff;
     }
     .kpi-val {
-      font-size: 16px;
+      font-size: 13px;
+      line-height: 1.15;
       font-weight: 800;
-      margin-top: 4px;
+      margin-top: 1.5px;
       font-variant-numeric: tabular-nums;
       color: #0f172a;
     }
@@ -2655,18 +2783,18 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #ffffff;
     }
     .kpi-sub {
-      font-size: 8.5px;
+      font-size: 7.5px;
       color: #64748b;
-      margin-top: 3px;
+      margin-top: 1px;
     }
     .kpi-card.hero .kpi-sub {
       color: #c7d2fe;
     }
     .section-title {
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 800;
       color: #0f172a;
-      margin: 14px 0 7px 0;
+      margin: 9px 0 5px 0;
       display: flex;
       align-items: center;
       gap: 6px;
@@ -2735,6 +2863,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       font-weight: 700;
     }
     .badge-green { background: #ecfdf5; color: #047857; }
+    .badge-blue { background: #f0f9ff; color: #0369a1; }
     .badge-amber { background: #fffbeb; color: #b45309; }
     .sig-grid {
       display: grid;
@@ -2802,9 +2931,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         <div class="kpi-sub">${rep.expenseItems.length} รายการใบเสร็จ</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Current Balance (คงเหลือ)</div>
+        <div class="kpi-label">${
+          rep.asOfDateLabel ? `Balance as of ${escapeHtml(rep.asOfDateLabel)}` : "Current Balance (คงเหลือ)"
+        }</div>
         <div class="kpi-val" style="color:${rep.totalNetCashBalance < 0 ? "#e11d48" : "#059669"};">฿${fmtMoney(rep.totalNetCashBalance)}</div>
-        <div class="kpi-sub">เงินสดคงเหลือสุทธิ</div>
+        <div class="kpi-sub">${
+          rep.asOfDateLabel ? `เงินสดคงเหลือ ณ ${escapeHtml(rep.asOfDateLabel)}` : "เงินสดคงเหลือสุทธิ"
+        }</div>
       </div>
       <div class="kpi-card hero">
         <div class="kpi-label">Auto Top-Up Needed (เติมคืน)</div>
@@ -2834,7 +2967,11 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           <td class="num" style="font-weight:800;color:#be123c;background:#fff1f2;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
         </tr>
         <tr class="row-net">
-          <td style="font-weight:700;color:#065f46;">เงินสดคงเหลือสุทธิ (Current Balance)</td>
+          <td style="font-weight:700;color:#065f46;">${
+            rep.asOfDateLabel
+              ? `เงินสดคงเหลือสุทธิ ณ ${escapeHtml(rep.asOfDateLabel)} (Period Ending Balance)`
+              : "เงินสดคงเหลือสุทธิ (Current Balance)"
+          }</td>
           ${pivotNetBalanceTotalsHtml}
           <td class="num" style="font-weight:800;color:${rep.totalNetCashBalance < 0 ? "#be123c" : "#065f46"};">฿${fmtMoney(rep.totalNetCashBalance)}</td>
         </tr>
@@ -2962,35 +3099,6 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               >
                 <Settings2 size={15} />
               </Button>
-
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  handleOpenCreateModal("TOPUP", {
-                    id: currentUser?.id || holderSummaries[0]?.holderId || "",
-                    name: currentUser?.name || holderSummaries[0]?.holderName || "Custodian",
-                    branchId: currentUser?.branchId || holderSummaries[0]?.branchId || "HQ",
-                  })
-                }
-                className="h-10 px-3.5 text-[13px] font-semibold border-emerald-200/80 bg-white hover:bg-emerald-50/60 hover:border-emerald-300 text-slate-800 rounded-xl gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
-              >
-                <Plus size={15} className="text-emerald-600" />
-                <span>Top up / เติมเงิน</span>
-              </Button>
-
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setActiveViewTab("report")}
-                className="h-10 px-3.5 text-[13px] font-semibold border-indigo-200/80 bg-white hover:bg-indigo-50/60 hover:border-indigo-300 text-slate-800 rounded-xl gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
-                title="เตรียมรายงานสรุปค่าใช้จ่ายและส่งขออนุมัติเติมเงินสดย่อย"
-              >
-                <FileText size={14} className="text-indigo-600" />
-                <span>Report &amp; Top-up / สรุปขอเติมเงิน</span>
-              </Button>
             </>
           )}
 
@@ -3008,14 +3116,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
       {/* ── 2. MODERN 4-CARD KPI SUMMARY STRIP ────────────────────────────────── */}
       {canApproveOrTopUp ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
           {/* Card 1: Indigo Brand Hero — Total Balance */}
-          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white p-5 rounded-2xl shadow-md shadow-indigo-500/15 flex flex-col justify-between min-h-[152px]">
-            <span className="text-sm font-medium text-indigo-100">
+          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white px-3.5 py-2.5 rounded-xl shadow-md shadow-indigo-500/15 flex flex-col justify-between">
+            <span className="text-xs leading-tight font-medium text-indigo-100">
               Total balance (ยอดเงินรวม)
             </span>
             <div
-              className={`text-[32px] font-extrabold tracking-tight tabular-nums mt-2 leading-none ${
+              className={`text-2xl font-extrabold tracking-tight tabular-nums mt-1 leading-tight ${
                 (holderFilter === "ALL" ? dashboardDetails.totalWalletBalanceAll : kpiStats.netBalance) < 0
                   ? "text-rose-200"
                   : "text-white"
@@ -3026,7 +3134,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 maximumFractionDigits: 2,
               })}
             </div>
-            <div className="flex items-center justify-between text-[13px] text-indigo-100 mt-4 pt-3 border-t border-white/15">
+            <div className="flex items-center justify-between text-xs text-indigo-100 mt-2 pt-1.5 border-t border-white/15">
               <span>
                 Accounting: <strong className="text-white font-semibold tabular-nums">฿{kpiStats.accountingPoolBalance.toLocaleString()}</strong>
               </span>
@@ -3037,19 +3145,19 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           </div>
 
           {/* Card 2: Total Replenished */}
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
+          <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-600">
+              <span className="text-xs leading-tight font-medium text-slate-600">
                 Total replenished (ยอดเติมเงิน)
               </span>
-              <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                <ArrowDownLeft size={16} />
+              <span className="w-6 h-6 rounded-md bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                <ArrowDownLeft size={14} />
               </span>
             </div>
-            <div className="text-[32px] font-extrabold text-emerald-600 tracking-tight tabular-nums mt-2 leading-none">
+            <div className="text-2xl font-extrabold text-emerald-600 tracking-tight tabular-nums mt-1 leading-tight">
               +฿{kpiStats.companyTopupTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="flex items-center justify-between text-[13px] text-slate-500 mt-4 pt-3 border-t border-slate-100">
+            <div className="flex items-center justify-between text-xs text-slate-500 mt-2 pt-1.5 border-t border-slate-100">
               <span>
                 To stores: <strong className="text-indigo-600 font-semibold tabular-nums">฿{kpiStats.transferredToStoreTotal.toLocaleString()}</strong>
               </span>
@@ -3060,33 +3168,36 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           </div>
 
           {/* Card 3: Total Expenses */}
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
+          <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-600">
+              <span className="text-xs leading-tight font-medium text-slate-600">
                 Total expenses (เบิกจ่ายจริง)
               </span>
-              <span className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
-                <ArrowUpRight size={16} />
+              <span className="w-6 h-6 rounded-md bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <ArrowUpRight size={14} />
               </span>
             </div>
-            <div className="text-[32px] font-extrabold text-rose-600 tracking-tight tabular-nums mt-2 leading-none">
+            <div className="text-2xl font-extrabold text-rose-600 tracking-tight tabular-nums mt-1 leading-tight">
               -฿{kpiStats.realExpenseTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="flex items-center justify-between text-[13px] text-slate-500 mt-4 pt-3 border-t border-slate-100">
+            <div className="flex items-center justify-between text-xs text-slate-500 mt-2 pt-1.5 border-t border-slate-100">
               <span>
                 Approved: <strong className="text-slate-800 font-semibold tabular-nums">฿{dashboardDetails.approvedExpenseTotal.toLocaleString()}</strong>
+                {dashboardDetails.reviewedExpenseTotal > 0 && (
+                  <> • Reviewed: <strong className="text-sky-700 font-semibold tabular-nums">฿{dashboardDetails.reviewedExpenseTotal.toLocaleString()}</strong></>
+                )}
               </span>
               <span className="text-slate-600 font-medium">{dashboardDetails.expenseTxCount} bills</span>
             </div>
           </div>
 
           {/* Card 4: Warm Amber Tinted — Pending Audit */}
-          <div className="bg-amber-50/75 p-5 rounded-2xl border border-amber-200/80 shadow-2xs flex flex-col justify-between min-h-[152px]">
-            <span className="text-sm font-semibold text-amber-900/80">
+          <div className="bg-amber-50/75 px-3.5 py-2.5 rounded-xl border border-amber-200/80 shadow-2xs flex flex-col justify-between">
+            <span className="text-xs leading-tight font-semibold text-amber-900/80">
               Pending audit (รอตรวจบิล)
             </span>
-            <div className="flex items-center justify-between gap-2 mt-2">
-              <span className="text-[32px] font-extrabold text-amber-600 tracking-tight tabular-nums leading-none">
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <span className="text-2xl font-extrabold text-amber-600 tracking-tight tabular-nums leading-tight">
                 {kpiStats.pendingCount}
               </span>
               <button
@@ -3095,17 +3206,17 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   setActiveViewTab("ledger");
                   setStatusFilter(statusFilter === "PENDING" ? "ALL" : "PENDING");
                 }}
-                className={`inline-flex items-center gap-1 text-[13px] font-bold transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 text-xs font-bold transition-colors cursor-pointer ${
                   statusFilter === "PENDING"
-                    ? "px-2.5 py-1 rounded-lg bg-amber-600 text-white"
+                    ? "px-2 py-0.5 rounded-lg bg-amber-600 text-white"
                     : "text-indigo-700 hover:text-indigo-800 underline underline-offset-4 decoration-indigo-300"
                 }`}
               >
                 <span>{statusFilter === "PENDING" ? "Showing pending" : "Review bills"}</span>
-                {statusFilter !== "PENDING" && <ArrowRight size={14} />}
+                {statusFilter !== "PENDING" && <ArrowRight size={13} />}
               </button>
             </div>
-            <div className="flex items-center justify-between text-[13px] text-slate-600 mt-4 pt-3 border-t border-amber-200/60">
+            <div className="flex items-center justify-between text-xs text-slate-600 mt-2 pt-1.5 border-t border-amber-200/60">
               <span>
                 To replenish: <strong className="text-slate-900 font-semibold tabular-nums">฿{dashboardDetails.totalShortfallAll.toLocaleString()}</strong>
               </span>
@@ -3114,10 +3225,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white p-5 rounded-2xl shadow-md shadow-indigo-500/15 flex flex-col justify-between min-h-[146px]">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white px-3.5 py-2.5 rounded-xl shadow-md shadow-indigo-500/15 flex flex-col justify-between">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-medium text-indigo-100">My balance (คงเหลือของคุณ)</span>
+              <span className="text-xs leading-tight font-medium text-indigo-100">My balance (คงเหลือของคุณ)</span>
               {currentUser?.id && (
                 <button
                   type="button"
@@ -3129,36 +3240,36 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       currentBalance: currentUserBalance,
                     })
                   }
-                  className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  className="px-2 py-0.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Edit2 size={12} /> Budget: ฿{getHolderLimit(currentUser.id, false).toLocaleString()}
+                  <Edit2 size={11} /> Budget: ฿{getHolderLimit(currentUser.id, false).toLocaleString()}
                 </button>
               )}
             </div>
-            <div className={`text-[32px] font-extrabold tracking-tight tabular-nums mt-2 leading-none ${currentUserBalance < 0 ? "text-rose-200" : "text-white"}`}>
+            <div className={`text-2xl font-extrabold tracking-tight tabular-nums mt-1 leading-tight ${currentUserBalance < 0 ? "text-rose-200" : "text-white"}`}>
               ฿{currentUserBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="text-[13px] text-indigo-100 mt-3 pt-2.5 border-t border-white/15">
+            <div className="text-xs text-indigo-100 mt-2 pt-1.5 border-t border-white/15">
               {currentUser?.name || "You"} • {getBranchDisplayName(currentUser?.branchId)}
             </div>
           </div>
 
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[146px]">
-            <span className="text-sm font-medium text-slate-600">Received (ยอดรับโอน)</span>
-            <div className="text-[32px] font-extrabold text-emerald-600 tracking-tight tabular-nums mt-2 leading-none">
+          <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
+            <span className="text-xs leading-tight font-medium text-slate-600">Received (ยอดรับโอน)</span>
+            <div className="text-2xl font-extrabold text-emerald-600 tracking-tight tabular-nums mt-1 leading-tight">
               +฿{(currentUserSummary?.totalTopup ?? kpiStats.totalCredit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="text-[13px] text-slate-500 mt-3 pt-2.5 border-t border-slate-100">
+            <div className="text-xs text-slate-500 mt-2 pt-1.5 border-t border-slate-100">
               Replenished to your wallet
             </div>
           </div>
 
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between min-h-[146px]">
-            <span className="text-sm font-medium text-slate-600">Spent (ยอดเบิกจ่าย)</span>
-            <div className="text-[32px] font-extrabold text-rose-600 tracking-tight tabular-nums mt-2 leading-none">
+          <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
+            <span className="text-xs leading-tight font-medium text-slate-600">Spent (ยอดเบิกจ่าย)</span>
+            <div className="text-2xl font-extrabold text-rose-600 tracking-tight tabular-nums mt-1 leading-tight">
               -฿{(currentUserSummary?.totalExpense ?? kpiStats.realExpenseTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
-            <div className="text-[13px] text-amber-600 font-medium mt-3 pt-2.5 border-t border-slate-100">
+            <div className="text-xs text-amber-600 font-medium mt-2 pt-1.5 border-t border-slate-100">
               Pending review: {kpiStats.pendingCount} bills
             </div>
           </div>
@@ -3745,7 +3856,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           ? getHolderLimit(singleHolderSummary.holderId, singleHolderSummary.isAccounting)
           : thaiAccountingReport.totalQuotaLimit;
         const netBalance = singleHolderSummary
-          ? singleHolderSummary.currentBalance
+          ? singleHolderSummary.closingBalance
           : thaiAccountingReport.totalNetCashBalance;
         const totalSpent = thaiAccountingReport.totalExpenseInPeriod;
         const autoTopupNeeded = Math.max(0, Math.round((budgetLimit - netBalance) * 100) / 100);
@@ -3753,15 +3864,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         const usedPct = budgetLimit > 0 ? Math.min(100, Math.max(0, 100 - remainingPct)) : 0;
 
         return (
-          <div className="space-y-5">
+          <div className="space-y-4">
             <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
               {/* Top Indigo Accent Bar */}
-              <div className="h-1.5 bg-gradient-to-r from-indigo-600 via-blue-600 to-indigo-500" />
+              <div className="h-1 bg-gradient-to-r from-indigo-600 via-blue-600 to-indigo-500" />
 
-              <div className="p-5 sm:p-7 space-y-6">
+              <div className="p-4 sm:p-5 space-y-4">
                 {/* Report Header */}
-                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 pb-5 border-b border-slate-100">
-                  <div className="space-y-1.5">
+                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3 pb-3.5 border-b border-slate-100">
+                  <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-xs font-bold uppercase tracking-wide">
                         Approval Report
@@ -3773,10 +3884,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         พิมพ์วันที่ {thaiAccountingReport.printedDateBE}
                       </span>
                     </div>
-                    <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+                    <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
                       บริษัท แดท ลอนดรี้ ช็อป จำกัด — รายงานสรุปค่าใช้จ่ายและขอเบิกชดเชยเงินสดย่อย
                     </h2>
-                    <p className="text-sm text-slate-500">
+                    <p className="text-xs sm:text-sm text-slate-500">
                       Wallet / ผู้รับผิดชอบ:{" "}
                       <strong className="text-slate-900 font-bold">
                         {singleHolderSummary ? singleHolderSummary.holderName : thaiAccountingReport.selectedHolderLabel}
@@ -3790,9 +3901,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       type="button"
                       size="sm"
                       onClick={() => handleOpenSubmitReportModal(effectiveHolderId || undefined)}
-                      className="h-10 px-4 text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-2 shadow-sm shadow-indigo-500/20 cursor-pointer"
+                      className="h-9 px-3.5 text-xs sm:text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl gap-2 shadow-sm shadow-indigo-500/20 cursor-pointer"
                     >
-                      <FileText size={15} />
+                      <FileText size={14} />
                       <span>
                         Submit &amp; Print Approval PDF{autoTopupNeeded > 0 ? ` (฿${autoTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ""}
                       </span>
@@ -3802,20 +3913,20 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       variant="outline"
                       size="sm"
                       onClick={handleExportCsv}
-                      className="h-10 px-3.5 text-sm font-semibold border-slate-200 hover:bg-slate-50 rounded-xl gap-1.5 cursor-pointer"
+                      className="h-9 px-3 text-xs sm:text-sm font-semibold border-slate-200 hover:bg-slate-50 rounded-xl gap-1.5 cursor-pointer"
                     >
-                      <Download size={15} className="text-emerald-600" />
+                      <Download size={14} className="text-emerald-600" />
                       <span>Excel</span>
                     </Button>
                   </div>
                 </div>
 
                 {/* 4-Card Budget & Auto Top-Up Calculation Strip */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
                   {/* Card 1: Wallet Budget (Editable at any time) */}
-                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-slate-50/60 flex flex-col justify-between gap-2">
+                  <div className="px-3.5 py-2.5 rounded-xl border border-slate-200/80 bg-slate-50/60 flex flex-col justify-between gap-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-600">
+                      <span className="text-xs leading-tight font-semibold text-slate-600">
                         Wallet Budget (วงเงินงบประมาณ)
                       </span>
                       {singleHolderSummary && (
@@ -3829,16 +3940,16 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                               currentBalance: singleHolderSummary.currentBalance,
                             })
                           }
-                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          className="px-2 py-0.5 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
                         >
-                          <Edit2 size={12} /> Edit
+                          <Edit2 size={11} /> Edit
                         </button>
                       )}
                     </div>
-                    <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 tabular-nums">
+                    <div className="text-xl sm:text-2xl leading-tight font-extrabold text-slate-900 tabular-nums">
                       ฿{budgetLimit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
-                    <span className="text-xs text-slate-500">
+                    <span className="text-[11px] leading-snug text-slate-500">
                       {singleHolderSummary
                         ? "ปรับแก้งบประมาณของกระเป๋านี้ได้ตลอดเวลา"
                         : `รวมงบประมาณทุกกระเป๋า (${holderSummaries.length} ใบ)`}
@@ -3846,44 +3957,46 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </div>
 
                   {/* Card 2: Total Spent in Period */}
-                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-white flex flex-col justify-between gap-2">
-                    <span className="text-sm font-semibold text-slate-600">
+                  <div className="px-3.5 py-2.5 rounded-xl border border-slate-200/80 bg-white flex flex-col justify-between gap-1">
+                    <span className="text-xs leading-tight font-semibold text-slate-600">
                       Total Spent (ยอดใช้จ่ายจริง)
                     </span>
-                    <div className="text-2xl sm:text-3xl font-extrabold text-rose-600 tabular-nums">
+                    <div className="text-xl sm:text-2xl leading-tight font-extrabold text-rose-600 tabular-nums">
                       -฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
-                    <span className="text-xs text-slate-500">
+                    <span className="text-[11px] leading-snug text-slate-500">
                       {thaiAccountingReport.expenseItems.length} รายการใบเสร็จในงวดนี้
                     </span>
                   </div>
 
                   {/* Card 3: Current Cash Balance */}
-                  <div className="p-4 sm:p-5 rounded-2xl border border-slate-200/80 bg-white flex flex-col justify-between gap-2">
-                    <span className="text-sm font-semibold text-slate-600">
-                      Current Balance (เงินสดคงเหลือ)
+                  <div className="px-3.5 py-2.5 rounded-xl border border-slate-200/80 bg-white flex flex-col justify-between gap-1">
+                    <span className="text-xs leading-tight font-semibold text-slate-600">
+                      {thaiAccountingReport.asOfDateLabel
+                        ? `Balance as of ${thaiAccountingReport.asOfDateLabel} (เงินสดคงเหลือ ณ สิ้นงวด)`
+                        : "Current Balance (เงินสดคงเหลือ)"}
                     </span>
                     <div
-                      className={`text-2xl sm:text-3xl font-extrabold tabular-nums ${
+                      className={`text-xl sm:text-2xl leading-tight font-extrabold tabular-nums ${
                         netBalance < 0 ? "text-rose-600" : "text-emerald-600"
                       }`}
                     >
                       ฿{netBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
-                    <span className="text-xs text-slate-500">
+                    <span className="text-[11px] leading-snug text-slate-500">
                       คงเหลือ {remainingPct}% ของวงเงินที่ตั้งไว้
                     </span>
                   </div>
 
                   {/* Card 4: Auto-Calculated Top-Up Needed (Indigo Hero) */}
-                  <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-500/15 flex flex-col justify-between gap-2">
-                    <span className="text-sm font-semibold text-indigo-100">
+                  <div className="px-3.5 py-2.5 rounded-xl bg-gradient-to-br from-indigo-600 via-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-500/15 flex flex-col justify-between gap-1">
+                    <span className="text-xs leading-tight font-semibold text-indigo-100">
                       Auto Top-Up Needed (ยอดที่ต้องเติมคืน)
                     </span>
-                    <div className="text-2xl sm:text-3xl font-extrabold text-white tabular-nums">
+                    <div className="text-xl sm:text-2xl leading-tight font-extrabold text-white tabular-nums">
                       ฿{autoTopupNeeded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
-                    <span className="text-xs text-indigo-100">
+                    <span className="text-[11px] leading-snug text-indigo-100">
                       {autoTopupNeeded > 0
                         ? `คำนวณอัตโนมัติ: งบ ฿${budgetLimit.toLocaleString()} − คงเหลือ ฿${netBalance.toLocaleString()}`
                         : "ยอดเงินสดเต็มวงเงินแล้ว"}
@@ -3892,8 +4005,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 </div>
 
                 {/* Budget Utilization Progress Bar */}
-                <div className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/70 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-50/80 border border-slate-200/70 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-bold text-slate-800">
                       Budget Utilization (สัดส่วนการใช้งบประมาณ)
                     </span>
@@ -3902,7 +4015,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       <strong className="text-emerald-600">{remainingPct}%</strong>
                     </span>
                   </div>
-                  <div className="w-full h-3 bg-slate-200/80 rounded-full overflow-hidden flex">
+                  <div className="w-full h-2 bg-slate-200/80 rounded-full overflow-hidden flex">
                     <div
                       className="h-full bg-gradient-to-r from-indigo-500 to-blue-500 transition-all duration-300"
                       style={{ width: `${remainingPct}%` }}
@@ -4035,7 +4148,11 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         </tr>
 
                         <tr className="bg-emerald-50/60 border-t border-emerald-200/70 font-bold">
-                          <td className="py-3 px-4 text-emerald-900">เงินสดคงเหลือสุทธิ (Current Balance)</td>
+                          <td className="py-3 px-4 text-emerald-900">
+                            {thaiAccountingReport.asOfDateLabel
+                              ? `เงินสดคงเหลือสุทธิ ณ ${thaiAccountingReport.asOfDateLabel} (Balance as of Period End)`
+                              : "เงินสดคงเหลือสุทธิ (Current Balance)"}
+                          </td>
                           {!thaiAccountingReport.isSingleCustodian &&
                             thaiAccountingReport.custodians.map((c) => (
                               <td
@@ -5056,6 +5173,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           >
                             <option value="ALL">All Status</option>
                             <option value="PENDING">Pending ({kpiStats.pendingCount})</option>
+                            <option value="REVIEWED">Reviewed</option>
                             <option value="APPROVED">Approved</option>
                             <option value="REJECTED">Rejected</option>
                             <option value="VOID">Void</option>
@@ -5458,6 +5576,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-semibold">
                                     <CheckCircle2 size={11.5} /> Approved
                                   </span>
+                                ) : tx.status === "REVIEWED" ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 text-[11px] font-semibold">
+                                    <CheckCircle2 size={11.5} /> Reviewed
+                                  </span>
                                 ) : tx.status === "PENDING" ? (
                                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[11px] font-semibold">
                                     <Clock size={11.5} /> Pending
@@ -5519,6 +5641,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     {tx.status === "APPROVED" ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold">
                         <CheckCircle2 size={12} /> Approved
+                      </span>
+                    ) : tx.status === "REVIEWED" ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 text-xs font-semibold">
+                        <CheckCircle2 size={12} /> Reviewed
                       </span>
                     ) : tx.status === "PENDING" ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-xs font-semibold">
@@ -5633,43 +5759,51 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
                 {/* Action Buttons */}
                 <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {!(tx.type === "EXPENSE" && tx.status === "APPROVED") && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          const target = tx;
-                          setReviewTargetTx(null);
-                          handleOpenEditModal(target);
-                        }}
-                        className="rounded-xl text-xs font-semibold gap-1.5 cursor-pointer"
-                      >
-                        <Edit2 size={13} /> Edit
-                      </Button>
-                    )}
-                    {canApproveOrTopUp && tx.status === "APPROVED" && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setRejectTargetTx(tx);
-                          setRejectActionType("VOID");
-                          setRejectReason("");
-                          setReviewTargetTx(null);
-                          setRejectModalOpen(true);
-                        }}
-                        className="rounded-xl text-xs font-semibold text-rose-600 border-rose-200 hover:bg-rose-50 gap-1.5 cursor-pointer"
-                      >
-                        <Trash2 size={13} /> Void
-                      </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tx.replenishmentReportId ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 text-[11px] font-semibold border border-slate-200">
+                        <Lock size={12} /> ทำเบิกแล้ว — ห้ามแก้ไขหรือยกเลิก
+                      </span>
+                    ) : (
+                      <>
+                        {canEditTx(tx) && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              const target = tx;
+                              setReviewTargetTx(null);
+                              handleOpenEditModal(target);
+                            }}
+                            className="rounded-xl text-xs font-semibold gap-1.5 cursor-pointer"
+                          >
+                            <Edit2 size={13} /> Edit
+                          </Button>
+                        )}
+                        {canVoidTx(tx) && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setRejectTargetTx(tx);
+                              setRejectActionType("VOID");
+                              setRejectReason("");
+                              setReviewTargetTx(null);
+                              setRejectModalOpen(true);
+                            }}
+                            className="rounded-xl text-xs font-semibold text-rose-600 border-rose-200 hover:bg-rose-50 gap-1.5 cursor-pointer"
+                          >
+                            <XCircle size={13} /> Void (ยกเลิก)
+                          </Button>
+                        )}
+                      </>
                     )}
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {canApproveOrTopUp && (tx.status === "PENDING" || tx.status === "APPROVED") && (
+                    {canApproveOrTopUp && !tx.replenishmentReportId && (tx.status === "PENDING" || tx.status === "REVIEWED" || tx.status === "APPROVED") && (
                       <Button
                         type="button"
                         variant="outline"
@@ -5687,7 +5821,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         Reject
                       </Button>
                     )}
-                    {canApproveOrTopUp && tx.status === "PENDING" && (
+                    {canApproveOrTopUp && !tx.replenishmentReportId && tx.status === "PENDING" && (
                       <Button
                         type="button"
                         size="sm"
@@ -5696,9 +5830,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           await handleQuickApprove(tx);
                           setReviewTargetTx(null);
                         }}
-                        className="rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white px-4 cursor-pointer"
+                        className="rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white px-4 cursor-pointer"
                       >
-                        {isReviewing ? "Approving..." : "Approve"}
+                        {isReviewing ? "Saving..." : "Mark Reviewed (ตรวจแล้ว)"}
                       </Button>
                     )}
                   </div>
@@ -6260,7 +6394,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         const found = holderOptions.find((h) => h.id === id);
                         if (found) {
                           setFormHolderName(found.name);
-                          setFormBranchId(found.branchId || "HQ");
+                          setFormBranchId(getDefaultPettyCashBranchId(found.id, found.name, found.branchId));
                         }
                       }}
                       className="h-10 w-full rounded-xl border border-emerald-300 bg-white px-3 text-xs font-bold text-slate-900 outline-none focus:border-emerald-600 shadow-2xs"
@@ -6370,9 +6504,18 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       value={formAmount}
                       onChange={(e) => setFormAmount(e.target.value)}
                       placeholder="0.00"
-                      className="h-10 pl-7 rounded-xl font-mono font-black text-base bg-white border-slate-300 focus:border-indigo-500 shadow-2xs"
+                      className={`h-10 pl-7 rounded-xl font-mono font-black text-base bg-white shadow-2xs ${
+                        isExpenseOverdrawn
+                          ? "border-rose-400 text-rose-700 focus:border-rose-500"
+                          : "border-slate-300 focus:border-indigo-500"
+                      }`}
                     />
                   </div>
+                  {isExpenseOverdrawn && (
+                    <p className="text-[11px] font-semibold text-rose-600 leading-snug">
+                      ยอดเกินเงินคงเหลือในกระเป๋า (คงเหลือ ฿{availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ห้ามติดลบ
+                    </p>
+                  )}
                 </div>
 
                 <div className="md:col-span-5 space-y-1.5">
@@ -6786,7 +6929,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             </Button>
             <Button
               type="button"
-              disabled={isSubmittingTx || isUploadingReceipts || isUploadingSlips}
+              disabled={isSubmittingTx || isUploadingReceipts || isUploadingSlips || isExpenseOverdrawn}
               onClick={handleSubmitTransaction}
               className={`h-10 px-5 text-xs font-bold rounded-xl text-white cursor-pointer shadow-sm ${
                 txMode === "TOPUP"
@@ -7061,14 +7204,29 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             </DialogDescription>
           </DialogHeader>
 
-          {previewTx && (
+          {previewTx && (() => {
+            const canModifyAttachments = canEditTx(previewTx);
+            return (
             <div className="space-y-4 py-2">
+              {!canModifyAttachments && (
+                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700">
+                  <Lock size={13} className="text-slate-500 shrink-0" />
+                  <span>
+                    {previewTx.replenishmentReportId
+                      ? "รายการนี้ได้ทำเบิกไปแล้ว — ห้ามแก้ไข เพิ่ม หรือลบไฟล์แนบ"
+                      : previewTx.status === "VOID"
+                        ? "รายการที่ยกเลิก (VOID) แล้ว — ดูไฟล์ได้อย่างเดียว"
+                        : "ดูไฟล์ได้อย่างเดียว (เฉพาะเจ้าของรายการหรือฝ่ายบัญชีที่แก้ไขได้)"}
+                  </span>
+                </div>
+              )}
+
               {/* Receipts Section */}
               <div
-                onClick={() => setPreviewPasteTarget("receipts")}
-                onMouseEnter={() => setPreviewPasteTarget("receipts")}
+                onClick={() => canModifyAttachments && setPreviewPasteTarget("receipts")}
+                onMouseEnter={() => canModifyAttachments && setPreviewPasteTarget("receipts")}
                 className={`p-3 rounded-xl border transition-all space-y-2.5 ${
-                  previewPasteTarget === "receipts"
+                  canModifyAttachments && previewPasteTarget === "receipts"
                     ? "bg-amber-50/40 border-amber-300"
                     : "bg-slate-50/60 border-slate-200"
                 }`}
@@ -7079,12 +7237,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     <span>
                       Receipts / Documents (ใบเสร็จรับเงิน: {previewTx.receiptUrls?.length || 0})
                     </span>
-                    {previewPasteTarget === "receipts" && (
+                    {canModifyAttachments && previewPasteTarget === "receipts" && (
                       <span className="text-[10px] font-extrabold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
                         Ctrl+V Active
                       </span>
                     )}
                   </h3>
+                  {canModifyAttachments && (
                   <div className="flex items-center gap-1.5">
                     <input
                       ref={previewReceiptInputRef}
@@ -7124,15 +7283,22 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       + Attach Receipt / Ctrl+V
                     </Button>
                   </div>
+                  )}
                 </div>
 
                 {!previewTx.receiptUrls || previewTx.receiptUrls.length === 0 ? (
                   <p className="text-xs text-slate-400 italic">
-                    No receipt files attached — click &quot;+ Attach Receipt&quot; or press{" "}
-                    <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold not-italic">
-                      Ctrl+V
-                    </kbd>{" "}
-                    to paste a photo (กด Ctrl+V เพื่อวางรูปใบเสร็จได้ทันที)
+                    {canModifyAttachments ? (
+                      <>
+                        No receipt files attached — click &quot;+ Attach Receipt&quot; or press{" "}
+                        <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold not-italic">
+                          Ctrl+V
+                        </kbd>{" "}
+                        to paste a photo (กด Ctrl+V เพื่อวางรูปใบเสร็จได้ทันที)
+                      </>
+                    ) : (
+                      "No receipt files attached."
+                    )}
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -7166,6 +7332,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             />
                           </a>
                         )}
+                        {canModifyAttachments && (
                         <button
                           type="button"
                           onClick={async () => {
@@ -7177,6 +7344,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         >
                           <Trash2 size={12} />
                         </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -7185,10 +7353,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
               {/* Transfer Slips Section */}
               <div
-                onClick={() => setPreviewPasteTarget("slips")}
-                onMouseEnter={() => setPreviewPasteTarget("slips")}
+                onClick={() => canModifyAttachments && setPreviewPasteTarget("slips")}
+                onMouseEnter={() => canModifyAttachments && setPreviewPasteTarget("slips")}
                 className={`p-3 rounded-xl border transition-all space-y-2.5 ${
-                  previewPasteTarget === "slips"
+                  canModifyAttachments && previewPasteTarget === "slips"
                     ? "bg-emerald-50/40 border-emerald-300"
                     : "bg-slate-50/60 border-slate-200"
                 }`}
@@ -7199,12 +7367,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     <span>
                       Transfer Slips (รูปสลิปโอนเงิน: {previewTx.slipUrls?.length || 0})
                     </span>
-                    {previewPasteTarget === "slips" && (
+                    {canModifyAttachments && previewPasteTarget === "slips" && (
                       <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded">
                         Ctrl+V Active
                       </span>
                     )}
                   </h3>
+                  {canModifyAttachments && (
                   <div className="flex items-center gap-1.5">
                     <input
                       ref={previewSlipInputRef}
@@ -7244,15 +7413,22 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       + Attach Slip / Ctrl+V
                     </Button>
                   </div>
+                  )}
                 </div>
 
                 {!previewTx.slipUrls || previewTx.slipUrls.length === 0 ? (
                   <p className="text-xs text-slate-400 italic">
-                    No transfer slips attached — click &quot;+ Attach Slip&quot; or hover here and press{" "}
-                    <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold not-italic">
-                      Ctrl+V
-                    </kbd>{" "}
-                    to paste a slip (ชี้ที่กล่องนี้แล้วกด Ctrl+V เพื่อวางสลิปโอนเงิน)
+                    {canModifyAttachments ? (
+                      <>
+                        No transfer slips attached — click &quot;+ Attach Slip&quot; or hover here and press{" "}
+                        <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[10px] font-bold not-italic">
+                          Ctrl+V
+                        </kbd>{" "}
+                        to paste a slip (ชี้ที่กล่องนี้แล้วกด Ctrl+V เพื่อวางสลิปโอนเงิน)
+                      </>
+                    ) : (
+                      "No transfer slips attached."
+                    )}
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -7286,6 +7462,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             />
                           </a>
                         )}
+                        {canModifyAttachments && (
                         <button
                           type="button"
                           onClick={async () => {
@@ -7297,13 +7474,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         >
                           <Trash2 size={12} />
                         </button>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
         </DialogContent>
       </Dialog>
 
@@ -7445,7 +7624,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
                     {unclaimedTxs.length === 0 ? (
                       <div className="p-6 rounded-xl border border-dashed border-slate-200 text-center text-slate-400">
-                        ไม่มีบิลค่าใช้จ่ายที่อนุมัติแล้ว (Approved) และค้างสรุปเบิกสำหรับกระเป๋านี้ (รายการ PENDING / REJECTED จะไม่ถูกดึงเข้า Report)
+                        ไม่มีบิลค่าใช้จ่ายที่ผ่านการตรวจแล้ว (Reviewed) และค้างสรุปเบิกสำหรับกระเป๋านี้ (รายการ PENDING / REJECTED / VOID จะไม่ถูกดึงเข้า Report)
                       </div>
                     ) : (
                       <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">

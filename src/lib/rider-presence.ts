@@ -28,6 +28,11 @@ export function getBangkokDateKey(now: Date = new Date()): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+function getBangkokMinutesOfDay(now: Date = new Date()): number {
+  const bkk = new Date(now.getTime() + BANGKOK_OFFSET_MS);
+  return bkk.getUTCHours() * 60 + bkk.getUTCMinutes();
+}
+
 /**
  * Automatically sets any non-offline rider whose last GPS/heartbeat timestamp
  * (`rider_gps_at:<id>`) is older than `sessionTimeoutMinutes` (default 20 mins)
@@ -68,6 +73,10 @@ export async function ensureInactiveRidersOffline(now: Date = new Date()): Promi
         return false; // 0 = disabled
       }
       const timeoutMs = timeoutMins * 60 * 1000;
+      const todayKey = getBangkokDateKey(now);
+      const bkkMinutes = getBangkokMinutesOfDay(now);
+      // Protect riders who went online/pinged today while waiting for 09:50 morning Auto-Assign (07:00-10:15 BKK)
+      const isMorningStandbyWindow = bkkMinutes >= 7 * 60 && bkkMinutes < 10 * 60 + 15;
 
       const staleRiderIds: string[] = [];
       for (const r of activeOnlineRiders) {
@@ -77,7 +86,11 @@ export async function ensureInactiveRidersOffline(now: Date = new Date()): Promi
           await recordRiderGpsTimestamp(r.id, now);
           continue;
         }
-        const lastMs = new Date(lastIso).getTime();
+        const lastDate = new Date(lastIso);
+        const lastMs = lastDate.getTime();
+        if (isMorningStandbyWindow && !isNaN(lastMs) && getBangkokDateKey(lastDate) === todayKey) {
+          continue;
+        }
         if (!isNaN(lastMs) && nowMs - lastMs >= timeoutMs) {
           staleRiderIds.push(r.id);
         }
