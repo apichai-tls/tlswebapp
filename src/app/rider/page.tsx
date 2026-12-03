@@ -1065,6 +1065,8 @@ export default function RiderPage() {
   const handleLogout = async () => {
     intendedStatusRef.current = null;
     intendedStatusDateRef.current = null;
+    isRiderOfflineRef.current = true;
+    activeRiderIdRef.current = undefined;
     sessionStorage.removeItem("riderWelcomedDate");
     sessionStorage.removeItem("riderWelcomed");
     if (activeRider && activeRider.status !== "offline") {
@@ -1192,9 +1194,37 @@ export default function RiderPage() {
       lastActiveTime.current = Date.now();
     };
 
+    const sendPresenceHeartbeat = () => {
+      const currentRiderId = activeRiderIdRef.current;
+      if (!currentRiderId || isRiderOfflineRef.current) return;
+      fetch('/api/rider-location', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
+        body: JSON.stringify({ riderId: currentRiderId, heartbeat: true }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.status && !isRiderOfflineRef.current) {
+            riderStore.updateRiderLocal(currentRiderId, {
+              status: data.status,
+              ...(data.gpsUpdatedAt ? { gpsUpdatedAt: data.gpsUpdatedAt } : {}),
+            });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        api.reconcileDelta().catch(() => {});
+        sendPresenceHeartbeat();
+      }
+    };
+
     window.addEventListener("touchstart", handleUserActivity, { passive: true });
     window.addEventListener("scroll", handleUserActivity, { passive: true });
     window.addEventListener("click", handleUserActivity, { passive: true });
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     if (typeof window !== "undefined" && "caches" in window) {
       caches.delete("tls-cache").catch(() => {});
@@ -1206,21 +1236,15 @@ export default function RiderPage() {
         return;
       }
       api.reconcileDelta().catch(() => {});
-      // If rider is actively interacting with the page, send a lightweight heartbeat so server presence stays fresh
-      const currentRiderId = activeRiderIdRef.current;
-      if (currentRiderId && Date.now() - lastActiveTime.current < 60000) {
-        fetch('/api/rider-location', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
-          body: JSON.stringify({ riderId: currentRiderId, heartbeat: true }),
-        }).catch(() => {});
-      }
+      // Keep server presence alive whenever rider is online with app open (even while parked waiting for 09:50)
+      sendPresenceHeartbeat();
     }, 30000);
 
     return () => {
       window.removeEventListener("touchstart", handleUserActivity);
       window.removeEventListener("scroll", handleUserActivity);
       window.removeEventListener("click", handleUserActivity);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(interval);
     };
   }, []);
@@ -1249,6 +1273,8 @@ export default function RiderPage() {
       intendedStatusRef.current = "online"; // ✅ lock intended status
       intendedStatusDateRef.current = todayBkk;
       intendedStatusSetAtRef.current = Date.now();
+      isRiderOfflineRef.current = false;
+      activeRiderIdRef.current = activeRider.id;
       riderStore.updateRider(activeRider.id, { status: "online" });
       sessionStorage.setItem("riderWelcomed", "true");
       sessionStorage.setItem("riderWelcomedDate", todayBkk);
@@ -1264,12 +1290,14 @@ export default function RiderPage() {
   // Only tracks & pushes GPS while rider is online or busy (paused when offline so yesterday's last coordinate is preserved).
   const activeRiderIdRef = useRef<string | undefined>(undefined);
   const isRiderOffline = !activeRider?.id || activeRider?.status === "offline";
+  const isRiderOfflineRef = useRef<boolean>(isRiderOffline);
+  isRiderOfflineRef.current = isRiderOffline;
+  activeRiderIdRef.current = !isRiderOffline && activeRider?.id ? activeRider.id : undefined;
   useEffect(() => {
     if (!activeRider?.id || isRiderOffline) {
       setGpsActive(false);
       return;
     }
-    activeRiderIdRef.current = activeRider.id;
 
     let lastPushedLat: number | null = null;
     let lastPushedLng: number | null = null;
@@ -2880,11 +2908,15 @@ export default function RiderPage() {
     if (newStatus === "online") {
       const todayBkk = getBangkokDateString();
       intendedStatusDateRef.current = todayBkk;
+      isRiderOfflineRef.current = false;
+      activeRiderIdRef.current = activeRider.id;
       sessionStorage.setItem("riderWelcomedDate", todayBkk);
       toast.success("You are now online!");
     } else {
       intendedStatusRef.current = null; // ✅ allow DB to sync when going offline intentionally
       intendedStatusDateRef.current = null;
+      isRiderOfflineRef.current = true;
+      activeRiderIdRef.current = undefined;
       toast("You are now offline.", { icon: "💤" });
     }
   }
