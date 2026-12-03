@@ -37,7 +37,7 @@ interface ServerSimSettings {
 const DEFAULT_SERVER_SIM_SETTINGS: ServerSimSettings = {
   maxRadiusKm: 6,
   maxActiveStops: 10,
-  maxDailyJobs: 40,
+  maxDailyJobs: 60,
   shiftEndHour: null,
   respectStrictTimeWindows: true,
   ignoreNonMeetupTimeWindows: false,
@@ -812,22 +812,47 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
           ? buildHistoricalDispatchAffinityProfile(dbJobs as unknown as Job[], 30)
           : null;
 
-        const hydratedForOpt = state.simTasks.map((s) => ({
-          ...s,
-          job: {
-            id: s.jobId,
-            branchId: s.branchId,
-            customerId: s.customerId,
-            customerName: s.customerName,
-            pickupLocation: s.targetLocation,
-            dropoffLocation: s.targetLocation,
-            scheduledAt: new Date(s.scheduledAtIso),
-          } as unknown as Job,
-          scheduledAt: new Date(s.scheduledAtIso),
-          isCompleted: Boolean(completedTimes[s.taskId]),
-          isReady: s.isReady !== false,
-          isCsoPaid: s.isCsoPaid !== false,
-        }));
+        const hydratedForOpt = state.simTasks.map((s) => {
+          const handoverMode: "lobby" | "meetup" = s.handoverMode || "lobby";
+          const laundryBranchId = s.laundryBranchId || s.branchId || "shop-head";
+          const handoverRemark =
+            handoverMode === "meetup"
+              ? "Pickup: Meet up | Delivery: Meet up"
+              : "Pickup: Leave at Lobby | Delivery: Leave at Lobby";
+          const sched = new Date(s.scheduledAtIso);
+          const isReady = s.isReady !== false;
+          const isCsoPaid = s.isCsoPaid !== false;
+          return {
+            ...s,
+            handoverMode,
+            laundryBranchId,
+            job: {
+              id: s.jobId,
+              type: s.legType,
+              branchId: s.branchId,
+              customerId: s.customerId,
+              customerName: s.customerName,
+              customerPhone: s.customerPhone,
+              pickupLocation: s.targetLocation,
+              dropoffLocation: s.targetLocation,
+              pickupCoords: s.targetCoords,
+              dropoffCoords: s.targetCoords,
+              status: s.legType === "pickup" ? "pickup" : "delivery",
+              subStatus: s.legType === "delivery" && isReady ? "ready" : undefined,
+              serviceSpeed: s.serviceSpeed,
+              remark: handoverRemark,
+              adminNotesJson: JSON.stringify({ processingBranchId: laundryBranchId }),
+              scheduledAt: sched,
+              pickupScheduledAt: sched,
+              deliveryScheduledAt: sched,
+              isStuck: false,
+            } as unknown as Job,
+            scheduledAt: sched,
+            isCompleted: Boolean(completedTimes[s.taskId]),
+            isReady,
+            isCsoPaid,
+          };
+        });
 
         const assignments = { ...state.assignments };
         const unassigned = hydratedForOpt.filter(
