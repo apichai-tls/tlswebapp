@@ -43,6 +43,44 @@ export type CopilotProposedAction =
       copyText: string;
     }
   | {
+      type: "record_order_payment";
+      label: string;
+      jobId: string;
+      customerName?: string;
+      amount: number;
+      paymentChannel: string;
+      paymentScope: "cso" | "shop" | "both";
+      note?: string;
+    }
+  | {
+      type: "record_petty_cash_expense";
+      label: string;
+      amount: number;
+      category: string;
+      description: string;
+      vendorName?: string;
+      invoiceNo?: string;
+      branchId?: string;
+      branchName?: string;
+      paymentMethod?: string;
+    }
+  | {
+      type: "update_order_status";
+      label: string;
+      jobId: string;
+      status: string;
+      subStatus?: string;
+      reason?: string;
+    }
+  | {
+      type: "assign_rider";
+      label: string;
+      jobId: string;
+      riderId: string;
+      riderName: string;
+      leg: "pickup" | "delivery" | "both";
+    }
+  | {
       type: "navigate_tab";
       label: string;
       tab: string;
@@ -255,7 +293,7 @@ export async function gatherStaffCopilotContext(params: {
       lower
     );
   const wantsRiders =
-    /rider|pickup|deliver|dispatch|driver|ไรเดอร์|รับผ้า|ส่งผ้า|จัดส่ง/.test(lower);
+    /rider|pickup|deliver|dispatch|driver|assign|ไรเดอร์|รับผ้า|ส่งผ้า|จัดส่ง|มอบหมาย/.test(lower);
   const wantsTasks =
     /task|ticket|complaint|issue|todo|assign|งาน|ร้องเรียน|ปัญหา|ติดตาม/.test(lower);
   const wantsSalesAndMarketing =
@@ -656,6 +694,10 @@ const STAFF_COPILOT_SCHEMA = {
               "add_job_note",
               "draft_customer_reply",
               "draft_marketing_campaign",
+              "record_order_payment",
+              "record_petty_cash_expense",
+              "update_order_status",
+              "assign_rider",
               "navigate_tab",
               "open_job",
               "open_create_job",
@@ -663,22 +705,36 @@ const STAFF_COPILOT_SCHEMA = {
           },
           label: { type: "string", description: "Short button/card title" },
           title: { type: "string", description: "For create_task: concise task title" },
-          description: { type: "string", description: "For create_task: clear task details" },
+          description: { type: "string", description: "For create_task or record_petty_cash_expense: clear details" },
           priority: {
             type: "string",
             enum: ["low", "medium", "high", "urgent"],
             description: "For create_task",
           },
-          jobId: { type: "string", description: "For create_task, add_job_note, or open_job: exact Order ID" },
+          jobId: { type: "string", description: "For create_task, add_job_note, open_job, record_order_payment, update_order_status, or assign_rider: exact Order ID" },
           assignedToName: { type: "string", description: "Optional staff/department name for create_task" },
-          note: { type: "string", description: "For add_job_note: internal staff note text to append" },
+          note: { type: "string", description: "For add_job_note or record_order_payment: internal staff note text" },
           channel: { type: "string", description: "For draft_customer_reply or draft_marketing_campaign: WhatsApp, LINE OA, Facebook/IG, or Email" },
-          customerName: { type: "string", description: "For draft_customer_reply" },
+          customerName: { type: "string", description: "For draft_customer_reply or record_order_payment" },
           replyText: { type: "string", description: "For draft_customer_reply: ready-to-send customer message" },
           campaignTitle: { type: "string", description: "For draft_marketing_campaign: catchy campaign name" },
           targetAudience: { type: "string", description: "For draft_marketing_campaign: e.g. Sukhumvit Condo Residents, Dormant VIP Members, Hotels/Airbnb" },
           offerHook: { type: "string", description: "For draft_marketing_campaign: key promo offer or value proposition" },
           copyText: { type: "string", description: "For draft_marketing_campaign: ready-to-post or broadcast marketing copy (EN/TH)" },
+          amount: { type: "number", description: "For record_order_payment or record_petty_cash_expense: exact THB amount" },
+          paymentChannel: { type: "string", description: "For record_order_payment: e.g. PromptPay, Cash / COD, Credit Card, Bank Transfer, Deduct Member, Beam Checkout" },
+          paymentScope: { type: "string", enum: ["cso", "shop", "both"], description: "For record_order_payment: whether marking CSO Paid, Shop Paid, or Both Paid" },
+          category: { type: "string", description: "For record_petty_cash_expense: e.g. Detergent & Chemicals, Fuel & Rider, Packaging & Supplies, Utilities & Rent, Equipment & Maintenance, Staff & Office, Other" },
+          vendorName: { type: "string", description: "For record_petty_cash_expense: vendor/supplier name if mentioned" },
+          invoiceNo: { type: "string", description: "For record_petty_cash_expense: receipt or invoice number if mentioned" },
+          branchId: { type: "string", description: "For record_petty_cash_expense: exact branch ID from branches list if known" },
+          branchName: { type: "string", description: "For record_petty_cash_expense: branch name" },
+          paymentMethod: { type: "string", description: "For record_petty_cash_expense: Cash, Transfer, or QR" },
+          status: { type: "string", description: "For update_order_status: pending, accepted, pickup, processing, billing, delivery, completed" },
+          subStatus: { type: "string", description: "For update_order_status: optional sub-status like Checker / Ready" },
+          riderId: { type: "string", description: "For assign_rider: exact rider ID from riders list" },
+          riderName: { type: "string", description: "For assign_rider: rider display name" },
+          leg: { type: "string", enum: ["pickup", "delivery", "both"], description: "For assign_rider: pickup, delivery, or both" },
           tab: {
             type: "string",
             enum: [
@@ -753,12 +809,13 @@ CAPABILITIES & RULES:
    - Connect their live numbers to real Thailand / Bangkok (Sukhumvit, Phatthanakan) & Pattaya laundry market opportunities: expat condo buildings, Airbnb/hotel linen turnarounds, seasonal bedding/duvet & rainy-season express drying promos, member wallet top-up bundles, VIP win-back campaigns, and corporate accounts.
    - Proactively offer ready-to-launch campaign ideas and propose a \`draft_marketing_campaign\` card with target audience, offer hook, and bilingual (EN / TH) broadcast or social copy they can copy in 1 click!
 3. **Grounded in Live Data**: Use ONLY real Order IDs, customer names, wallet balances, service prices, sales figures, voucher stats, riders, tasks, and SOP rules from LIVE_CONTEXT. Never invent numbers or prices. Live production data baseline is October 2026 onwards (June–Sept 2026 was testing).
-4. **Actionable 1-Click Assistance**: Whenever helpful, propose 1-click actions:
-   - \`draft_marketing_campaign\`: Ready-to-send WhatsApp/LINE broadcast, Facebook/IG post, or condo promo copy.
-   - \`create_task\`: Create a real Task (operations follow-up, complaint resolution, or marketing launch task).
-   - \`add_job_note\`: Record an internal timestamped note on a specific Order (\`jobId\`).
-   - \`draft_customer_reply\`: Ready-to-send polite CSO reply for WhatsApp/LINE/Email.
-   - \`open_job\`, \`open_create_job\`, or \`navigate_tab\`: Jump straight to the relevant order or screen.
+4. **Cross-Department Work Execution (1-Click Confirmation Cards)**: You are the hands-on assistant for **EVERY department** (CSO, Branch Operations, POS, Dispatch, Accounting/Petty Cash, Marketing/BD, Supplies, Management). Whenever a user asks you to perform a task, prepare the exact 1-click confirmation action card (and ask a brief clarifying question first ONLY if critical details like Order # or Amount are missing):
+   - **Accounting / Branch Expenses**: \`record_petty_cash_expense\` — record a Petty Cash expense with exact \`amount\`, \`category\`, \`description\`, optional \`vendorName\`, \`invoiceNo\`, \`branchId\`/\`branchName\`, and \`paymentMethod\`. Remind them to attach a receipt photo on the card for Thai accounting compliance.
+   - **CSO / POS / Billing Payments**: \`record_order_payment\` — verify the exact order & total in LIVE_CONTEXT, then propose recording payment (\`jobId\`, \`amount\`, \`paymentChannel\`, \`paymentScope\`: "cso" | "shop" | "both"). Warn if the amount differs from the order's total.
+   - **Operations / Branch Stage Updates**: \`update_order_status\` — move an order to \`pending\`, \`pickup\`, \`processing\`, \`billing\`, \`delivery\`, or \`completed\` (with optional \`subStatus\`).
+   - **Dispatch / Rider Assignment**: \`assign_rider\` — match the exact \`riderId\` and \`riderName\` from LIVE_CONTEXT \`riders\` and assign them to \`pickup\`, \`delivery\`, or \`both\` for \`jobId\`.
+   - **Marketing & Sales**: \`draft_marketing_campaign\` — ready-to-send WhatsApp/LINE broadcast or social promo copy (EN/TH).
+   - **Team Follow-ups & Customer Comms**: \`create_task\`, \`add_job_note\`, \`draft_customer_reply\`, \`open_job\`, \`open_create_job\`, or \`navigate_tab\`.
 5. **Role & Language Awareness**: Speak naturally in the exact language the user writes in (English, Thai / ภาษาไทย, or natural Thai-English mix). Current user: **${params.context.staffUser.name}** (Role: \`${params.context.staffUser.role}\`, Dept: \`${params.context.staffUser.department}\`, Branch: \`${params.context.staffUser.branchName}\`, Viewing: \`${params.context.staffUser.currentTab}\`). Do not expose sensitive executive fraud audits to non-executive staff.
 6. **Formatting**: Use clean Markdown (headings, bullet points, bold numbers, compact tables). Keep answers scannable and high-value inside the side drawer.
 7. Return valid JSON matching the requested schema.`;
@@ -859,6 +916,56 @@ CAPABILITIES & RULES:
                 offerHook: String(a.offerHook || ""),
                 channel: String(a.channel || "LINE OA / WhatsApp Broadcast"),
                 copyText: String(a.copyText),
+              };
+            case "record_order_payment":
+              if (!a.jobId || !(Number(a.amount) > 0)) return null;
+              return {
+                type: "record_order_payment",
+                label: String(a.label),
+                jobId: String(a.jobId).replace(/^#/, ""),
+                customerName: a.customerName ? String(a.customerName) : undefined,
+                amount: Math.round(Number(a.amount) * 100) / 100,
+                paymentChannel: String(a.paymentChannel || "PromptPay"),
+                paymentScope: (["cso", "shop", "both"].includes(a.paymentScope)
+                  ? a.paymentScope
+                  : "both") as "cso" | "shop" | "both",
+                note: a.note ? String(a.note) : undefined,
+              };
+            case "record_petty_cash_expense":
+              if (!(Number(a.amount) > 0) || !a.description) return null;
+              return {
+                type: "record_petty_cash_expense",
+                label: String(a.label),
+                amount: Math.round(Number(a.amount) * 100) / 100,
+                category: String(a.category || "Other"),
+                description: String(a.description),
+                vendorName: a.vendorName ? String(a.vendorName) : undefined,
+                invoiceNo: a.invoiceNo ? String(a.invoiceNo) : undefined,
+                branchId: a.branchId ? String(a.branchId) : undefined,
+                branchName: a.branchName ? String(a.branchName) : undefined,
+                paymentMethod: a.paymentMethod ? String(a.paymentMethod) : "Cash",
+              };
+            case "update_order_status":
+              if (!a.jobId || !a.status) return null;
+              return {
+                type: "update_order_status",
+                label: String(a.label),
+                jobId: String(a.jobId).replace(/^#/, ""),
+                status: String(a.status).toLowerCase(),
+                subStatus: a.subStatus ? String(a.subStatus) : undefined,
+                reason: a.reason ? String(a.reason) : undefined,
+              };
+            case "assign_rider":
+              if (!a.jobId || !a.riderId) return null;
+              return {
+                type: "assign_rider",
+                label: String(a.label),
+                jobId: String(a.jobId).replace(/^#/, ""),
+                riderId: String(a.riderId),
+                riderName: String(a.riderName || "Rider"),
+                leg: (["pickup", "delivery", "both"].includes(a.leg)
+                  ? a.leg
+                  : "both") as "pickup" | "delivery" | "both",
               };
             case "navigate_tab":
               if (!a.tab) return null;

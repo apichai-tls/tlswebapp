@@ -81,6 +81,7 @@ const AdminVerify = dynamic(() => import("@/components/admin-verify").then((m) =
 const AdminLogs = dynamic(() => import("@/components/admin-logs").then((m) => m.AdminLogs), { ssr: false, loading: TabLoadingFallback });
 const AdminReports = dynamic(() => import("@/components/admin-reports").then((m) => m.AdminReports), { ssr: false, loading: TabLoadingFallback });
 const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false, loading: TabLoadingFallback });
+const AdminReconciliation = dynamic(() => import("@/components/admin-reconciliation").then((m) => m.AdminReconciliation), { ssr: false, loading: TabLoadingFallback });
 const AdminBuildingReport = dynamic(() => import("@/components/admin-building-report").then((m) => m.AdminBuildingReport), { ssr: false, loading: TabLoadingFallback });
 const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then((m) => m.AdminMarketing), { ssr: false, loading: TabLoadingFallback });
 const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
@@ -161,6 +162,7 @@ import {
   Menu,
   Printer,
   Banknote,
+  Scale,
   PackageOpen,
   ExternalLink,
   Wallet,
@@ -333,7 +335,7 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
   const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
   useEffect(() => {
     if (activeTab === "inbox" && !hasOpenedInbox) {
@@ -405,7 +407,7 @@ function AdminPageContent() {
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -429,7 +431,7 @@ function AdminPageContent() {
     }
 
     // For all other roles: jump to the first tab they have access to (default is dashboard)
-    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
+    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
       "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
@@ -438,6 +440,7 @@ function AdminPageContent() {
       }
       if (user.role === 'admin') return true;
       if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'item-check') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
       return user.permissions?.includes(key) ?? false;
     };
@@ -460,7 +463,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -1247,6 +1250,7 @@ function AdminPageContent() {
     }
     if (user?.role === 'admin') return true;
     if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'supplies' || key === 'inbox') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
     return user?.permissions?.includes(key) ?? false;
   };
@@ -6808,7 +6812,7 @@ function AdminPageContent() {
             )}
 
             {/* Group 4: Management */}
-            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
+            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("reconciliation") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
             <div className="space-y-1">
               {!isSidebarCollapsed ? (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400 select-none">
@@ -6869,6 +6873,26 @@ function AdminPageContent() {
                       )}
                     </div>
                   )}
+                </motion.a>
+              )}
+
+              {hasAccess("reconciliation") && (
+                <motion.a
+                  href="#reconciliation"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("reconciliation"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "reconciliation"
+                      ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Bank & Gateway Reconciliation (กระทบยอดบัญชี)"
+                >
+                  {activeTab === "reconciliation" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                  )}
+                  <Scale size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Bank Reconciliation</span>}
                 </motion.a>
               )}
 
@@ -7354,6 +7378,22 @@ function AdminPageContent() {
                             {pettyCashPendingCount}
                           </span>
                         )}
+                      </a>
+                    )}
+                    {hasAccess("reconciliation") && (
+                      <a
+                        href="#reconciliation"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("reconciliation");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "reconciliation" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Scale size={17} className={activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Bank Reconciliation</span>
                       </a>
                     )}
                     {hasAccess("building-report") && (
@@ -13431,6 +13471,20 @@ function AdminPageContent() {
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
           {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}
           {activeTab === "petty-cash" && hasAccess("petty-cash") && <AdminPettyCash currentUser={user} />}
+          {activeTab === "reconciliation" && hasAccess("reconciliation") && (
+            <AdminReconciliation
+              shops={shopLocations}
+              onOpenJobById={(jobId) => {
+                const found = jobs.find((j) => j.id === jobId);
+                if (found) {
+                  stableHandleEditFullJob(found);
+                } else {
+                  handleTabChange("jobs");
+                  toast.info(`Switched to All Jobs — search #${jobId} to inspect.`);
+                }
+              }}
+            />
+          )}
           {activeTab === "building-report" && hasAccess("building-report") && <AdminBuildingReport onViewJob={stableHandleEditFullJob} />}
           {activeTab === "marketing" && hasAccess("marketing") && <AdminMarketing onViewJob={stableHandleEditFullJob} />}
           {activeTab === "top-spenders" && hasAccess("top-spenders") && <AdminTopSpenders onViewJob={stableHandleEditFullJob} />}

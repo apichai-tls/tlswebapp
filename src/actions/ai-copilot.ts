@@ -2,6 +2,7 @@
 
 import { prisma } from "@/lib/prisma";
 import { assertServerActionAuthorized } from "@/lib/server-auth";
+import { createPettyCashTransactionAction } from "@/actions/db";
 import {
   loadModelRoutingConfig,
   loadResolvedGeminiApiKey,
@@ -208,6 +209,371 @@ export async function executeCopilotAddJobNoteAction(params: {
     return {
       success: false,
       error: error?.message || "Failed to add note to order.",
+    };
+  }
+}
+
+export async function executeCopilotRecordOrderPaymentAction(params: {
+  jobId: string;
+  amount: number;
+  paymentChannel: string;
+  paymentScope: "cso" | "shop" | "both";
+  note?: string;
+}): Promise<{
+  success: boolean;
+  data?: { jobId: string; paymentChannel: string; amount: number };
+  error?: string;
+}> {
+  try {
+    const actor = await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ["rider"],
+    });
+
+    const cleanJobId = (params.jobId || "").replace(/^#/, "").trim();
+    const amt = Math.round((Number(params.amount) || 0) * 100) / 100;
+    if (!cleanJobId || amt <= 0) {
+      return { success: false, error: "Valid Order ID and payment amount (> 0) are required." };
+    }
+
+    const job = await prisma.job.findUnique({
+      where: { id: cleanJobId },
+      select: {
+        id: true,
+        isPaid: true,
+        isShopPaid: true,
+        totalAmount: true,
+        fee: true,
+        adminNotesJson: true,
+      },
+    });
+    if (!job) {
+      return { success: false, error: `Order #${cleanJobId} not found.` };
+    }
+
+    // Fraud safety guardrail: prevent overwriting an already fully paid bill via AI Assistant
+    if (job.isPaid && job.isShopPaid) {
+      return {
+        success: false,
+        error: `Order #${cleanJobId} is already marked fully paid (CSO + Shop). Please open the order directly to review or adjust.`,
+      };
+    }
+
+    const now = new Date();
+    const actorName = actor.name || actor.email?.split("@")[0] || "Staff";
+    const channel = (params.paymentChannel || "PromptPay").trim();
+    const scope = params.paymentScope || "both";
+
+    let notes: any[] = [];
+    if (job.adminNotesJson) {
+      try {
+        const parsed = JSON.parse(job.adminNotesJson);
+        if (Array.isArray(parsed)) notes = parsed;
+      } catch {}
+    }
+
+    notes.push({
+      id: `ai-pay-${Date.now()}`,
+      text: `Recorded payment ฿${amt.toLocaleString()} via ${channel} (${scope.toUpperCase()} Paid)${
+        params.note ? ` — ${params.note}` : ""
+      }`,
+      author: `${actorName} (via TLS AI Assistant)`,
+      createdAt: now.toISOString(),
+    });
+
+    const updateData: Record<string, any> = {
+      paymentChannel: channel,
+      paymentMethod: channel,
+      adminNotesJson: JSON.stringify(notes),
+    };
+    if (scope === "cso" || scope === "both") {
+      updateData.isPaid = true;
+      updateData.csoPaidAt = now;
+    }
+    if (scope === "shop" || scope === "both") {
+      updateData.isShopPaid = true;
+      updateData.shopPaidAt = now;
+    }
+
+    await prisma.job.update({
+      where: { id: cleanJobId },
+      data: updateData,
+    });
+
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: "job",
+          entityId: cleanJobId,
+          action: "RECORD_PAYMENT_VIA_AI_ASSISTANT",
+          userId: actor.id,
+          userName: actorName,
+          details: JSON.stringify({
+            amount: amt,
+            paymentChannel: channel,
+            paymentScope: scope,
+            orderTotal: job.totalAmount ?? job.fee ?? 0,
+            note: params.note || null,
+          }),
+        },
+      })
+      .catch(() => {});
+
+    return { success: true, data: { jobId: cleanJobId, paymentChannel: channel, amount: amt } };
+  } catch (error: any) {
+    console.error("executeCopilotRecordOrderPaymentAction failed:", error);
+    return {
+      success: false,
+      error: error?.message || "Failed to record order payment.",
+    };
+  }
+}
+
+export async function executeCopilotRecordPettyCashAction(params: {
+  amount: number;
+  category: string;
+  description: string;
+  vendorName?: string;
+  invoiceNo?: string;
+  branchId?: string;
+  paymentMethod?: string;
+  receiptUrls?: string[];
+}): Promise<{
+  success: boolean;
+  data?: { id: string; amount: number; category: string };
+  error?: string;
+}> {
+  try {
+    const actor = await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ["rider"],
+    });
+
+    const amt = Math.round((Number(params.amount) || 0) * 100) / 100;
+    const desc = (params.description || "").trim();
+    if (amt <= 0 || !desc) {
+      return { success: false, error: "Valid expense amount (> 0) and description are required." };
+    }
+
+    const actorName = actor.name || actor.email?.split("@")[0] || "Staff";
+    const resolvedBranchId = params.branchId?.trim() || actor.branchId || null;
+
+    const res = await createPettyCashTransactionAction({
+      type: "EXPENSE",
+      amount: amt,
+      holderId: actor.id,
+      holderName: actorName,
+      branchId: resolvedBranchId,
+      category: (params.category || "Other").trim(),
+      description: desc,
+      vendorName: params.vendorName?.trim() || null,
+      invoiceNo: params.invoiceNo?.trim() || null,
+      paymentMethod: (params.paymentMethod || "Cash").trim(),
+      receiptUrls: Array.isArray(params.receiptUrls) ? params.receiptUrls : [],
+      transactionDate: new Date(),
+    });
+
+    if (!res.success || !res.id) {
+      return { success: false, error: res.error || "Failed to record petty cash expense." };
+    }
+
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: "petty_cash",
+          entityId: res.id,
+          action: "RECORD_PETTY_CASH_VIA_AI_ASSISTANT",
+          userId: actor.id,
+          userName: actorName,
+          details: JSON.stringify({
+            amount: amt,
+            category: params.category,
+            description: desc,
+            invoiceNo: params.invoiceNo || null,
+            hasReceipt: Boolean(params.receiptUrls && params.receiptUrls.length > 0),
+          }),
+        },
+      })
+      .catch(() => {});
+
+    return {
+      success: true,
+      data: { id: res.id, amount: amt, category: (params.category || "Other").trim() },
+    };
+  } catch (error: any) {
+    console.error("executeCopilotRecordPettyCashAction failed:", error);
+    return {
+      success: false,
+      error: error?.message || "Failed to record petty cash expense.",
+    };
+  }
+}
+
+export async function executeCopilotUpdateOrderStatusAction(params: {
+  jobId: string;
+  status: string;
+  subStatus?: string;
+  reason?: string;
+}): Promise<{
+  success: boolean;
+  data?: { jobId: string; status: string };
+  error?: string;
+}> {
+  try {
+    const actor = await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ["rider"],
+    });
+
+    const cleanJobId = (params.jobId || "").replace(/^#/, "").trim();
+    const nextStatus = (params.status || "").trim().toLowerCase();
+    const allowedStatuses = [
+      "tba",
+      "pending",
+      "accepted",
+      "pickup",
+      "picked_up",
+      "processing",
+      "billing",
+      "delivery",
+      "completed",
+    ];
+    if (!cleanJobId || !allowedStatuses.includes(nextStatus)) {
+      return {
+        success: false,
+        error: `Invalid Order ID or status "${nextStatus}". Allowed: ${allowedStatuses.join(", ")}.`,
+      };
+    }
+
+    const job = await prisma.job.findUnique({
+      where: { id: cleanJobId },
+      select: { id: true, status: true, adminNotesJson: true },
+    });
+    if (!job) {
+      return { success: false, error: `Order #${cleanJobId} not found.` };
+    }
+
+    const now = new Date();
+    const actorName = actor.name || actor.email?.split("@")[0] || "Staff";
+    let notes: any[] = [];
+    if (job.adminNotesJson) {
+      try {
+        const parsed = JSON.parse(job.adminNotesJson);
+        if (Array.isArray(parsed)) notes = parsed;
+      } catch {}
+    }
+
+    notes.push({
+      id: `ai-st-${Date.now()}`,
+      text: `Status changed: ${job.status} → ${nextStatus}${
+        params.subStatus ? ` (${params.subStatus})` : ""
+      }${params.reason ? ` — ${params.reason}` : ""}`,
+      author: `${actorName} (via TLS AI Assistant)`,
+      createdAt: now.toISOString(),
+    });
+
+    await prisma.job.update({
+      where: { id: cleanJobId },
+      data: {
+        status: nextStatus,
+        ...(params.subStatus !== undefined ? { subStatus: params.subStatus } : {}),
+        ...(nextStatus === "completed" ? { completedAt: now } : {}),
+        adminNotesJson: JSON.stringify(notes),
+      },
+    });
+
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: "job",
+          entityId: cleanJobId,
+          action: "UPDATE_STATUS_VIA_AI_ASSISTANT",
+          userId: actor.id,
+          userName: actorName,
+          details: JSON.stringify({
+            from: job.status,
+            to: nextStatus,
+            subStatus: params.subStatus || null,
+            reason: params.reason || null,
+          }),
+        },
+      })
+      .catch(() => {});
+
+    return { success: true, data: { jobId: cleanJobId, status: nextStatus } };
+  } catch (error: any) {
+    console.error("executeCopilotUpdateOrderStatusAction failed:", error);
+    return {
+      success: false,
+      error: error?.message || "Failed to update order status.",
+    };
+  }
+}
+
+export async function executeCopilotAssignRiderAction(params: {
+  jobId: string;
+  riderId: string;
+  leg: "pickup" | "delivery" | "both";
+}): Promise<{
+  success: boolean;
+  data?: { jobId: string; riderName: string; leg: string };
+  error?: string;
+}> {
+  try {
+    const actor = await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ["rider"],
+    });
+
+    const cleanJobId = (params.jobId || "").replace(/^#/, "").trim();
+    const cleanRiderId = (params.riderId || "").trim();
+    if (!cleanJobId || !cleanRiderId) {
+      return { success: false, error: "Order ID and Rider are required." };
+    }
+
+    const [job, rider] = await Promise.all([
+      prisma.job.findUnique({ where: { id: cleanJobId }, select: { id: true } }),
+      prisma.rider.findUnique({
+        where: { id: cleanRiderId },
+        select: { id: true, name: true, nickname: true, isActive: true },
+      }),
+    ]);
+
+    if (!job) return { success: false, error: `Order #${cleanJobId} not found.` };
+    if (!rider || !rider.isActive) return { success: false, error: "Selected rider is not active." };
+
+    const leg = params.leg || "both";
+    const updateData: Record<string, any> = { riderId: rider.id };
+    if (leg === "pickup" || leg === "both") updateData.pickupRiderId = rider.id;
+    if (leg === "delivery" || leg === "both") updateData.deliveryRiderId = rider.id;
+
+    await prisma.job.update({
+      where: { id: cleanJobId },
+      data: updateData,
+    });
+
+    const actorName = actor.name || actor.email?.split("@")[0] || "Staff";
+    const riderLabel = rider.nickname ? `${rider.name} (${rider.nickname})` : rider.name;
+
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: "job",
+          entityId: cleanJobId,
+          action: "ASSIGN_RIDER_VIA_AI_ASSISTANT",
+          userId: actor.id,
+          userName: actorName,
+          details: JSON.stringify({ riderId: rider.id, riderName: riderLabel, leg }),
+        },
+      })
+      .catch(() => {});
+
+    return { success: true, data: { jobId: cleanJobId, riderName: riderLabel, leg } };
+  } catch (error: any) {
+    console.error("executeCopilotAssignRiderAction failed:", error);
+    return {
+      success: false,
+      error: error?.message || "Failed to assign rider.",
     };
   }
 }
