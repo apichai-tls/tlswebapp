@@ -83,7 +83,6 @@ const AdminAllJobs = dynamic(() => import("@/components/admin-all-jobs").then((m
 const AdminRiders = dynamic(() => import("@/components/admin-riders").then((m) => m.AdminRiders), { ssr: false, loading: TabLoadingFallback });
 const AdminPOS = dynamic(() => import("@/components/admin-pos").then((m) => m.AdminPOS), { ssr: false, loading: TabLoadingFallback });
 const AdminServiceMenu = dynamic(() => import("@/components/admin-service-menu").then((m) => m.AdminServiceMenu), { ssr: false, loading: TabLoadingFallback });
-const AdminPriceLists = dynamic(() => import("@/components/admin-price-lists").then((m) => m.AdminPriceLists), { ssr: false, loading: TabLoadingFallback });
 const AdminCRM = dynamic(() => import("@/components/admin-crm").then((m) => m.AdminCRM), { ssr: false, loading: TabLoadingFallback });
 const AdminSettings = dynamic(() => import("@/components/admin-settings").then((m) => m.AdminSettings), { ssr: false, loading: TabLoadingFallback });
 const AdminUsers = dynamic(() => import("@/components/admin-users").then((m) => m.AdminUsers), { ssr: false, loading: TabLoadingFallback });
@@ -6722,33 +6721,6 @@ function AdminPageContent() {
                   </motion.a>
                 )}
 
-                {(hasAccess("settings") || hasAccess("services")) && (
-                  <motion.a
-                    href="#price-lists"
-                    onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("price-lists"); }}
-                    whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
-                    className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
-                      activeTab === "price-lists"
-                        ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
-                    }`}
-                    title="Dynamic Price Lists"
-                  >
-                    {activeTab === "price-lists" && !isSidebarCollapsed && (
-                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
-                    )}
-                    <SlidersHorizontal size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "price-lists" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
-                    {!isSidebarCollapsed && (
-                      <div className="flex items-center justify-between flex-1 min-w-0">
-                        <span className="truncate">Price Lists</span>
-                        <span className="ml-auto px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
-                          {priceLists.length}
-                        </span>
-                      </div>
-                    )}
-                  </motion.a>
-                )}
-
                 {hasAccess("marketing") && (
                   <motion.a
                     href="#marketing"
@@ -7306,25 +7278,6 @@ function AdminPageContent() {
                           <span>Service Menu</span>
                         </a>
                       )}
-                      {(hasAccess("settings") || hasAccess("services")) && (
-                        <a
-                          href="#price-lists"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            handleTabChange("price-lists");
-                            setIsMobileMenuOpen(false);
-                          }}
-                          className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
-                            activeTab === "price-lists" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
-                          }`}
-                        >
-                          <SlidersHorizontal size={17} className={activeTab === "price-lists" ? "text-indigo-600" : "text-slate-400"} />
-                          <span>Price Lists</span>
-                          <span className="ml-auto px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
-                            {priceLists.length}
-                          </span>
-                        </a>
-                      )}
                       {hasAccess("marketing") && (
                         <a
                           href="#marketing"
@@ -7671,7 +7624,6 @@ function AdminPageContent() {
                 tasks: { section: "Operations", title: "Task Management", subtitle: "Team assignments, checklists & SLA tracking" },
                 customers: { section: "Sales & CRM", title: "Customers (CRM)", subtitle: "Profiles, corporate accounts, wallets & vouchers" },
                 services: { section: "Sales & CRM", title: "Service Menu", subtitle: "Pricing tiers, laundry packages & catalog" },
-                "price-lists": { section: "Sales & CRM", title: "Dynamic Price Lists", subtitle: "Corporate B2B contracts & custom customer price overrides" },
                 marketing: { section: "Sales & CRM", title: "Marketing & Promos", subtitle: "Campaigns, vouchers & customer acquisition" },
                 "top-spenders": { section: "Sales & CRM", title: "Top Spenders & Loyalty (฿)", subtitle: "Members, VIP & Corporate leaderboards by Baht spent, top-ups & service frequency" },
                 dispatch: { section: "Fleet & Map", title: "Dispatch Schedule", subtitle: "Rider shifts, pickup & delivery routing" },
@@ -13683,7 +13635,6 @@ function AdminPageContent() {
           {activeTab === "map" && hasAccess("map") && <AdminLiveMap />}
           {activeTab === "pos" && hasAccess("pos") && <AdminPOS />}
           {activeTab === "services" && hasAccess("services") && <AdminServiceMenu />}
-          {activeTab === "price-lists" && (hasAccess("settings") || hasAccess("services")) && <AdminPriceLists />}
           {activeTab === "customers" && hasAccess("customers") && (
             <AdminCRM 
               onTopUp={stableHandleTopUp} 
@@ -13702,7 +13653,7 @@ function AdminPageContent() {
               initialSubTab={((typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("subtab") : "duplicates") as any) || "duplicates"}
             />
           )}
-          {activeTab === "settings" && hasAccess("settings") && <AdminSettings onOpenPriceLists={() => handleTabChange("price-lists")} />}
+          {activeTab === "settings" && hasAccess("settings") && <AdminSettings />}
           {activeTab === "users" && hasAccess("users") && <AdminUsers />}
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
           {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}
