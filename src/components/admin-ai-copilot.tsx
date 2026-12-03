@@ -21,6 +21,10 @@ import {
   PlusCircle,
   ArrowRight,
   Database,
+  CreditCard,
+  Receipt,
+  Truck,
+  RefreshCw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -29,6 +33,10 @@ import {
   askStaffCopilotAction,
   executeCopilotCreateTaskAction,
   executeCopilotAddJobNoteAction,
+  executeCopilotRecordOrderPaymentAction,
+  executeCopilotRecordPettyCashAction,
+  executeCopilotUpdateOrderStatusAction,
+  executeCopilotAssignRiderAction,
 } from "@/actions/ai-copilot";
 import type { CopilotProposedAction } from "@/lib/ai-brain/staff-copilot";
 
@@ -118,12 +126,18 @@ function getStarterPrompts(activeTab: string): string[] {
         "Suggest 2 high-ROI marketing campaigns for Bangkok & Pattaya condo/hotel customers with ready-to-send EN/TH copy",
         "Review our voucher redemption performance and how to boost VIP & member retention",
       ];
+    case "petty-cash":
+      return [
+        "Record a petty cash expense for detergent or fuel today",
+        "Guide me step-by-step on submitting a Thai accounting compliant petty cash claim",
+        "Check if any completed orders are still unpaid",
+      ];
     default:
       return [
-        "Guide me step-by-step on how to use this screen and solve common issues",
+        "Record a payment for an order or log a petty cash expense",
+        "What orders are stuck, unpaid, or need a rider assigned right now?",
         "Analyze our recent sales trends, top services, and suggest a marketing campaign",
-        "What orders are stuck or need attention right now?",
-        "Help me draft a polite Thai/English customer reply for WhatsApp",
+        "Guide me step-by-step on how to use this screen and solve common issues",
       ];
   }
 }
@@ -148,7 +162,7 @@ export function AdminAiCopilot({
   const makeWelcomeMessage = (): CopilotMessage => ({
     id: "welcome",
     role: "assistant",
-    content: `Hi **${staffName}**! 👋 I'm your **TLS AI Assistant** (powered by your built-in AI Brain).\n\nI'm here to help you with:\n- **System Guidance & Troubleshooting** — step-by-step help whenever you're stuck on any screen or workflow\n- **Sales Trends & Marketing** — analyze live revenue velocity, customer segments, vouchers, and draft ready-to-send EN/TH promos\n- **Daily Operations** — look up live orders, customers, wallet balances & prices, draft customer replies, or create tasks/notes in 1 click\n\n*Chat with me naturally in English or ภาษาไทย!*`,
+    content: `Hi **${staffName}**! 👋 I'm your **TLS AI Assistant** — your hands-on work assistant across every department.\n\nJust tell me what you need done:\n- **Accounting & Payments** — record order payments & log petty cash expenses\n- **Operations & Dispatch** — move order stages, assign riders, add order notes & create tasks\n- **CSO, Sales & Marketing** — look up orders/customers/prices, draft EN/TH replies, analyze sales trends & build promo campaigns\n- **System Coach** — step-by-step guidance whenever you're stuck\n\n*Chat with me naturally in English or ภาษาไทย!*`,
     suggestedFollowUps: getStarterPrompts(activeTab).slice(0, 3),
   });
 
@@ -298,6 +312,105 @@ export function AdminAiCopilot({
           toast.success(`Note added to Order #${action.jobId}`);
         } else {
           toast.error(res.error || "Failed to add order note");
+        }
+      } finally {
+        setExecutingKey(null);
+      }
+      return;
+    }
+
+    if (action.type === "record_order_payment") {
+      setExecutingKey(actionKey);
+      try {
+        const res = await executeCopilotRecordOrderPaymentAction({
+          jobId: action.jobId,
+          amount: action.amount,
+          paymentChannel: action.paymentChannel,
+          paymentScope: action.paymentScope,
+          note: action.note,
+        });
+        if (res.success && res.data) {
+          setExecutedKeys((prev) => ({
+            ...prev,
+            [actionKey]: `Recorded ฿${res.data!.amount.toLocaleString()} (${res.data!.paymentChannel}) on #${res.data!.jobId}`,
+          }));
+          toast.success(`Payment recorded on Order #${res.data.jobId}`);
+        } else {
+          toast.error(res.error || "Failed to record payment");
+        }
+      } finally {
+        setExecutingKey(null);
+      }
+      return;
+    }
+
+    if (action.type === "record_petty_cash_expense") {
+      setExecutingKey(actionKey);
+      try {
+        const res = await executeCopilotRecordPettyCashAction({
+          amount: action.amount,
+          category: action.category,
+          description: action.description,
+          vendorName: action.vendorName,
+          invoiceNo: action.invoiceNo,
+          branchId: action.branchId,
+          paymentMethod: action.paymentMethod,
+        });
+        if (res.success && res.data) {
+          setExecutedKeys((prev) => ({
+            ...prev,
+            [actionKey]: `Recorded Petty Cash ฿${res.data!.amount.toLocaleString()} (${res.data!.category})`,
+          }));
+          toast.success(`Petty Cash expense recorded (฿${res.data.amount.toLocaleString()})`);
+        } else {
+          toast.error(res.error || "Failed to record petty cash expense");
+        }
+      } finally {
+        setExecutingKey(null);
+      }
+      return;
+    }
+
+    if (action.type === "update_order_status") {
+      setExecutingKey(actionKey);
+      try {
+        const res = await executeCopilotUpdateOrderStatusAction({
+          jobId: action.jobId,
+          status: action.status,
+          subStatus: action.subStatus,
+          reason: action.reason,
+        });
+        if (res.success && res.data) {
+          setExecutedKeys((prev) => ({
+            ...prev,
+            [actionKey]: `Moved Order #${res.data!.jobId} → ${res.data!.status.toUpperCase()}`,
+          }));
+          toast.success(`Order #${res.data.jobId} moved to ${res.data.status}`);
+        } else {
+          toast.error(res.error || "Failed to update order status");
+        }
+      } finally {
+        setExecutingKey(null);
+      }
+      return;
+    }
+
+    if (action.type === "assign_rider") {
+      setExecutingKey(actionKey);
+      try {
+        const res = await executeCopilotAssignRiderAction({
+          jobId: action.jobId,
+          riderId: action.riderId,
+          leg: action.leg,
+        });
+        if (res.success && res.data) {
+          setExecutedKeys((prev) => ({
+            ...prev,
+            [actionKey]: `Assigned ${res.data!.riderName} (${res.data!.leg}) to #${res.data!.jobId}`,
+          }));
+          toast.success(`Assigned ${res.data.riderName} to Order #${res.data.jobId}`);
+        } else {
+          toast.error(res.error || "Failed to assign rider");
         }
       } finally {
         setExecutingKey(null);
@@ -664,6 +777,204 @@ export function AdminAiCopilot({
                                           <ExternalLink size={11} className="mr-1" /> Marketing
                                         </Button>
                                       </div>
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "record_order_payment") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-emerald-300 bg-emerald-50/60 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-emerald-800 flex items-center gap-1">
+                                          <CreditCard size={12} />
+                                          Record Order Payment
+                                        </span>
+                                        <span className="font-mono text-[10px] font-black px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-900">
+                                          #{act.jobId}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-baseline justify-between gap-2">
+                                        <span className="text-base font-black text-emerald-900">
+                                          ฿{act.amount.toLocaleString()}
+                                        </span>
+                                        <span className="text-[10.5px] font-bold text-emerald-800">
+                                          {act.paymentChannel} · {act.paymentScope.toUpperCase()} Paid
+                                        </span>
+                                      </div>
+                                      {act.customerName && (
+                                        <div className="text-[11px] text-slate-600">
+                                          Customer: <strong>{act.customerName}</strong>
+                                        </div>
+                                      )}
+                                      {doneMsg ? (
+                                        <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                                          <CheckCircle2 size={13} /> {doneMsg}
+                                        </div>
+                                      ) : (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          disabled={isBusy}
+                                          onClick={() => handleExecuteAction(actionKey, act)}
+                                          className="w-full h-8 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 size={12} className="animate-spin" />
+                                          ) : (
+                                            <CreditCard size={12} />
+                                          )}
+                                          <span>{isBusy ? "Recording Payment..." : `Confirm & Record ฿${act.amount.toLocaleString()}`}</span>
+                                        </Button>
+                                      )}
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "record_petty_cash_expense") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-rose-200 bg-rose-50/50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-rose-800 flex items-center gap-1">
+                                          <Receipt size={12} />
+                                          Record Petty Cash Expense
+                                        </span>
+                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-rose-200 text-rose-700">
+                                          {act.category}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-baseline justify-between gap-2">
+                                        <span className="text-base font-black text-rose-900">
+                                          ฿{act.amount.toLocaleString()}
+                                        </span>
+                                        <span className="text-[10.5px] font-bold text-slate-600">
+                                          {act.paymentMethod || "Cash"}
+                                          {act.branchName ? ` · ${act.branchName}` : ""}
+                                        </span>
+                                      </div>
+                                      <p className="text-[11px] text-slate-700 bg-white/80 border border-rose-100 rounded-lg p-2">
+                                        {act.description}
+                                        {act.vendorName ? ` · Vendor: ${act.vendorName}` : ""}
+                                        {act.invoiceNo ? ` · Inv: ${act.invoiceNo}` : ""}
+                                      </p>
+                                      {doneMsg ? (
+                                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                                          <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                                            <CheckCircle2 size={13} /> {doneMsg}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => onNavigateTab("petty-cash")}
+                                            className="text-[10.5px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                                          >
+                                            Attach Receipt →
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          disabled={isBusy}
+                                          onClick={() => handleExecuteAction(actionKey, act)}
+                                          className="w-full h-8 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 size={12} className="animate-spin" />
+                                          ) : (
+                                            <Receipt size={12} />
+                                          )}
+                                          <span>{isBusy ? "Recording Expense..." : `Confirm & Log ฿${act.amount.toLocaleString()} Expense`}</span>
+                                        </Button>
+                                      )}
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "update_order_status") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-sky-200 bg-sky-50/50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-sky-800 flex items-center gap-1">
+                                          <RefreshCw size={12} />
+                                          Update Order Stage
+                                        </span>
+                                        <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-sky-200 text-sky-900">
+                                          #{act.jobId} → {act.status.toUpperCase()}
+                                        </span>
+                                      </div>
+                                      {act.reason && (
+                                        <p className="text-[11px] text-slate-600">{act.reason}</p>
+                                      )}
+                                      {doneMsg ? (
+                                        <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                                          <CheckCircle2 size={13} /> {doneMsg}
+                                        </div>
+                                      ) : (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          disabled={isBusy}
+                                          onClick={() => handleExecuteAction(actionKey, act)}
+                                          className="w-full h-8 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 size={12} className="animate-spin" />
+                                          ) : (
+                                            <RefreshCw size={12} />
+                                          )}
+                                          <span>{isBusy ? "Updating..." : `Confirm Move #${act.jobId} to ${act.status.toUpperCase()}`}</span>
+                                        </Button>
+                                      )}
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "assign_rider") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-indigo-800 flex items-center gap-1">
+                                          <Truck size={12} />
+                                          Assign Rider ({act.leg})
+                                        </span>
+                                        <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-900">
+                                          #{act.jobId}
+                                        </span>
+                                      </div>
+                                      <div className="text-xs font-black text-slate-900">
+                                        Rider: {act.riderName}
+                                      </div>
+                                      {doneMsg ? (
+                                        <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                                          <CheckCircle2 size={13} /> {doneMsg}
+                                        </div>
+                                      ) : (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          disabled={isBusy}
+                                          onClick={() => handleExecuteAction(actionKey, act)}
+                                          className="w-full h-8 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 size={12} className="animate-spin" />
+                                          ) : (
+                                            <Truck size={12} />
+                                          )}
+                                          <span>{isBusy ? "Assigning..." : `Confirm Assign ${act.riderName}`}</span>
+                                        </Button>
+                                      )}
                                     </div>
                                   );
                                 }
