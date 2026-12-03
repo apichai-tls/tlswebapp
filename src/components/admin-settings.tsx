@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore, useMemo } from "react";
 import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock } from "lucide-react";
-import { priceListStore, serviceStore, shopStore, settingsStore, type PriceList, type PriceListItem, type ShopLocation } from "@/lib/store";
+import { priceListStore, shopStore, settingsStore, type ShopLocation } from "@/lib/store";
 import { 
   type PaymentChannelItem, 
   type PaymentChannelType, 
@@ -21,6 +21,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogD
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { LocationInput } from "@/components/location-input";
+import { AdminPriceLists } from "@/components/admin-price-lists";
 import { getWiseLiveBalancesAction, getWiseRecentTransactionsAction, testWiseApiConnectionAction, saveWiseApiCredentialsAction } from "@/actions/wise";
 import type { WiseBalanceItem, WiseActivityItem } from "@/lib/wise";
 import { testLineOaConnectionAction, saveLineOaSettingsAction, getLineOaContactsAction, syncLineOaFollowersAction } from "@/actions/line";
@@ -43,19 +44,11 @@ import {
   type SupplyRolePermissionEntry,
 } from "@/types/supply-order";
 
-export function AdminSettings() {
+export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => void } = {}) {
   const priceLists = useSyncExternalStore(priceListStore.subscribe, priceListStore.getSnapshot, priceListStore.getSnapshot);
-  const services = useSyncExternalStore(serviceStore.subscribe, serviceStore.getSnapshot, serviceStore.getSnapshot);
   const shopLocations = useSyncExternalStore(shopStore.subscribe, shopStore.getSnapshot, shopStore.getSnapshot);
   const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
 
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [editingList, setEditingList] = useState<PriceList | null>(null);
-  const [name, setName] = useState("");
-  const [servicePrices, setServicePrices] = useState<Record<string, number>>({});
-  const [isCorporateCatalog, setIsCorporateCatalog] = useState(true);
-  const [customItems, setCustomItems] = useState<PriceListItem[]>([]);
-  const [catalogSearch, setCatalogSearch] = useState("");
   const [showGoogleApiKey, setShowGoogleApiKey] = useState(false);
   const [activeSettingsTab, setActiveSettingsTab] = useState<"all" | "pricing" | "branches" | "payments" | "pos" | "permissions" | "system">("all");
   const [settingsSearch, setSettingsSearch] = useState("");
@@ -840,149 +833,7 @@ export function AdminSettings() {
     }
   };
 
-  const handleDuplicate = (baseList: PriceList) => {
-    setName(`${baseList.name} (Copy)`);
-    const isCorp = Boolean(baseList.isCorporate || (baseList.customItems && baseList.customItems.length > 0));
-    setIsCorporateCatalog(isCorp);
-    if (isCorp && baseList.customItems) {
-      setCustomItems(baseList.customItems.map(it => ({
-        ...it,
-        id: `ITEM-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`
-      })));
-    } else {
-      setCustomItems([]);
-    }
-    setServicePrices({ ...baseList.servicePrices });
-    setEditingList(null);
-    setIsModalOpen(true);
-  };
-
-  const originalPriceListRef = useRef<{
-    baseName: string;
-    baseIsCorporate: boolean;
-    baseServicePrices: Record<string, number>;
-    baseCustomItems: PriceListItem[];
-  } | null>(null);
-
   const originalShopRef = useRef<ShopLocation | null>(null);
-
-  const applyPriceListToForm = (list: PriceList) => {
-    setEditingList(list);
-    setName(list.name);
-    const isCorp = Boolean(list.isCorporate || (list.customItems && list.customItems.length > 0));
-    setIsCorporateCatalog(isCorp);
-    const clonedItems = isCorp && list.customItems ? list.customItems.map((it) => ({ ...it })) : [];
-    const clonedPrices = { ...(list.servicePrices || {}) };
-    setCustomItems(clonedItems);
-    setServicePrices(clonedPrices);
-    originalPriceListRef.current = {
-      baseName: list.name,
-      baseIsCorporate: isCorp,
-      baseServicePrices: { ...clonedPrices },
-      baseCustomItems: clonedItems.map((it) => ({ ...it })),
-    };
-  };
-
-  const handleEdit = (list: PriceList) => {
-    applyPriceListToForm(list);
-    setIsModalOpen(true);
-  };
-
-  const handleDelete = (id: string, name: string) => {
-    if (confirm(`Are you sure you want to delete ${name}? Customers using this will revert to Regular.`)) {
-      priceListStore.deletePriceList(id);
-      toast.success("Price list deleted");
-    }
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) {
-      toast.error("Please enter a name");
-      return;
-    }
-
-    if (isCorporateCatalog) {
-      const validItems = customItems.filter(it => it.name.trim().length > 0);
-      if (validItems.length === 0) {
-        toast.error("Please add at least 1 valid item to this corporate contract");
-        return;
-      }
-
-      if (editingList) {
-        const baseSnap = originalPriceListRef.current;
-        const res = await priceListStore.updatePriceList(editingList.id, {
-          name: name.trim(),
-          isCorporate: true,
-          customItems: validItems,
-          servicePrices: {},
-          baseName: baseSnap?.baseName,
-          baseServicePrices: baseSnap?.baseServicePrices,
-          baseCustomItems: baseSnap?.baseCustomItems,
-        });
-        if (res?.isConflict && res?.latestPriceList) {
-          applyPriceListToForm(res.latestPriceList);
-          toast.warning("This corporate catalog was recently modified by another user. Latest data has been loaded—please review before saving again.");
-          return;
-        }
-        toast.success("Corporate B2B catalog updated");
-      } else {
-        await priceListStore.addPriceList({
-          name: name.trim(),
-          isCorporate: true,
-          customItems: validItems,
-          servicePrices: {},
-        });
-        toast.success("Corporate B2B catalog created");
-      }
-    } else {
-      // Clean up: If override matches the base price or is obsolete/PACKAGE, remove it so it inherits naturally
-      const cleanedServicePrices: Record<string, number> = {};
-      for (const [serviceId, price] of Object.entries(servicePrices)) {
-        const baseService = services.find(s => s.id === serviceId);
-        if (!baseService || baseService.category === "PACKAGE") {
-          continue;
-        }
-        if (baseService.price === price) {
-          continue; // Inherit from base
-        }
-        cleanedServicePrices[serviceId] = price;
-      }
-
-      if (editingList) {
-        const baseSnap = originalPriceListRef.current;
-        const res = await priceListStore.updatePriceList(editingList.id, {
-          name: name.trim(),
-          isCorporate: false,
-          customItems: undefined,
-          servicePrices: cleanedServicePrices,
-          baseName: baseSnap?.baseName,
-          baseServicePrices: baseSnap?.baseServicePrices,
-          baseCustomItems: baseSnap?.baseCustomItems,
-        });
-        if (res?.isConflict && res?.latestPriceList) {
-          applyPriceListToForm(res.latestPriceList);
-          toast.warning("This price list was recently modified by another user. Latest data has been loaded—please review before saving again.");
-          return;
-        }
-        toast.success("Price list updated");
-      } else {
-        await priceListStore.addPriceList({
-          name: name.trim(),
-          isCorporate: false,
-          customItems: undefined,
-          servicePrices: cleanedServicePrices,
-        });
-        toast.success("Price list created");
-      }
-    }
-    setIsModalOpen(false);
-  };
-
-  const handlePriceChange = (serviceId: string, val: string) => {
-    const num = parseFloat(val);
-    setServicePrices(prev => ({ ...prev, [serviceId]: isNaN(num) ? 0 : num }));
-  };
 
   const handleUpdateReceiptSetting = async (key: string, value: string) => {
     try {
@@ -1177,7 +1028,7 @@ export function AdminSettings() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => setActiveSettingsTab("pricing")}
+              onClick={() => (onOpenPriceLists ? onOpenPriceLists() : setActiveSettingsTab("pricing"))}
               className={`p-3 rounded-2xl border text-left transition-all cursor-pointer backdrop-blur-md ${
                 activeSettingsTab === "pricing" 
                   ? "bg-indigo-600/30 border-indigo-400/80 ring-2 ring-indigo-400/30" 
@@ -1316,144 +1167,45 @@ export function AdminSettings() {
       </div>
 
       {/* ========================================================================= */}
-      {/* SECTION 1: DYNAMIC PRICE LISTS                                            */}
+      {/* SECTION 1: DYNAMIC PRICE LISTS (COMPACT SHORTCUT / DEDICATED TAB)         */}
       {/* ========================================================================= */}
-      {(activeSettingsTab === "all" || activeSettingsTab === "pricing") && (
+      {activeSettingsTab === "all" && (
         (!settingsSearch || "price list catalog corporate contract override default".includes(settingsSearch.toLowerCase())) && (
-          <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-7 shadow-xs space-y-5 animate-in fade-in duration-300">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 to-indigo-700 text-white flex items-center justify-center shadow-md shadow-indigo-500/20">
-                  <Settings2 size={20} />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight">Dynamic Price Lists</h3>
-                    <span className="px-2 py-0.5 text-[11px] font-bold rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                      {priceLists.length} Catalogs
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 font-medium">Create unlimited price lists to assign custom or corporate contract rates to customers.</p>
-                </div>
+          <div className="bg-white rounded-2xl border border-slate-200/80 px-5 py-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in duration-300">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-700 text-white flex items-center justify-center shadow-sm shrink-0">
+                <Settings2 size={18} />
               </div>
-
-              <Button 
-                onClick={() => {
-                  setName("");
-                  setServicePrices({});
-                  setIsCorporateCatalog(true);
-                  const initialItems: PriceListItem[] = services
-                    .filter(s => s.isActive !== false && s.category !== 'PACKAGE')
-                    .map(s => ({
-                      id: s.id,
-                      serviceId: s.id,
-                      name: s.name,
-                      nameEn: s.nameEn || null,
-                      category: s.category || "GENERAL",
-                      unit: s.unit || "pcs",
-                      price: s.price || 0,
-                    }));
-                  setCustomItems(initialItems);
-                  setEditingList(null);
-                  setIsModalOpen(true);
-                }} 
-                className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs h-9.5 px-4 rounded-xl shadow-xs shadow-indigo-600/25 hover:shadow-md cursor-pointer transition-all gap-1.5 self-start sm:self-auto"
-              >
-                <Plus size={15} />
-                <span>Add Price List</span>
-              </Button>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm sm:text-base font-black text-slate-900 tracking-tight">Dynamic Price Lists</h3>
+                  <span className="px-2 py-0.5 text-[10.5px] font-bold rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                    {priceLists.length} Catalogs
+                  </span>
+                  <span className="px-2 py-0.5 text-[10.5px] font-bold rounded-full bg-amber-50 text-amber-800 border border-amber-200/70">
+                    {priceLists.filter(l => Boolean(l.isCorporate || (l.customItems && l.customItems.length > 0))).length} Corporate
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 font-medium truncate">
+                  Moved to its own dedicated section for cleaner settings navigation.
+                </p>
+              </div>
             </div>
-            
-            <div className="grid grid-cols-1 gap-3">
-              {priceLists
-                .filter(l => !settingsSearch || l.name.toLowerCase().includes(settingsSearch.toLowerCase()))
-                .map(list => {
-                  const isCorp = Boolean(list.isCorporate || (list.customItems && list.customItems.length > 0));
-                  const itemCount = isCorp ? (list.customItems?.length || 0) : Object.keys(list.servicePrices || {}).length;
 
-                  return (
-                    <div 
-                      key={list.id} 
-                      className="group rounded-2xl bg-slate-50/50 hover:bg-white border border-slate-200/80 hover:border-indigo-300 p-4.5 sm:p-5 shadow-2xs hover:shadow-md transition-all duration-200 flex flex-col md:flex-row md:items-center justify-between gap-4"
-                    >
-                      <div className="space-y-2 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h4 className="font-extrabold text-slate-900 text-base sm:text-lg tracking-tight group-hover:text-indigo-900 transition-colors">
-                            {list.name}
-                          </h4>
-
-                          {list.isDefault && (
-                            <Badge className="bg-emerald-100 text-emerald-800 hover:bg-emerald-100 border-none font-black uppercase text-[9.5px] tracking-wider px-2 py-0.5 rounded-md flex items-center gap-1 shadow-2xs">
-                              <CheckCircle2 size={11} className="text-emerald-700" /> Default Base
-                            </Badge>
-                          )}
-
-                          {isCorp && (
-                            <Badge className="bg-gradient-to-r from-amber-100 to-amber-200/90 text-amber-900 border border-amber-300 font-extrabold uppercase text-[9.5px] tracking-wider px-2 py-0.5 rounded-md flex items-center gap-1 shadow-2xs">
-                              <Building size={11} className="text-amber-800" /> Corporate Catalog
-                            </Badge>
-                          )}
-
-                          {!list.isDefault && !isCorp && (
-                            <Badge className="bg-slate-100 text-slate-700 border-slate-200 font-bold uppercase text-[9px] tracking-wider px-2 py-0.5 rounded-md">
-                              Custom Special
-                            </Badge>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg border ${
-                            isCorp 
-                              ? 'bg-amber-50/80 text-amber-900 border-amber-200/80' 
-                              : 'bg-white text-slate-600 border-slate-200/80'
-                          }`}>
-                            <Tag size={12} className={isCorp ? 'text-amber-600' : 'text-slate-400'} />
-                            <span>
-                              <strong className="font-black text-slate-900">{itemCount}</strong> {isCorp ? 'contract items' : 'overridden prices'}
-                            </span>
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
-                        <Button 
-                          variant="outline" 
-                          size="sm" 
-                          onClick={() => handleDuplicate(list)} 
-                          className="h-9 px-3 gap-1.5 border-slate-200 hover:border-indigo-300 hover:text-indigo-700 hover:bg-indigo-50/70 text-xs font-bold rounded-xl transition-all cursor-pointer shadow-2xs"
-                        >
-                          <Copy size={13} className="text-slate-400 group-hover:text-indigo-600" />
-                          <span>Duplicate</span>
-                        </Button>
-
-                        <Button 
-                          variant="outline" 
-                          size="sm" 
-                          onClick={() => handleEdit(list)} 
-                          className="h-9 px-3.5 gap-1.5 border-slate-200 hover:border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-bold rounded-xl transition-all cursor-pointer shadow-2xs"
-                        >
-                          <Edit3 size={13} className="text-slate-500" />
-                          <span>Edit</span>
-                        </Button>
-
-                        {!list.isDefault && (
-                          <Button 
-                            variant="ghost" 
-                            size="icon" 
-                            onClick={() => handleDelete(list.id, list.name)} 
-                            className="h-9 w-9 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
-                            title="Delete price list"
-                          >
-                            <Trash2 size={15} />
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
+            <Button
+              type="button"
+              onClick={() => (onOpenPriceLists ? onOpenPriceLists() : setActiveSettingsTab("pricing"))}
+              className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs h-9 px-4 rounded-xl shadow-xs cursor-pointer transition-all gap-1.5 shrink-0 self-start sm:self-auto"
+            >
+              <span>Manage Price Lists</span>
+              <ArrowRight size={14} />
+            </Button>
           </div>
         )
+      )}
+
+      {activeSettingsTab === "pricing" && (
+        <AdminPriceLists embedded />
       )}
 
       {/* ========================================================================= */}
@@ -3487,408 +3239,6 @@ export function AdminSettings() {
         )
       )}
 
-
-      <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col p-0 overflow-hidden rounded-2xl border-none shadow-2xl">
-          <form onSubmit={handleSubmit} className="flex flex-col h-full max-h-[90vh]">
-            <DialogHeader className="p-8 bg-slate-900 text-white shrink-0">
-              <DialogTitle className="text-2xl font-black tracking-tight flex items-center gap-2.5">
-                {isCorporateCatalog ? <Building className="text-amber-400" size={26} /> : <Tag className="text-indigo-400" size={26} />}
-                {editingList 
-                  ? (isCorporateCatalog ? "Edit Corporate B2B Catalog" : "Edit Price List") 
-                  : (isCorporateCatalog ? "Create Corporate B2B Catalog" : "Create New Price List")}
-              </DialogTitle>
-              <DialogDescription className="text-slate-300 text-sm mt-1">
-                {isCorporateCatalog 
-                  ? "Define independent contract items and pricing exclusively for this corporate client. Add, remove, or customize items freely." 
-                  : "Configure custom price overrides for specific services. Unmodified items will automatically inherit the standard store base price."}
-              </DialogDescription>
-            </DialogHeader>
-
-            <div className="flex-1 overflow-y-auto p-8 bg-slate-50/50">
-              <div className="space-y-8">
-                {/* Catalog Type Switcher */}
-                <div className="space-y-2">
-                  <Label className="text-xs font-black text-slate-400 uppercase tracking-widest">
-                    Catalog Type
-                  </Label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsCorporateCatalog(true);
-                        if (customItems.length === 0) {
-                          const initialItems: PriceListItem[] = services
-                            .filter(s => s.isActive !== false && s.category !== 'PACKAGE')
-                            .map(s => ({
-                              id: s.id,
-                              serviceId: s.id,
-                              name: s.name,
-                              nameEn: s.nameEn || null,
-                              category: s.category || "GENERAL",
-                              unit: s.unit || "pcs",
-                              price: servicePrices[s.id] ?? s.price ?? 0,
-                            }));
-                          setCustomItems(initialItems);
-                        }
-                      }}
-                      className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${
-                        isCorporateCatalog
-                          ? "border-amber-400 bg-amber-50/70 shadow-sm ring-2 ring-amber-400/20"
-                          : "border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-extrabold text-sm flex items-center gap-2 text-amber-950">
-                          <Building size={16} className="text-amber-600" />
-                          Corporate B2B Catalog
-                        </span>
-                        {isCorporateCatalog && (
-                          <span className="text-[10px] font-black uppercase bg-amber-500 text-white px-2 py-0.5 rounded-full">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-amber-900/80 leading-relaxed font-medium">
-                        Dedicated product catalog for this company. Freely add, remove, and set custom contract prices.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setIsCorporateCatalog(false)}
-                      className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${
-                        !isCorporateCatalog
-                          ? "border-indigo-400 bg-indigo-50/70 shadow-sm ring-2 ring-indigo-400/20"
-                          : "border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-extrabold text-sm flex items-center gap-2 text-indigo-950">
-                          <Tag size={16} className="text-indigo-600" />
-                          Standard Price Override
-                        </span>
-                        {!isCorporateCatalog && (
-                          <span className="text-[10px] font-black uppercase bg-indigo-600 text-white px-2 py-0.5 rounded-full">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-indigo-900/80 leading-relaxed font-medium">
-                        Uses the store's main service catalog with custom discounted overrides on selected items.
-                      </p>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-3">
-                  <Label className="text-xs font-black text-slate-400 uppercase tracking-widest">
-                    {isCorporateCatalog ? "Company / Contract Identification" : "Price List Identification"}
-                  </Label>
-                  <Input 
-                    required 
-                    value={name} 
-                    onChange={e => setName(e.target.value)} 
-                    placeholder={isCorporateCatalog ? "e.g. Corporate - Hotel Marriott, Corporate - Bangkok Hospital" : "e.g. Wholesale Partners, VIP Members"} 
-                    className="h-14 bg-white text-lg font-bold border-slate-200 focus-visible:ring-indigo-500 rounded-xl shadow-sm"
-                  />
-                </div>
-
-                {isCorporateCatalog ? (
-                  /* ======================================================== */
-                  /* CORPORATE B2B CATALOG: INDEPENDENT ITEMS TABLE           */
-                  /* ======================================================== */
-                  <div className="space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <Label className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-1">
-                          Contract Product Items
-                        </Label>
-                        <p className="text-xs text-slate-500 font-medium">
-                          Remove unused items or add custom items exclusive to this corporate contract.
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <div className="relative">
-                          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                          <Input
-                            placeholder="Search items..."
-                            value={catalogSearch}
-                            onChange={e => setCatalogSearch(e.target.value)}
-                            className="h-9 pl-8 w-44 text-xs bg-white rounded-xl"
-                          />
-                        </div>
-                        <Button
-                          type="button"
-                          onClick={() => {
-                            const newItem: PriceListItem = {
-                              id: `ITEM-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
-                              name: "",
-                              nameEn: "",
-                              category: "B2B",
-                              unit: "pcs",
-                              price: 0,
-                            };
-                            setCustomItems(prev => [newItem, ...prev]);
-                            toast.success("New item row added. Please enter item name and price.");
-                          }}
-                          className="h-9 px-3 text-xs bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl gap-1.5 shadow-sm cursor-pointer shrink-0"
-                        >
-                          <Plus size={14} /> Add Contract Item
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                      <div className="max-h-[420px] overflow-y-auto">
-                        <table className="w-full text-sm text-left">
-                          <thead className="bg-amber-50/70 border-b border-amber-200/60 text-[10px] uppercase font-black text-amber-950 tracking-wider sticky top-0 z-10">
-                            <tr>
-                              <th className="px-4 py-3 w-[45px]">#</th>
-                              <th className="px-4 py-3">Item / Service Name</th>
-                              <th className="px-4 py-3 w-[140px]">Category</th>
-                              <th className="px-4 py-3 w-[110px]">Unit</th>
-                              <th className="px-4 py-3 w-[150px]">Contract Price (฿)</th>
-                              <th className="px-4 py-3 w-[60px] text-center">Delete</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {customItems.length === 0 ? (
-                              <tr>
-                                <td colSpan={6} className="text-center py-10 text-slate-400 text-xs">
-                                  No contract items yet. Click "+ Add Contract Item" to get started.
-                                </td>
-                              </tr>
-                            ) : (
-                              customItems
-                                .map((item, index) => ({ item, index }))
-                                .filter(({ item }) => {
-                                  if (!catalogSearch.trim()) return true;
-                                  const q = catalogSearch.toLowerCase();
-                                  return (
-                                    item.name.toLowerCase().includes(q) ||
-                                    (item.nameEn && item.nameEn.toLowerCase().includes(q)) ||
-                                    (item.category && item.category.toLowerCase().includes(q))
-                                  );
-                                })
-                                .map(({ item, index }) => (
-                                  <tr key={item.id || index} className="hover:bg-amber-50/20 transition-colors">
-                                    <td className="px-4 py-2.5 text-xs font-mono text-slate-400 font-bold">
-                                      {index + 1}
-                                    </td>
-                                    <td className="px-4 py-2.5">
-                                      <Input
-                                        placeholder="Enter item/service name, e.g. Bed Sheet 350 TC"
-                                        value={item.name}
-                                        onChange={e => {
-                                          const val = e.target.value;
-                                          setCustomItems(prev => {
-                                            const next = [...prev];
-                                            next[index] = { ...next[index], name: val };
-                                            return next;
-                                          });
-                                        }}
-                                        className="h-9 text-xs font-bold text-slate-900 bg-white border-slate-200 rounded-xl"
-                                      />
-                                    </td>
-                                    <td className="px-4 py-2.5">
-                                      <Input
-                                        placeholder="Category"
-                                        value={item.category || ""}
-                                        onChange={e => {
-                                          const val = e.target.value.toUpperCase();
-                                          setCustomItems(prev => {
-                                            const next = [...prev];
-                                            next[index] = { ...next[index], category: val };
-                                            return next;
-                                          });
-                                        }}
-                                        className="h-9 text-xs font-bold uppercase text-slate-700 bg-white border-slate-200 rounded-xl"
-                                      />
-                                    </td>
-                                    <td className="px-4 py-2.5">
-                                      <Input
-                                        placeholder="e.g. pcs, kg"
-                                        value={item.unit || ""}
-                                        onChange={e => {
-                                          const val = e.target.value;
-                                          setCustomItems(prev => {
-                                            const next = [...prev];
-                                            next[index] = { ...next[index], unit: val };
-                                            return next;
-                                          });
-                                        }}
-                                        className="h-9 text-xs text-slate-700 bg-white border-slate-200 rounded-xl"
-                                      />
-                                    </td>
-                                    <td className="px-4 py-2.5">
-                                      <div className="relative">
-                                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs font-bold">฿</span>
-                                        <Input
-                                          type="number"
-                                          step="0.01"
-                                          value={item.price}
-                                          onChange={e => {
-                                            const val = parseFloat(e.target.value) || 0;
-                                            setCustomItems(prev => {
-                                              const next = [...prev];
-                                              next[index] = { ...next[index], price: val };
-                                              return next;
-                                            });
-                                          }}
-                                          className="h-9 text-xs font-bold font-mono pl-7 bg-white border-amber-300 focus-visible:ring-amber-500 rounded-xl text-amber-950"
-                                        />
-                                      </div>
-                                    </td>
-                                    <td className="px-4 py-2.5 text-center">
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => {
-                                          setCustomItems(prev => prev.filter((_, i) => i !== index));
-                                        }}
-                                        className="h-8 w-8 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                        title="Remove item from contract"
-                                      >
-                                        <Trash2 size={14} />
-                                      </Button>
-                                    </td>
-                                  </tr>
-                                ))
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                      <div className="p-3 bg-slate-50 border-t border-slate-200 text-xs font-bold text-slate-600 flex justify-between items-center">
-                        <span>Total items in this contract: <strong className="text-amber-800">{customItems.length}</strong> items</span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => {
-                            const newItem: PriceListItem = {
-                              id: `ITEM-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
-                              name: "",
-                              nameEn: "",
-                              category: "B2B",
-                              unit: "pcs",
-                              price: 0,
-                            };
-                            setCustomItems(prev => [...prev, newItem]);
-                          }}
-                          className="h-7 text-xs border-dashed border-amber-400 text-amber-800 hover:bg-amber-100 rounded-lg cursor-pointer"
-                        >
-                          <Plus size={12} className="mr-1" /> Add 1 More Item
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  /* ======================================================== */
-                  /* STANDARD PRICE OVERRIDES TABLE                           */
-                  /* ======================================================== */
-                  <div className="space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <Label className="text-xs font-black text-slate-400 uppercase tracking-widest">
-                        Pricing Configuration ({services.filter(s => s.category !== "PACKAGE" && servicePrices[s.id] !== undefined && servicePrices[s.id] !== s.price).length} Overrides)
-                      </Label>
-                      <div className="relative w-full sm:w-64">
-                        <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                        <Input
-                          placeholder="Search service name or category..."
-                          value={catalogSearch}
-                          onChange={e => setCatalogSearch(e.target.value)}
-                          className="h-9 pl-8 text-xs rounded-xl bg-white border-slate-200"
-                        />
-                      </div>
-                    </div>
-                    <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-                      <table className="w-full text-sm text-left">
-                        <thead className="bg-slate-100/50 border-b border-slate-200 text-[10px] uppercase font-black text-slate-500 tracking-wider">
-                          <tr>
-                            <th className="px-6 py-4">Service Name</th>
-                            <th className="px-6 py-4 w-[140px]">Base Price</th>
-                            <th className="px-6 py-4 w-[280px]">Custom Override (฿)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {services
-                            .filter(service => service.category !== "PACKAGE")
-                            .filter(service => {
-                              if (!catalogSearch.trim()) return true;
-                              const q = catalogSearch.toLowerCase();
-                              return (
-                                service.name.toLowerCase().includes(q) ||
-                                (service.nameEn || "").toLowerCase().includes(q) ||
-                                (service.category || "").toLowerCase().includes(q) ||
-                                service.id.toLowerCase().includes(q)
-                              );
-                            })
-                            .map(service => (
-                            <tr key={service.id} className="hover:bg-slate-50 transition-colors group">
-                              <td className="px-6 py-4">
-                                <div className="font-bold text-slate-900 text-base">{service.name}</div>
-                                <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mt-0.5">{service.category}</div>
-                              </td>
-                              <td className="px-6 py-4 font-semibold text-slate-500">
-                                ฿{service.price.toLocaleString()}
-                              </td>
-                              <td className="px-6 py-4">
-                                <div className="flex items-center gap-2">
-                                  <div className="relative flex-1">
-                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">฿</span>
-                                    <Input 
-                                      type="number" 
-                                      step="0.01"
-                                      className={`h-11 w-full pl-8 font-bold rounded-xl transition-all ${servicePrices[service.id] !== undefined && servicePrices[service.id] !== service.price ? "border-indigo-300 bg-indigo-50 text-indigo-900 focus-visible:ring-indigo-500" : "border-slate-200 bg-slate-50 focus-visible:ring-slate-400"}`} 
-                                      value={servicePrices[service.id] ?? service.price}
-                                      onChange={e => handlePriceChange(service.id, e.target.value)}
-                                    />
-                                  </div>
-                                  {servicePrices[service.id] !== undefined && servicePrices[service.id] !== service.price ? (
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="sm"
-                                      onClick={() => {
-                                        setServicePrices(prev => {
-                                          const next = { ...prev };
-                                          delete next[service.id];
-                                          return next;
-                                        });
-                                      }}
-                                      className="h-11 px-2.5 text-xs font-semibold text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl shrink-0 cursor-pointer"
-                                      title="Revert to Base Price"
-                                    >
-                                      <RotateCcw size={12} className="mr-1" /> Revert
-                                    </Button>
-                                  ) : (
-                                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-2 py-1 bg-slate-100 rounded-md shrink-0">
-                                      Base
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <DialogFooter className="p-6 border-t border-slate-100 bg-white shrink-0">
-              <Button type="button" variant="ghost" onClick={() => setIsModalOpen(false)} className="h-12 rounded-xl px-6 font-semibold cursor-pointer">Cancel</Button>
-              <Button type="submit" className="h-12 rounded-xl px-8 bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-lg shadow-indigo-200 cursor-pointer">
-                {editingList ? "Save Price List" : "Create Price List"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
 
       <Dialog open={isShopModalOpen} onOpenChange={setIsShopModalOpen}>
         <DialogContent className="max-w-2xl p-0 overflow-hidden rounded-2xl border-none shadow-2xl bg-white">
