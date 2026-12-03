@@ -110,11 +110,15 @@ const cardVariants = {
 
 import { useRiders } from "@/lib/use-riders";
 import { riderStore, shopStore, realtimeStore } from "@/lib/store";
-import { api } from "@/lib/api";
+import { api, getClientAuthUser } from "@/lib/api";
 import {
   initRiderLocalNotifications,
   dispatchRiderJobNotification,
   isAfter10AmBangkok,
+  unlockRiderAlertAudio,
+  startRiderBackgroundAlertService,
+  stopRiderBackgroundAlertService,
+  markRiderBackgroundSelfAction,
 } from "@/lib/rider-notifications";
 import { useCustomers } from "@/lib/use-customers";
 import { useSyncExternalStore } from "react";
@@ -1069,6 +1073,7 @@ export default function RiderPage() {
     activeRiderIdRef.current = undefined;
     sessionStorage.removeItem("riderWelcomedDate");
     sessionStorage.removeItem("riderWelcomed");
+    await stopRiderBackgroundAlertService();
     if (activeRider && activeRider.status !== "offline") {
       try {
         await riderStore.updateRider(activeRider.id, { status: "offline" });
@@ -1159,6 +1164,7 @@ export default function RiderPage() {
 
   const markSelfTaskAction = (taskId: string) => {
     selfActionTaskIdsRef.current.add(taskId);
+    markRiderBackgroundSelfAction(taskId);
     setTimeout(() => {
       selfActionTaskIdsRef.current.delete(taskId);
     }, 15000);
@@ -1192,6 +1198,7 @@ export default function RiderPage() {
   useEffect(() => {
     const handleUserActivity = () => {
       lastActiveTime.current = Date.now();
+      unlockRiderAlertAudio();
     };
 
     const sendPresenceHeartbeat = () => {
@@ -1740,6 +1747,21 @@ export default function RiderPage() {
       }
     }
   }, [myJobs, allTasks, jobs, activeRider?.id, isDemoPreviewMode, realtimeState.lastSyncAt]);
+
+  // Start/stop native Android background alert polling (v1.3+) when rider is online/offline
+  useEffect(() => {
+    if (!activeRider?.id || isDemoPreviewMode || activeRider.status === "offline") {
+      void stopRiderBackgroundAlertService();
+      return;
+    }
+    if (typeof window === "undefined") return;
+    const authUser = getClientAuthUser();
+    void startRiderBackgroundAlertService({
+      baseUrl: window.location.origin,
+      riderId: activeRider.id,
+      token: authUser?.sessionToken || "",
+    });
+  }, [activeRider?.id, activeRider?.status, isDemoPreviewMode]);
 
   const effectiveMyJobs: RiderTask[] = useMemo(() => {
     if (!isDemoPreviewMode) return myJobs;
