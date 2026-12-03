@@ -444,7 +444,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const [waInitialMessage, setWaInitialMessage] = useState(
     'Hello! 👋 Welcome to That Laundry Shop. How can we assist you with your laundry today?'
   );
-  const [waCreateCrmCustomer, setWaCreateCrmCustomer] = useState(true);
+  const [waCreateCrmCustomer, setWaCreateCrmCustomer] = useState(false);
   const [creatingWaChat, setCreatingWaChat] = useState(false);
 
   // Modal 2: Create Multi-Channel Chat (LINE OA, Messenger, Instagram, Telegram)
@@ -2774,6 +2774,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         setWaPhoneInput('');
         setWaContactName('');
         setWaSelectedCustomerId('');
+        setWaCreateCrmCustomer(false);
         setWaInitialMessage(
           'Hello! 👋 Welcome to That Laundry Shop. How can we assist you with your laundry today?'
         );
@@ -3954,6 +3955,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                             }
                             setWaContactName(custName);
                             setWaSelectedCustomerId('');
+                            setWaCreateCrmCustomer(false);
                             setWaInitialMessage(
                               `Hello ${custName || 'there'}! 👋 Thank you for your laundry booking with That Laundry Shop. We are confirming your pickup request.`
                             );
@@ -5290,6 +5292,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         onOpenChange={(open) => {
           setIsNewWhatsAppOpen(open);
           if (!open) {
+            setWaCreateCrmCustomer(false);
             setWaInitialMessage(
               'Hello! 👋 Welcome to That Laundry Shop. How can we assist you with your laundry today?'
             );
@@ -5324,6 +5327,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                     type="button"
                     onClick={() => {
                       setWaSelectedCustomerId('');
+                      setWaCreateCrmCustomer(false);
                       setWaContactName('');
                       setWaPhoneInput('');
                     }}

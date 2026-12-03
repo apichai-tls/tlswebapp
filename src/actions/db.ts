@@ -10744,6 +10744,20 @@ export async function createPettyCashTransactionAction(data: {
       if (!canTopUp) {
         return { success: false, error: "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถทำรายการ Company Top-up ได้" };
       }
+    } else {
+      const balRows: any[] = await prisma.$queryRaw`
+        SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
+        FROM "PettyCashTransaction"
+        WHERE "holderId" = ${data.holderId}
+          AND "status" NOT IN ('REJECTED', 'VOID')
+      `;
+      const currentBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
+      if (Math.round((currentBal - amt) * 100) / 100 < 0) {
+        return {
+          success: false,
+          error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${currentBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
+        };
+      }
     }
 
     // TOPUP / ADJUST_ADD by Accounting/Admin is auto-approved; EXPENSE starts as PENDING (but deducts balance immediately per rule #1!)
@@ -10827,25 +10841,27 @@ export async function updatePettyCashTransactionAction(
       role === "superadmin" ||
       role === "accounting" ||
       (authUser.permissions || []).includes("approve-petty-cash");
-    if (existing.status === "APPROVED") {
-      if (!isAdminOrAccounting) {
-        return { success: false, error: "ใบเบิกที่อนุมัติ (APPROVED) แล้วไม่สามารถแก้ไขได้" };
+    const isOwner = Boolean(
+      authUser.id && (existing.createdById === authUser.id || existing.holderId === authUser.id)
+    );
+
+    if (existing.replenishmentReportId) {
+      return { success: false, error: "รายการนี้ได้ทำเบิกไปแล้ว ไม่สามารถแก้ไขข้อมูลได้" };
+    }
+    if (existing.status === "VOID") {
+      return { success: false, error: "รายการที่ยกเลิก (VOID) แล้วไม่สามารถแก้ไขข้อมูลได้" };
+    }
+    if (existing.relatedTxId) {
+      const pairedLockRows: any[] = await prisma.$queryRaw`SELECT "replenishmentReportId" FROM "PettyCashTransaction" WHERE "id" = ${existing.relatedTxId} LIMIT 1`;
+      if (pairedLockRows[0]?.replenishmentReportId) {
+        return { success: false, error: "รายการคู่โอนนี้ได้ทำเบิกไปแล้ว ไม่สามารถแก้ไขข้อมูลได้" };
       }
-      const hasDetailEdit =
-        data.amount !== undefined ||
-        data.holderId !== undefined ||
-        data.holderName !== undefined ||
-        data.branchId !== undefined ||
-        data.category !== undefined ||
-        data.description !== undefined ||
-        data.vendorName !== undefined ||
-        data.invoiceNo !== undefined ||
-        data.vehiclePlate !== undefined ||
-        data.paymentMethod !== undefined ||
-        data.transactionDate !== undefined;
-      if (existing.type === "EXPENSE" && hasDetailEdit) {
-        return { success: false, error: "ใบเบิกที่อนุมัติ (APPROVED) แล้วไม่สามารถแก้ไขรายละเอียดได้" };
-      }
+    }
+    if (!isAdminOrAccounting && !isOwner) {
+      return {
+        success: false,
+        error: "เฉพาะผู้บันทึกรายการ เจ้าของวงเงิน หรือฝ่ายบัญชี/ผู้ดูแลระบบเท่านั้นที่สามารถแก้ไขรายการนี้ได้",
+      };
     }
 
     const amt = data.amount !== undefined ? Math.round((Number(data.amount) || 0) * 100) / 100 : Number(existing.amount);
@@ -10866,6 +10882,22 @@ export async function updatePettyCashTransactionAction(
     const nextSlips = data.slipUrls !== undefined ? JSON.stringify(data.slipUrls) : existing.slipUrls;
     const nextTxDate = data.transactionDate ? new Date(data.transactionDate) : new Date(existing.transactionDate);
     const shouldResubmit = Boolean(data.resubmit && existing.status === "REJECTED");
+    if (existing.direction === "DEBIT" && (existing.status !== "REJECTED" || shouldResubmit)) {
+      const balRows: any[] = await prisma.$queryRaw`
+        SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
+        FROM "PettyCashTransaction"
+        WHERE "holderId" = ${nextHolderId}
+          AND "status" NOT IN ('REJECTED', 'VOID')
+          AND "id" <> ${id}
+      `;
+      const availBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
+      if (Math.round((availBal - amt) * 100) / 100 < 0) {
+        return {
+          success: false,
+          error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือที่หักได้ ฿${availBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
+        };
+      }
+    }
     const nextStatus = shouldResubmit ? "PENDING" : existing.status;
     const nextRejectReason = shouldResubmit ? null : existing.rejectReason;
     const nextApprovedById = shouldResubmit ? null : existing.approvedById;
@@ -10946,29 +10978,66 @@ export async function updatePettyCashTransactionAction(
 
 export async function reviewPettyCashTransactionAction(data: {
   id: string;
-  action: "APPROVE" | "REJECT" | "VOID";
+  action: "REVIEW" | "APPROVE" | "REJECT" | "VOID";
   reason?: string;
 }): Promise<{ success: boolean; taskId?: string | null; error?: string }> {
   try {
     const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ["rider"] });
     const role = (authUser.role || "").toLowerCase();
-    const canTransfer = role === "admin" || role === "superadmin" || role === "accounting" || (authUser.permissions || []).includes("approve-petty-cash");
-    if (!canTransfer) {
-      return { success: false, error: "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถอนุมัติหรือปฏิเสธรายการเงินสดย่อยได้" };
-    }
+    const isAdminOrAccounting =
+      role === "admin" ||
+      role === "superadmin" ||
+      role === "accounting" ||
+      (authUser.permissions || []).includes("approve-petty-cash");
     await ensurePettyCashTableExists();
 
     const existingRows: any[] = await prisma.$queryRaw`SELECT * FROM "PettyCashTransaction" WHERE "id" = ${data.id} LIMIT 1`;
     const existing = existingRows[0];
     if (!existing) return { success: false, error: "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E19\u0E35\u0E49\u0E43\u0E19\u0E23\u0E30\u0E1A\u0E1A" };
 
-    const nextStatus = data.action === "APPROVE" ? "APPROVED" : data.action === "REJECT" ? "REJECTED" : "VOID";
+    const isOwner = Boolean(
+      authUser.id && (existing.createdById === authUser.id || existing.holderId === authUser.id)
+    );
+    const cleanReason = data.reason?.trim() || "";
+
+    if (data.action === "VOID") {
+      if (!isAdminOrAccounting && !isOwner) {
+        return {
+          success: false,
+          error: "เฉพาะเจ้าของรายการ หรือฝ่ายบัญชี/ผู้ดูแลระบบเท่านั้นที่สามารถยกเลิกรายการ (Void) ได้",
+        };
+      }
+      if (!cleanReason) {
+        return { success: false, error: "กรุณาระบุเหตุผลในการยกเลิกรายการ (Void)" };
+      }
+    } else if (!isAdminOrAccounting) {
+      return {
+        success: false,
+        error: "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถอนุมัติหรือปฏิเสธรายการเงินสดย่อยได้",
+      };
+    }
+
+    if ((data.action === "VOID" || data.action === "REJECT") && existing.replenishmentReportId) {
+      return { success: false, error: "รายการนี้ได้ทำเบิกไปแล้ว ไม่สามารถยกเลิกหรือปฏิเสธได้" };
+    }
+    if ((data.action === "VOID" || data.action === "REJECT") && existing.relatedTxId) {
+      const pairedLockRows: any[] = await prisma.$queryRaw`SELECT "replenishmentReportId" FROM "PettyCashTransaction" WHERE "id" = ${existing.relatedTxId} LIMIT 1`;
+      if (pairedLockRows[0]?.replenishmentReportId) {
+        return { success: false, error: "รายการคู่โอนนี้ได้ทำเบิกไปแล้ว ไม่สามารถยกเลิกหรือปฏิเสธได้" };
+      }
+    }
+
+    const nextStatus =
+      data.action === "REVIEW" || data.action === "APPROVE"
+        ? "REVIEWED"
+        : data.action === "REJECT"
+          ? "REJECTED"
+          : "VOID";
     if (existing.status === nextStatus) {
       return { success: false, error: `รายการนี้อยู่ในสถานะ ${nextStatus} แล้ว` };
     }
     const now = new Date();
-    const actorName = authUser.name || authUser.email || "Accounting";
-    const cleanReason = data.reason?.trim() || "";
+    const actorName = authUser.name || authUser.email || "Staff";
 
     // Auto-create a follow-up Task when a Petty Cash transaction is REJECTED
     let createdTaskId: string | null = null;
@@ -11379,33 +11448,17 @@ export async function submitPettyCashReplenishmentReportAction(data: {
       return { success: false, error: "ยอดขอเบิกชดเชยต้องมากกว่า 0 บาท" };
     }
 
-    // Prevent duplicate submission and ensure only APPROVED (or PENDING when submitted for/by Accounting) expenses are included (never REJECTED / VOID)
-    const submitterRole = (authUser.role || "").toLowerCase();
-    const isSubmitterAccountingOrAdmin =
-      submitterRole === "admin" ||
-      submitterRole === "superadmin" ||
-      submitterRole === "accounting" ||
-      (authUser.permissions || []).includes("approve-petty-cash");
-    const targetHolderRows: any[] = await prisma.$queryRaw`
-      SELECT "role" FROM "AdminUser" WHERE "id" = ${data.holderId} LIMIT 1
+    // Only unreplenished REVIEWED expenses (or REVIEWED/APPROVED non-EXPENSE transfers/returns) may be submitted in a Replenishment Report
+    const invalidTxRows: any[] = await prisma.$queryRaw`
+      SELECT "id", "type", "status", "replenishmentReportId" FROM "PettyCashTransaction"
+      WHERE "id" = ANY(${txIds}::text[])
+        AND (
+          "replenishmentReportId" IS NOT NULL
+          OR ("type" = 'EXPENSE' AND "status" <> 'REVIEWED')
+          OR ("type" <> 'EXPENSE' AND "status" NOT IN ('REVIEWED', 'APPROVED'))
+        )
+      LIMIT 1
     `;
-    const isTargetHolderAccounting =
-      String(targetHolderRows[0]?.role || "").toLowerCase() === "accounting";
-    const allowPendingInReport = isSubmitterAccountingOrAdmin || isTargetHolderAccounting;
-
-    const invalidTxRows: any[] = allowPendingInReport
-      ? await prisma.$queryRaw`
-          SELECT "id", "status", "replenishmentReportId" FROM "PettyCashTransaction"
-          WHERE "id" = ANY(${txIds}::text[])
-            AND ("replenishmentReportId" IS NOT NULL OR "status" NOT IN ('APPROVED', 'PENDING'))
-          LIMIT 1
-        `
-      : await prisma.$queryRaw`
-          SELECT "id", "status", "replenishmentReportId" FROM "PettyCashTransaction"
-          WHERE "id" = ANY(${txIds}::text[])
-            AND ("replenishmentReportId" IS NOT NULL OR "status" <> 'APPROVED')
-          LIMIT 1
-        `;
     if (invalidTxRows.length > 0) {
       const invalid = invalidTxRows[0];
       if (invalid.replenishmentReportId) {
@@ -11416,9 +11469,7 @@ export async function submitPettyCashReplenishmentReportAction(data: {
       }
       return {
         success: false,
-        error: allowPendingInReport
-          ? "ไม่สามารถดึงรายการที่ถูกปฏิเสธ (REJECTED) หรือยกเลิก (VOID) เข้าใบสรุปเบิกเงินสดย่อยได้"
-          : "ไม่สามารถดึงรายการที่ยังไม่ผ่านการอนุมัติ (PENDING), ถูกปฏิเสธ (REJECTED) หรือยกเลิก (VOID) เข้าใบสรุปเบิกเงินสดย่อยได้",
+        error: "สามารถดึงเข้าใบขอเบิกได้เฉพาะรายการที่ผ่านการตรวจสอบจากบัญชี (REVIEWED) แล้วเท่านั้น",
       };
     }
 
@@ -11589,7 +11640,7 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
       return { success: true };
     }
 
-    // 1. Approve all PENDING expense transactions included in this report
+    // 1. Promote all REVIEWED / PENDING expense transactions included in this report to APPROVED
     for (const txId of txIds) {
       await prisma.$executeRaw`
         UPDATE "PettyCashTransaction"
@@ -11599,7 +11650,7 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
           "approvedByName" = ${actorName},
           "approvedAt" = ${now},
           "updatedAt" = ${now}
-        WHERE "id" = ${txId} AND "status" = 'PENDING'
+        WHERE "id" = ${txId} AND "status" IN ('PENDING', 'REVIEWED')
       `;
     }
     await recalculateHolderPettyCashBalances(rep.holderId);
