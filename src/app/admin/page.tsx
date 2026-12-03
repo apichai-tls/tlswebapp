@@ -25,6 +25,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice } from "@/lib/utils";
+import {
+  THIRD_PARTY_VENDOR_OPTIONS,
+  isThirdPartyRiderId,
+  getThirdPartyVendorMeta,
+  getThirdPartyDisplayName,
+  parseJobThirdPartyInfo,
+  normalizeThirdPartyLegInfo,
+  isHttpUrl,
+  type ThirdPartyLegInfo,
+} from "@/lib/third-party-vendor";
 import dynamic from "next/dynamic";
 import { getActivePaymentChannels, getPaymentChannels, mapChannelNameToMethod } from "@/lib/payment-channels";
 import { checkWiseJobPaymentStatusAction } from "@/actions/wise";
@@ -73,6 +83,7 @@ const AdminAllJobs = dynamic(() => import("@/components/admin-all-jobs").then((m
 const AdminRiders = dynamic(() => import("@/components/admin-riders").then((m) => m.AdminRiders), { ssr: false, loading: TabLoadingFallback });
 const AdminPOS = dynamic(() => import("@/components/admin-pos").then((m) => m.AdminPOS), { ssr: false, loading: TabLoadingFallback });
 const AdminServiceMenu = dynamic(() => import("@/components/admin-service-menu").then((m) => m.AdminServiceMenu), { ssr: false, loading: TabLoadingFallback });
+const AdminPriceLists = dynamic(() => import("@/components/admin-price-lists").then((m) => m.AdminPriceLists), { ssr: false, loading: TabLoadingFallback });
 const AdminCRM = dynamic(() => import("@/components/admin-crm").then((m) => m.AdminCRM), { ssr: false, loading: TabLoadingFallback });
 const AdminSettings = dynamic(() => import("@/components/admin-settings").then((m) => m.AdminSettings), { ssr: false, loading: TabLoadingFallback });
 const AdminUsers = dynamic(() => import("@/components/admin-users").then((m) => m.AdminUsers), { ssr: false, loading: TabLoadingFallback });
@@ -81,6 +92,7 @@ const AdminVerify = dynamic(() => import("@/components/admin-verify").then((m) =
 const AdminLogs = dynamic(() => import("@/components/admin-logs").then((m) => m.AdminLogs), { ssr: false, loading: TabLoadingFallback });
 const AdminReports = dynamic(() => import("@/components/admin-reports").then((m) => m.AdminReports), { ssr: false, loading: TabLoadingFallback });
 const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false, loading: TabLoadingFallback });
+const AdminReconciliation = dynamic(() => import("@/components/admin-reconciliation").then((m) => m.AdminReconciliation), { ssr: false, loading: TabLoadingFallback });
 const AdminBuildingReport = dynamic(() => import("@/components/admin-building-report").then((m) => m.AdminBuildingReport), { ssr: false, loading: TabLoadingFallback });
 const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then((m) => m.AdminMarketing), { ssr: false, loading: TabLoadingFallback });
 const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
@@ -130,6 +142,7 @@ import {
   X,
   CreditCard,
   Tag,
+  SlidersHorizontal,
   Search, UserPlus,
   ShoppingCart,
   Zap,
@@ -161,6 +174,7 @@ import {
   Menu,
   Printer,
   Banknote,
+  Scale,
   PackageOpen,
   ExternalLink,
   Wallet,
@@ -333,7 +347,7 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
   const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
   useEffect(() => {
     if (activeTab === "inbox" && !hasOpenedInbox) {
@@ -405,7 +419,7 @@ function AdminPageContent() {
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -429,7 +443,7 @@ function AdminPageContent() {
     }
 
     // For all other roles: jump to the first tab they have access to (default is dashboard)
-    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
+    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
       "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
@@ -438,6 +452,7 @@ function AdminPageContent() {
       }
       if (user.role === 'admin') return true;
       if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'item-check') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
       return user.permissions?.includes(key) ?? false;
     };
@@ -460,7 +475,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -721,6 +736,9 @@ function AdminPageContent() {
   const [deliveryScheduledTime, setDeliveryScheduledTime] = useState(format(roundToNearest30(new Date(Date.now() + 86400000)), "yyyy-MM-dd'T'HH:mm"));
   const [pickupRiderId, setPickupRiderId] = useState("");
   const [deliveryRiderId, setDeliveryRiderId] = useState("");
+  const emptyThirdPartyLeg = { vendorName: "", trackingUrl: "", cost: "" };
+  const [pickupThirdParty, setPickupThirdParty] = useState(emptyThirdPartyLeg);
+  const [deliveryThirdParty, setDeliveryThirdParty] = useState(emptyThirdPartyLeg);
   const [bagImageUrls, setBagImageUrls] = useState<string[]>([]);
   const [billImageUrls, setBillImageUrls] = useState<string[]>([]);
   const [pickupProofImageUrls, setPickupProofImageUrls] = useState<string[]>([]);
@@ -1247,6 +1265,7 @@ function AdminPageContent() {
     }
     if (user?.role === 'admin') return true;
     if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'supplies' || key === 'inbox') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
     return user?.permissions?.includes(key) ?? false;
   };
@@ -2499,6 +2518,8 @@ function AdminPageContent() {
     setCustomerPhone("");
     setPickupRiderId("");
     setDeliveryRiderId("");
+    setPickupThirdParty(emptyThirdPartyLeg);
+    setDeliveryThirdParty(emptyThirdPartyLeg);
     setBagImageUrls([]);
     setBillImageUrls([]);
     setPickupProofImageUrls([]);
@@ -2661,6 +2682,8 @@ function AdminPageContent() {
     setPreviewAdminNoteImage(null);
     setPickupRiderId("");
     setDeliveryRiderId("");
+    setPickupThirdParty(emptyThirdPartyLeg);
+    setDeliveryThirdParty(emptyThirdPartyLeg);
     setPickupDist(0);
     setDeliveryDist(0);
     setIsStuck(false);
@@ -4038,6 +4061,17 @@ function AdminPageContent() {
     }
     setPickupRiderId(job.pickupRiderId || "");
     setDeliveryRiderId(job.deliveryRiderId || "");
+    const loadedThirdParty = parseJobThirdPartyInfo(job.adminNotesJson);
+    setPickupThirdParty({
+      vendorName: loadedThirdParty.pickup?.vendorName || "",
+      trackingUrl: loadedThirdParty.pickup?.trackingUrl || "",
+      cost: loadedThirdParty.pickup?.cost !== undefined && loadedThirdParty.pickup?.cost !== null ? String(loadedThirdParty.pickup.cost) : "",
+    });
+    setDeliveryThirdParty({
+      vendorName: loadedThirdParty.delivery?.vendorName || "",
+      trackingUrl: loadedThirdParty.delivery?.trackingUrl || "",
+      cost: loadedThirdParty.delivery?.cost !== undefined && loadedThirdParty.delivery?.cost !== null ? String(loadedThirdParty.delivery.cost) : "",
+    });
 
     setIsPickup(isPickupService);
     setIsDelivery(isDeliveryService);
@@ -4634,7 +4668,7 @@ function AdminPageContent() {
       deliveryDistance: isDelivery ? deliveryDist : 0,
       distance: (isDelivery && deliveryDist) ? deliveryDist : (isPickup ? pickupDist : 0),
       shiftId: targetShiftId,
-      pickupCommission: (isRewashJob || noRiderCommission || isSplitChildJob)
+      pickupCommission: (isRewashJob || noRiderCommission || isSplitChildJob || isThirdPartyRiderId(pickupRiderId))
         ? 0
         : (isPickup 
           ? ((editingJobId && existingJob && (existingJob.status === 'billing' || existingJob.status === 'delivery' || existingJob.status === 'completed') && (existingJob.pickupCommission ?? 0) > 0) 
@@ -4652,7 +4686,7 @@ function AdminPageContent() {
                   noRiderCommission,
                 }).pickupCommission) 
           : 0),
-      deliveryCommission: (isRewashJob || noRiderCommission)
+      deliveryCommission: (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
         ? 0
         : (isDelivery 
           ? ((editingJobId && existingJob && (existingJob.status === 'completed' || existingJob.legs?.deliveryOutbound?.status === 'completed') && (existingJob.deliveryCommission ?? 0) > 0) 
@@ -4753,6 +4787,20 @@ function AdminPageContent() {
           customerLineId: dialogContactChannel === "whatsapp" ? null : (dialogLineProfileId.trim() || existingParsedNotes?.customerLineId || null),
           customerWhatsappId: dialogContactChannel === "line" ? null : (dialogWhatsappId.trim() || existingParsedNotes?.customerWhatsappId || null),
           dismissedAutoPromo: isDismissedAutoPromoToSave,
+          thirdPartyPickup: (isPickup && isThirdPartyRiderId(pickupRiderId))
+            ? normalizeThirdPartyLegInfo(pickupRiderId, {
+                vendorName: pickupThirdParty.vendorName,
+                trackingUrl: pickupThirdParty.trackingUrl,
+                cost: pickupThirdParty.cost !== "" ? Number(pickupThirdParty.cost) : null,
+              })
+            : null,
+          thirdPartyDelivery: (isDelivery && isThirdPartyRiderId(deliveryRiderId))
+            ? normalizeThirdPartyLegInfo(deliveryRiderId, {
+                vendorName: deliveryThirdParty.vendorName,
+                trackingUrl: deliveryThirdParty.trackingUrl,
+                cost: deliveryThirdParty.cost !== "" ? Number(deliveryThirdParty.cost) : null,
+              })
+            : null,
         };
         if (isPayment) {
           notesObj.shopPaidBy = user?.name || user?.email || "Admin";
@@ -4855,7 +4903,9 @@ function AdminPageContent() {
               const customerLineIdVal = p?.customerLineId ?? orig._initialLineId ?? null;
               const customerWhatsappIdVal = p?.customerWhatsappId ?? orig._initialWhatsappId ?? null;
               const dismissedAutoPromoVal = Boolean(p?.dismissedAutoPromo);
-              return JSON.stringify({ notes, payments, isTaxInvoiceRequested: isTax, isRewash, rewashFromJobId, noRiderCommission, hangerCount: hangerCountVal, foldedCount: foldedCountVal, processingBranchId: processingBranchIdVal, contactChannel: contactChannelVal, customerLineId: customerLineIdVal, customerWhatsappId: customerWhatsappIdVal, dismissedAutoPromo: dismissedAutoPromoVal });
+              const thirdPartyPickupVal = p?.thirdPartyPickup || null;
+              const thirdPartyDeliveryVal = p?.thirdPartyDelivery || null;
+              return JSON.stringify({ notes, payments, isTaxInvoiceRequested: isTax, isRewash, rewashFromJobId, noRiderCommission, hangerCount: hangerCountVal, foldedCount: foldedCountVal, processingBranchId: processingBranchIdVal, contactChannel: contactChannelVal, customerLineId: customerLineIdVal, customerWhatsappId: customerWhatsappIdVal, dismissedAutoPromo: dismissedAutoPromoVal, thirdPartyPickup: thirdPartyPickupVal, thirdPartyDelivery: thirdPartyDeliveryVal });
             } catch {
               return String(raw);
             }
@@ -6808,7 +6858,7 @@ function AdminPageContent() {
             )}
 
             {/* Group 4: Management */}
-            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
+            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("reconciliation") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
             <div className="space-y-1">
               {!isSidebarCollapsed ? (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400 select-none">
@@ -6869,6 +6919,26 @@ function AdminPageContent() {
                       )}
                     </div>
                   )}
+                </motion.a>
+              )}
+
+              {hasAccess("reconciliation") && (
+                <motion.a
+                  href="#reconciliation"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("reconciliation"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "reconciliation"
+                      ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Bank & Gateway Reconciliation (กระทบยอดบัญชี)"
+                >
+                  {activeTab === "reconciliation" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                  )}
+                  <Scale size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Bank Reconciliation</span>}
                 </motion.a>
               )}
 
@@ -7354,6 +7424,22 @@ function AdminPageContent() {
                             {pettyCashPendingCount}
                           </span>
                         )}
+                      </a>
+                    )}
+                    {hasAccess("reconciliation") && (
+                      <a
+                        href="#reconciliation"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("reconciliation");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "reconciliation" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Scale size={17} className={activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Bank Reconciliation</span>
                       </a>
                     )}
                     {hasAccess("building-report") && (
@@ -9464,6 +9550,9 @@ function AdminPageContent() {
                                   onChange={(e) => {
                                     const nextRiderId = e.target.value;
                                     setPickupRiderId(nextRiderId);
+                                    if (!isThirdPartyRiderId(nextRiderId)) {
+                                      setPickupThirdParty(emptyThirdPartyLeg);
+                                    }
                                     if (editingJobId) {
                                       const targetId = editingJobId;
                                       if (originalJobRef.current && originalJobRef.current.id === targetId) {
@@ -9472,6 +9561,7 @@ function AdminPageContent() {
                                       jobStore
                                         .updateJobDetails(targetId, {
                                           pickupRiderId: (nextRiderId || null) as any,
+                                          ...(isThirdPartyRiderId(nextRiderId) ? { pickupCommission: 0 } : {}),
                                           actorId: user?.id,
                                           actorName: user?.name || user?.email,
                                           actorRole: user?.role,
@@ -9490,15 +9580,82 @@ function AdminPageContent() {
                                   }}
                                 >
                                   <option value="">-- Assign Rider --</option>
-                                  {riders
-                                    .filter(r => r.isActive !== false || (pickupRiderId && r.id === pickupRiderId))
-                                    .map(r => (
-                                      <option key={`p-${r.id}`} value={r.id}>
-                                        {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                  <optgroup label="In-House Riders">
+                                    {riders
+                                      .filter(r => r.isActive !== false || (pickupRiderId && r.id === pickupRiderId))
+                                      .map(r => (
+                                        <option key={`p-${r.id}`} value={r.id}>
+                                          {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                        </option>
+                                      ))}
+                                  </optgroup>
+                                  <optgroup label="3rd-Party Vendors (No Rider Comm.)">
+                                    {THIRD_PARTY_VENDOR_OPTIONS.map((v) => (
+                                      <option key={`p-${v.id}`} value={v.id}>
+                                        🛵 {v.label} (3rd Party)
                                       </option>
                                     ))}
+                                  </optgroup>
                                 </select>
                               </div>
+                              {isThirdPartyRiderId(pickupRiderId) && (() => {
+                                const vMeta = getThirdPartyVendorMeta(pickupRiderId);
+                                return (
+                                  <div className={`mt-1.5 p-2 rounded-xl border ${vMeta?.accentBgClass || "bg-emerald-50/70"} ${vMeta?.accentBorderClass || "border-emerald-200"} space-y-1.5`}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className={`text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 ${vMeta?.accentTextClass || "text-emerald-800"}`}>
+                                        🛵 3rd-Party Pickup ({getThirdPartyDisplayName(pickupRiderId, { vendor: vMeta?.key || "other", vendorName: pickupThirdParty.vendorName })})
+                                      </span>
+                                      <span className="text-[9.5px] font-bold text-slate-500 bg-white/80 px-1.5 py-0.5 rounded border border-slate-200/80">
+                                        Rider Comm: ฿0
+                                      </span>
+                                    </div>
+                                    {pickupRiderId === "vendor:other" && (
+                                      <input
+                                        type="text"
+                                        placeholder="Vendor Name (e.g. LINE MAN, Bolt, Porter...)"
+                                        value={pickupThirdParty.vendorName}
+                                        onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, vendorName: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                    )}
+                                    <div className="grid grid-cols-12 gap-1.5">
+                                      <div className="col-span-8 flex items-center gap-1">
+                                        <input
+                                          type="url"
+                                          placeholder="Tracking URL (https://...)"
+                                          value={pickupThirdParty.trackingUrl}
+                                          onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, trackingUrl: e.target.value }))}
+                                          className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                        />
+                                        {isHttpUrl(pickupThirdParty.trackingUrl) && (
+                                          <a
+                                            href={pickupThirdParty.trackingUrl.trim()}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="Open Tracking Link"
+                                            className="h-7 px-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-indigo-600 flex items-center justify-center shrink-0 text-[10px] font-bold"
+                                          >
+                                            ↗
+                                          </a>
+                                        )}
+                                      </div>
+                                      <div className="col-span-4 relative">
+                                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="1"
+                                          placeholder="Cost"
+                                          value={pickupThirdParty.cost}
+                                          onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, cost: e.target.value }))}
+                                          className="w-full h-7 rounded-md border border-slate-200 bg-white pl-5 pr-2 text-[11px] font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           )}
 
@@ -9551,6 +9708,9 @@ function AdminPageContent() {
                                   onChange={(e) => {
                                     const nextRiderId = e.target.value;
                                     setDeliveryRiderId(nextRiderId);
+                                    if (!isThirdPartyRiderId(nextRiderId)) {
+                                      setDeliveryThirdParty(emptyThirdPartyLeg);
+                                    }
                                     if (editingJobId) {
                                       const targetId = editingJobId;
                                       if (originalJobRef.current && originalJobRef.current.id === targetId) {
@@ -9559,6 +9719,7 @@ function AdminPageContent() {
                                       jobStore
                                         .updateJobDetails(targetId, {
                                           deliveryRiderId: (nextRiderId || null) as any,
+                                          ...(isThirdPartyRiderId(nextRiderId) ? { deliveryCommission: 0 } : {}),
                                           actorId: user?.id,
                                           actorName: user?.name || user?.email,
                                           actorRole: user?.role,
@@ -9577,16 +9738,83 @@ function AdminPageContent() {
                                   }}
                                 >
                                   <option value="">-- Assign Rider --</option>
-                                  {riders
-                                    .filter(r => r.isActive !== false || (deliveryRiderId && r.id === deliveryRiderId))
-                                    .map(r => (
-                                      <option key={`d-${r.id}`} value={r.id}>
-                                        {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                  <optgroup label="In-House Riders">
+                                    {riders
+                                      .filter(r => r.isActive !== false || (deliveryRiderId && r.id === deliveryRiderId))
+                                      .map(r => (
+                                        <option key={`d-${r.id}`} value={r.id}>
+                                          {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                        </option>
+                                      ))}
+                                  </optgroup>
+                                  <optgroup label="3rd-Party Vendors (No Rider Comm.)">
+                                    {THIRD_PARTY_VENDOR_OPTIONS.map((v) => (
+                                      <option key={`d-${v.id}`} value={v.id}>
+                                        🛵 {v.label} (3rd Party)
                                       </option>
                                     ))}
+                                  </optgroup>
                                 </select>
                               )}
                             </div>
+                            {isDelivery && isThirdPartyRiderId(deliveryRiderId) && (() => {
+                              const vMeta = getThirdPartyVendorMeta(deliveryRiderId);
+                              return (
+                                <div className={`mt-1.5 p-2 rounded-xl border ${vMeta?.accentBgClass || "bg-emerald-50/70"} ${vMeta?.accentBorderClass || "border-emerald-200"} space-y-1.5`}>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className={`text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 ${vMeta?.accentTextClass || "text-emerald-800"}`}>
+                                      🛵 3rd-Party Delivery ({getThirdPartyDisplayName(deliveryRiderId, { vendor: vMeta?.key || "other", vendorName: deliveryThirdParty.vendorName })})
+                                    </span>
+                                    <span className="text-[9.5px] font-bold text-slate-500 bg-white/80 px-1.5 py-0.5 rounded border border-slate-200/80">
+                                      Rider Comm: ฿0
+                                    </span>
+                                  </div>
+                                  {deliveryRiderId === "vendor:other" && (
+                                    <input
+                                      type="text"
+                                      placeholder="Vendor Name (e.g. LINE MAN, Bolt, Porter...)"
+                                      value={deliveryThirdParty.vendorName}
+                                      onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, vendorName: e.target.value }))}
+                                      className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                    />
+                                  )}
+                                  <div className="grid grid-cols-12 gap-1.5">
+                                    <div className="col-span-8 flex items-center gap-1">
+                                      <input
+                                        type="url"
+                                        placeholder="Tracking URL (https://...)"
+                                        value={deliveryThirdParty.trackingUrl}
+                                        onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, trackingUrl: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                      {isHttpUrl(deliveryThirdParty.trackingUrl) && (
+                                        <a
+                                          href={deliveryThirdParty.trackingUrl.trim()}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title="Open Tracking Link"
+                                          className="h-7 px-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-indigo-600 flex items-center justify-center shrink-0 text-[10px] font-bold"
+                                        >
+                                          ↗
+                                        </a>
+                                      )}
+                                    </div>
+                                    <div className="col-span-4 relative">
+                                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        placeholder="Cost"
+                                        value={deliveryThirdParty.cost}
+                                        onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, cost: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white pl-5 pr-2 text-[11px] font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -9851,12 +10079,12 @@ function AdminPageContent() {
                                   isRewash: isRewashJob,
                                   noRiderCommission,
                                 });
-                                const pVal = (isRewashJob || noRiderCommission)
+                                const pVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(pickupRiderId))
                                   ? 0
                                   : ((editingJobId && activeJob && (activeJob.status === 'billing' || activeJob.status === 'delivery' || activeJob.status === 'completed') && (activeJob.pickupCommission ?? 0) > 0)
                                     ? (activeJob.pickupCommission ?? 0)
                                     : comm.pickupCommission);
-                                const dVal = (isRewashJob || noRiderCommission)
+                                const dVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
                                   ? 0
                                   : ((editingJobId && activeJob && activeJob.status === 'completed' && (activeJob.deliveryCommission ?? 0) > 0)
                                     ? (activeJob.deliveryCommission ?? 0)
@@ -11102,12 +11330,12 @@ function AdminPageContent() {
                                     isRewash: isRewashJob,
                                     noRiderCommission,
                                   });
-                                  const pVal = (isRewashJob || noRiderCommission)
+                                  const pVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(pickupRiderId))
                                     ? 0
                                     : ((editingJobId && activeJob && (activeJob.status === 'billing' || activeJob.status === 'delivery' || activeJob.status === 'completed') && (activeJob.pickupCommission ?? 0) > 0)
                                       ? (activeJob.pickupCommission ?? 0)
                                       : comm.pickupCommission);
-                                  const dVal = (isRewashJob || noRiderCommission)
+                                  const dVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
                                     ? 0
                                     : ((editingJobId && activeJob && activeJob.status === 'completed' && (activeJob.deliveryCommission ?? 0) > 0)
                                       ? (activeJob.deliveryCommission ?? 0)
@@ -13408,6 +13636,7 @@ function AdminPageContent() {
           {activeTab === "map" && hasAccess("map") && <AdminLiveMap />}
           {activeTab === "pos" && hasAccess("pos") && <AdminPOS />}
           {activeTab === "services" && hasAccess("services") && <AdminServiceMenu />}
+          {activeTab === "price-lists" && (hasAccess("settings") || hasAccess("services")) && <AdminPriceLists />}
           {activeTab === "customers" && hasAccess("customers") && (
             <AdminCRM 
               onTopUp={stableHandleTopUp} 
@@ -13426,11 +13655,25 @@ function AdminPageContent() {
               initialSubTab={((typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("subtab") : "duplicates") as any) || "duplicates"}
             />
           )}
-          {activeTab === "settings" && hasAccess("settings") && <AdminSettings />}
+          {activeTab === "settings" && hasAccess("settings") && <AdminSettings onOpenPriceLists={() => handleTabChange("price-lists")} />}
           {activeTab === "users" && hasAccess("users") && <AdminUsers />}
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
           {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}
           {activeTab === "petty-cash" && hasAccess("petty-cash") && <AdminPettyCash currentUser={user} />}
+          {activeTab === "reconciliation" && hasAccess("reconciliation") && (
+            <AdminReconciliation
+              shops={shopLocations}
+              onOpenJobById={(jobId) => {
+                const found = jobs.find((j) => j.id === jobId);
+                if (found) {
+                  stableHandleEditFullJob(found);
+                } else {
+                  handleTabChange("jobs");
+                  toast.info(`Switched to All Jobs — search #${jobId} to inspect.`);
+                }
+              }}
+            />
+          )}
           {activeTab === "building-report" && hasAccess("building-report") && <AdminBuildingReport onViewJob={stableHandleEditFullJob} />}
           {activeTab === "marketing" && hasAccess("marketing") && <AdminMarketing onViewJob={stableHandleEditFullJob} />}
           {activeTab === "top-spenders" && hasAccess("top-spenders") && <AdminTopSpenders onViewJob={stableHandleEditFullJob} />}

@@ -11,6 +11,7 @@ import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCu
 import { publishOrderEvent } from '@/lib/realtime-bus';
 import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
 import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
+import { isThirdPartyRiderId, getThirdPartyDisplayName, parseJobThirdPartyInfo } from '@/lib/third-party-vendor';
 
 function schedulePostCommitTask(task: () => Promise<void>) {
   try {
@@ -2312,8 +2313,8 @@ export async function addJobAction(data: any) {
           discountPercent: Math.min(100, Math.max(0, Number.isFinite(Number(data.discountPercent)) ? Number(data.discountPercent) : 0)),
           pickupDistance: data.pickupDistance !== undefined && data.pickupDistance !== null ? Math.max(0, Number.isFinite(Number(data.pickupDistance)) ? Number(data.pickupDistance) : 0) : null,
           deliveryDistance: data.deliveryDistance !== undefined && data.deliveryDistance !== null ? Math.max(0, Number.isFinite(Number(data.deliveryDistance)) ? Number(data.deliveryDistance) : 0) : null,
-          pickupCommission: data.pickupCommission !== undefined && data.pickupCommission !== null ? Math.max(0, Number.isFinite(Number(data.pickupCommission)) ? Number(data.pickupCommission) : 0) : null,
-          deliveryCommission: data.deliveryCommission !== undefined && data.deliveryCommission !== null ? Math.max(0, Number.isFinite(Number(data.deliveryCommission)) ? Number(data.deliveryCommission) : 0) : null,
+          pickupCommission: isThirdPartyRiderId(data.pickupRiderId) ? 0 : (data.pickupCommission !== undefined && data.pickupCommission !== null ? Math.max(0, Number.isFinite(Number(data.pickupCommission)) ? Number(data.pickupCommission) : 0) : null),
+          deliveryCommission: isThirdPartyRiderId(data.deliveryRiderId) ? 0 : (data.deliveryCommission !== undefined && data.deliveryCommission !== null ? Math.max(0, Number.isFinite(Number(data.deliveryCommission)) ? Number(data.deliveryCommission) : 0) : null),
           pickupScheduledAt: data.pickupScheduledAt,
           pickupScheduledEndAt: data.pickupScheduledEndAt,
           deliveryScheduledAt: data.deliveryScheduledAt,
@@ -4169,6 +4170,12 @@ async function updateJobActionInternal(id: string, updates: any) {
   }
   if (updates.pickupCommission !== undefined) data.pickupCommission = updates.pickupCommission !== null ? Math.max(0, Number(updates.pickupCommission) || 0) : null;
   if (updates.deliveryCommission !== undefined) data.deliveryCommission = updates.deliveryCommission !== null ? Math.max(0, Number(updates.deliveryCommission) || 0) : null;
+  if (isThirdPartyRiderId(updates.pickupRiderId !== undefined ? updates.pickupRiderId : existingJob?.pickupRiderId)) {
+    data.pickupCommission = 0;
+  }
+  if (isThirdPartyRiderId(updates.deliveryRiderId !== undefined ? updates.deliveryRiderId : existingJob?.deliveryRiderId)) {
+    data.deliveryCommission = 0;
+  }
   if (updates.createdBy !== undefined) data.createdBy = updates.createdBy;
   if (updates.cashPlaced !== undefined) data.cashPlaced = updates.cashPlaced;
   if (updates.isStuck !== undefined) data.isStuck = updates.isStuck;
@@ -4315,9 +4322,22 @@ async function updateJobActionInternal(id: string, updates: any) {
             select: { id: true, name: true, nickname: true }
           });
           const rMap = new Map(foundRiders.map(r => [r.id, r.nickname ? `${r.name} (${r.nickname})` : r.name]));
-          if (changes.pickupRiderId) changes.pickupRiderName = rMap.get(changes.pickupRiderId) || changes.pickupRiderId;
-          if (changes.deliveryRiderId) changes.deliveryRiderName = rMap.get(changes.deliveryRiderId) || changes.deliveryRiderId;
-          if (changes.riderId) changes.riderName = rMap.get(changes.riderId) || changes.riderId;
+          const savedTp = parseJobThirdPartyInfo(saved.adminNotesJson);
+          if (changes.pickupRiderId) {
+            changes.pickupRiderName = isThirdPartyRiderId(changes.pickupRiderId)
+              ? `${getThirdPartyDisplayName(changes.pickupRiderId, savedTp.pickup)} (3rd Party)`
+              : (rMap.get(changes.pickupRiderId) || changes.pickupRiderId);
+          }
+          if (changes.deliveryRiderId) {
+            changes.deliveryRiderName = isThirdPartyRiderId(changes.deliveryRiderId)
+              ? `${getThirdPartyDisplayName(changes.deliveryRiderId, savedTp.delivery)} (3rd Party)`
+              : (rMap.get(changes.deliveryRiderId) || changes.deliveryRiderId);
+          }
+          if (changes.riderId) {
+            changes.riderName = isThirdPartyRiderId(changes.riderId)
+              ? `${getThirdPartyDisplayName(changes.riderId)} (3rd Party)`
+              : (rMap.get(changes.riderId) || changes.riderId);
+          }
           } catch {}
       }
 
@@ -6231,12 +6251,13 @@ export async function syncRiderCommissionsForJob(jobId: string, preloadedJob?: a
     const existingPickupTx = existingCommissionTxs.find((t) => t.type === 'commission_pickup') || null;
     const existingDeliveryTx = existingCommissionTxs.find((t) => t.type === 'commission_delivery') || null;
 
-    // 1. Pickup Commission Check
+    // 1. Pickup Commission Check (exclude 3rd-party vendors)
     const pickupRiderId = job.pickupRiderId;
-    const pickupCommission = isZeroCommForced ? 0 : (job.pickupCommission || 0);
+    const isPickupThirdParty = isThirdPartyRiderId(pickupRiderId);
+    const pickupCommission = (isZeroCommForced || isPickupThirdParty) ? 0 : (job.pickupCommission || 0);
     const isPickupDone = job.status !== 'tba' && job.status !== 'pending' && job.status !== 'pickup' && job.status !== 'cancel' && job.status !== 'return';
 
-    if (isEligible && isPickupDone && pickupRiderId && pickupCommission > 0) {
+    if (isEligible && isPickupDone && pickupRiderId && !isPickupThirdParty && pickupCommission > 0) {
       if (!existingPickupTx) {
         await prisma.riderTransaction.create({
           data: {
@@ -6270,7 +6291,7 @@ export async function syncRiderCommissionsForJob(jobId: string, preloadedJob?: a
           data: { commissionBalance: { increment: pickupCommission } }
         });
       }
-    } else if ((!isEligible || !isPickupDone || !pickupRiderId || pickupCommission <= 0) && existingPickupTx) {
+    } else if ((!isEligible || !isPickupDone || !pickupRiderId || isPickupThirdParty || pickupCommission <= 0) && existingPickupTx) {
       await prisma.rider.update({
         where: { id: existingPickupTx.riderId },
         data: { commissionBalance: { decrement: existingPickupTx.amount } }
@@ -6281,9 +6302,10 @@ export async function syncRiderCommissionsForJob(jobId: string, preloadedJob?: a
       console.log(`[Commission Revert] Reverted pickup commission of ฿${existingPickupTx.amount} for Rider ${existingPickupTx.riderId} on Job ${jobId}`);
     }
 
-    // 2. Delivery Commission Check
+    // 2. Delivery Commission Check (exclude 3rd-party vendors)
     const deliveryRiderId = job.deliveryRiderId;
-    const deliveryCommission = isZeroCommForced ? 0 : (job.deliveryCommission || 0);
+    const isDeliveryThirdParty = isThirdPartyRiderId(deliveryRiderId);
+    const deliveryCommission = (isZeroCommForced || isDeliveryThirdParty) ? 0 : (job.deliveryCommission || 0);
     let isDeliveredStage = false;
     if (job.status === 'delivery') {
       try {
@@ -6301,7 +6323,7 @@ export async function syncRiderCommissionsForJob(jobId: string, preloadedJob?: a
     const isDeliveryDone = job.status === 'completed' || isDeliveredStage;
     const isDeliveryEligible = isEligible || isDeliveredStage;
 
-    if (isDeliveryEligible && isDeliveryDone && deliveryRiderId && deliveryCommission > 0) {
+    if (isDeliveryEligible && isDeliveryDone && deliveryRiderId && !isDeliveryThirdParty && deliveryCommission > 0) {
       if (!existingDeliveryTx) {
         await prisma.riderTransaction.create({
           data: {
@@ -6335,7 +6357,7 @@ export async function syncRiderCommissionsForJob(jobId: string, preloadedJob?: a
           data: { commissionBalance: { increment: deliveryCommission } }
         });
       }
-    } else if ((!isDeliveryEligible || !isDeliveryDone || !deliveryRiderId || deliveryCommission <= 0) && existingDeliveryTx) {
+    } else if ((!isDeliveryEligible || !isDeliveryDone || !deliveryRiderId || isDeliveryThirdParty || deliveryCommission <= 0) && existingDeliveryTx) {
       await prisma.rider.update({
         where: { id: existingDeliveryTx.riderId },
         data: { commissionBalance: { decrement: existingDeliveryTx.amount } }

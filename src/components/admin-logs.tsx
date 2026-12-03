@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo, Fragment } from "react";
 import { format } from "date-fns";
+import { isThirdPartyRiderId, getThirdPartyDisplayName } from "@/lib/third-party-vendor";
 import {
   Loader2,
   Search,
@@ -396,6 +397,7 @@ export function AdminLogs({ jobId }: { jobId?: string }) {
 
   const formatRiderName = (id?: string | null): string => {
     if (!id) return '-';
+    if (isThirdPartyRiderId(id)) return `${getThirdPartyDisplayName(id)} (3rd Party)`;
     return riderMap[id] || DEFAULT_RIDERS[id] || id;
   };
 

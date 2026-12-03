@@ -32,6 +32,16 @@ import { sendDeliveryProofViaLineAction, getLineOaContactsAction, linkLineUserTo
 import type { LineContactRecord } from "@/lib/line";
 import { AdminAllJobsTopUpTab } from "@/components/admin-all-jobs-topup-tab";
 import { getPendingTopUpCountAction } from "@/actions/online-payment";
+import {
+  THIRD_PARTY_VENDOR_OPTIONS,
+  FILTER_ALL_THIRD_PARTY,
+  isThirdPartyRiderId,
+  getThirdPartyVendorMeta,
+  getThirdPartyDisplayName,
+  parseJobThirdPartyInfo,
+  getThirdPartySummaryText,
+  formatRiderOrVendorName,
+} from "@/lib/third-party-vendor";
 
 export type KanbanColumnId = "tba" | "pending" | "pickup" | "billing" | "process" | "delivery" | "completed" | "cancel" | "return" | "topup";
 
@@ -1747,11 +1757,16 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       if (expressFilter === "EXP50" && !(job.remark?.includes("Express 50%") || job.serviceSpeed === "express_50")) return false;
       if (expressFilter === "EXP100" && !(job.remark?.includes("Express 100%") || job.serviceSpeed === "express_100")) return false;
 
-      // Specific Rider Filter
+      // Specific Rider or 3rd-Party Vendor Filter
       if (selectedRiderId !== "ALL") {
-        const matchesRider = job.deliveryRiderId === selectedRiderId || 
-                             job.pickupRiderId === selectedRiderId || 
-                             job.riderId === selectedRiderId;
+        const matchesRider =
+          selectedRiderId === FILTER_ALL_THIRD_PARTY
+            ? isThirdPartyRiderId(job.deliveryRiderId) ||
+              isThirdPartyRiderId(job.pickupRiderId) ||
+              isThirdPartyRiderId(job.riderId)
+            : job.deliveryRiderId === selectedRiderId ||
+              job.pickupRiderId === selectedRiderId ||
+              job.riderId === selectedRiderId;
         if (!matchesRider) return false;
       }
 
@@ -1833,6 +1848,8 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         itemsMatch ||
         (pickupRiderObj && pickupRiderObj.name && pickupRiderObj.name.toLowerCase().includes(searchLower)) ||
         (deliveryRiderObj && deliveryRiderObj.name && deliveryRiderObj.name.toLowerCase().includes(searchLower)) ||
+        (job.pickupRiderId && job.pickupRiderId.toLowerCase().includes(searchLower)) ||
+        (job.deliveryRiderId && job.deliveryRiderId.toLowerCase().includes(searchLower)) ||
         statusLabel.toLowerCase().includes(searchLower) ||
         job.status.toLowerCase().includes(searchLower) ||
         (job.serviceType && job.serviceType.toLowerCase().includes(searchLower)) ||
@@ -1954,9 +1971,13 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
 
       if (selectedRiderId !== "ALL") {
         const matchesRider =
-          job.deliveryRiderId === selectedRiderId ||
-          job.pickupRiderId === selectedRiderId ||
-          job.riderId === selectedRiderId;
+          selectedRiderId === FILTER_ALL_THIRD_PARTY
+            ? isThirdPartyRiderId(job.deliveryRiderId) ||
+              isThirdPartyRiderId(job.pickupRiderId) ||
+              isThirdPartyRiderId(job.riderId)
+            : job.deliveryRiderId === selectedRiderId ||
+              job.pickupRiderId === selectedRiderId ||
+              job.riderId === selectedRiderId;
         if (!matchesRider) return false;
       }
 
@@ -2105,9 +2126,23 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         "Completed Date": job.completedAt ? format(new Date(job.completedAt), "dd/MM/yyyy HH:mm") : "-",
         "Total Duration": job.completedAt ? getTotalDuration(new Date(job.createdAt), new Date(job.completedAt)) : "-",
         "Month": paidAtRaw ? format(new Date(paidAtRaw), "MM") : format(new Date(job.createdAt), "MM"),
-        "Pickup Rider": job.pickupRiderId ? (riders.find(r => r.id === job.pickupRiderId)?.name || job.pickupRiderId) : "-",
-        "Delivery Rider": job.deliveryRiderId ? (riders.find(r => r.id === job.deliveryRiderId)?.name || job.deliveryRiderId) : "-",
-        "Assigned Rider": (!job.pickupRiderId && !job.deliveryRiderId && job.riderId) ? (riders.find(r => r.id === job.riderId)?.name || job.riderId) : "-",
+        "Pickup Rider": job.pickupRiderId ? (() => {
+          const tp = parseJobThirdPartyInfo(job.adminNotesJson);
+          return isThirdPartyRiderId(job.pickupRiderId)
+            ? `${getThirdPartyDisplayName(job.pickupRiderId, tp.pickup)} (3rd Party)`
+            : formatRiderOrVendorName(job.pickupRiderId, riders, tp.pickup);
+        })() : "-",
+        "Delivery Rider": job.deliveryRiderId ? (() => {
+          const tp = parseJobThirdPartyInfo(job.adminNotesJson);
+          return isThirdPartyRiderId(job.deliveryRiderId)
+            ? `${getThirdPartyDisplayName(job.deliveryRiderId, tp.delivery)} (3rd Party)`
+            : formatRiderOrVendorName(job.deliveryRiderId, riders, tp.delivery);
+        })() : "-",
+        "Assigned Rider": (!job.pickupRiderId && !job.deliveryRiderId && job.riderId) ? formatRiderOrVendorName(job.riderId, riders) : "-",
+        "3rd-Party Pickup Tracking URL": isThirdPartyRiderId(job.pickupRiderId) ? (parseJobThirdPartyInfo(job.adminNotesJson).pickup?.trackingUrl || "-") : "-",
+        "3rd-Party Pickup Cost (THB)": isThirdPartyRiderId(job.pickupRiderId) ? (parseJobThirdPartyInfo(job.adminNotesJson).pickup?.cost ?? 0) : "",
+        "3rd-Party Delivery Tracking URL": isThirdPartyRiderId(job.deliveryRiderId) ? (parseJobThirdPartyInfo(job.adminNotesJson).delivery?.trackingUrl || "-") : "-",
+        "3rd-Party Delivery Cost (THB)": isThirdPartyRiderId(job.deliveryRiderId) ? (parseJobThirdPartyInfo(job.adminNotesJson).delivery?.cost ?? 0) : "",
         "Pickup Location": formatLocationWithRoom(job.pickupLocation, customer, shopLocations),
         "Dropoff Location": formatLocationWithRoom(job.dropoffLocation, customer, shopLocations),
       };
@@ -3262,12 +3297,20 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 value={selectedRiderId}
                 onChange={(e) => setSelectedRiderId(e.target.value)}
                 className="h-8 text-xs border border-slate-200/80 rounded-xl px-2.5 bg-slate-50/70 hover:bg-white font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500/20 cursor-pointer text-slate-700 transition-colors"
-                title="Filter jobs assigned to a specific Rider"
+                title="Filter jobs assigned to a specific Rider or 3rd-Party Vendor"
               >
                 <option value="ALL">All Riders</option>
-                {riders.filter(r => r.isActive !== false).map(r => (
-                  <option key={r.id} value={r.id}>🛵 {r.nickname || r.name}</option>
-                ))}
+                <optgroup label="3rd-Party Vendors">
+                  <option value={FILTER_ALL_THIRD_PARTY}>📦 All 3rd-Party Vendors</option>
+                  {THIRD_PARTY_VENDOR_OPTIONS.map((v) => (
+                    <option key={v.id} value={v.id}>🛵 {v.label} (3rd Party)</option>
+                  ))}
+                </optgroup>
+                <optgroup label="In-House Riders">
+                  {riders.filter(r => r.isActive !== false).map(r => (
+                    <option key={r.id} value={r.id}>🛵 {r.nickname || r.name}</option>
+                  ))}
+                </optgroup>
               </select>
 
               {(searchTerm || statusFilter !== "all" || paymentChannelFilter !== "ALL" || billingFilterMode !== "ALL" || stuckOnly || csoPaidFilter !== "ALL" || expressFilter !== "ALL" || jobSourceFilter !== "ALL" || selectedRiderId !== "ALL") && (
@@ -4078,43 +4121,96 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
 
                       {/* Column 7: Rider & SLA */}
                       <TableCell className="align-middle py-3">
-                        <div className="flex flex-col gap-1">
-                          <div className="flex flex-col gap-1">
-                            {job.pickupRiderId && (
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[9.5px] font-extrabold text-amber-700 bg-amber-100 px-1.5 py-0.2 rounded border border-amber-200/80">P</span>
-                                <span className="font-semibold text-[11.5px] text-slate-800 truncate max-w-[105px]">
-                                  {riders.find(r => r.id === job.pickupRiderId)?.name || job.pickupRiderId}
-                                </span>
+                        {(() => {
+                          const tpInfo = parseJobThirdPartyInfo(job.adminNotesJson);
+                          const pickupIsTP = isThirdPartyRiderId(job.pickupRiderId);
+                          const deliveryIsTP = isThirdPartyRiderId(job.deliveryRiderId);
+                          const pMeta = pickupIsTP ? getThirdPartyVendorMeta(job.pickupRiderId) : null;
+                          const dMeta = deliveryIsTP ? getThirdPartyVendorMeta(job.deliveryRiderId) : null;
+                          return (
+                            <div className="flex flex-col gap-1">
+                              <div className="flex flex-col gap-1">
+                                {job.pickupRiderId && (
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[9.5px] font-extrabold text-amber-700 bg-amber-100 px-1.5 py-0.2 rounded border border-amber-200/80">P</span>
+                                    {pickupIsTP ? (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10px] font-bold ${pMeta?.tableBadgeClass || "bg-emerald-50 text-emerald-800 border-emerald-200"}`}
+                                        title={getThirdPartySummaryText(job.pickupRiderId, tpInfo.pickup)}
+                                      >
+                                        🛵 {getThirdPartyDisplayName(job.pickupRiderId, tpInfo.pickup)}
+                                        {tpInfo.pickup?.cost ? <span className="opacity-80">฿{Number(tpInfo.pickup.cost).toLocaleString()}</span> : null}
+                                      </span>
+                                    ) : (
+                                      <span className="font-semibold text-[11.5px] text-slate-800 truncate max-w-[105px]">
+                                        {riders.find(r => r.id === job.pickupRiderId)?.name || job.pickupRiderId}
+                                      </span>
+                                    )}
+                                    {pickupIsTP && tpInfo.pickup?.trackingUrl && (
+                                      <a
+                                        href={tpInfo.pickup.trackingUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        title="Open 3rd-party pickup tracking link"
+                                        className="text-indigo-600 hover:text-indigo-800"
+                                      >
+                                        <ExternalLink size={11} />
+                                      </a>
+                                    )}
+                                  </div>
+                                )}
+                                {job.deliveryRiderId && (
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[9.5px] font-extrabold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded border border-indigo-200/80">D</span>
+                                    {deliveryIsTP ? (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10px] font-bold ${dMeta?.tableBadgeClass || "bg-emerald-50 text-emerald-800 border-emerald-200"}`}
+                                        title={getThirdPartySummaryText(job.deliveryRiderId, tpInfo.delivery)}
+                                      >
+                                        🛵 {getThirdPartyDisplayName(job.deliveryRiderId, tpInfo.delivery)}
+                                        {tpInfo.delivery?.cost ? <span className="opacity-80">฿{Number(tpInfo.delivery.cost).toLocaleString()}</span> : null}
+                                      </span>
+                                    ) : (
+                                      <span className="font-semibold text-[11.5px] text-indigo-700 truncate max-w-[105px]">
+                                        {riders.find(r => r.id === job.deliveryRiderId)?.name || job.deliveryRiderId}
+                                      </span>
+                                    )}
+                                    {deliveryIsTP && tpInfo.delivery?.trackingUrl && (
+                                      <a
+                                        href={tpInfo.delivery.trackingUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        title="Open 3rd-party delivery tracking link"
+                                        className="text-indigo-600 hover:text-indigo-800"
+                                      >
+                                        <ExternalLink size={11} />
+                                      </a>
+                                    )}
+                                  </div>
+                                )}
+                                {!job.pickupRiderId && !job.deliveryRiderId && job.riderId && (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-semibold text-[11.5px] text-slate-800 truncate max-w-[115px]">
+                                      {formatRiderOrVendorName(job.riderId, riders) || 'Unknown'}
+                                    </span>
+                                  </div>
+                                )}
+                                {!job.pickupRiderId && !job.deliveryRiderId && !job.riderId && (
+                                  <span className="text-[11px] text-slate-400 italic">Unassigned</span>
+                                )}
                               </div>
-                            )}
-                            {job.deliveryRiderId && (
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[9.5px] font-extrabold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded border border-indigo-200/80">D</span>
-                                <span className="font-semibold text-[11.5px] text-indigo-700 truncate max-w-[105px]">
-                                  {riders.find(r => r.id === job.deliveryRiderId)?.name || job.deliveryRiderId}
-                                </span>
+                              <div className="text-[10px] font-medium">
+                                {durationMin !== null ? (
+                                  <span className="text-emerald-700 font-semibold">Done in {durationMin}m</span>
+                                ) : (
+                                  <span className="text-slate-400">Active order</span>
+                                )}
                               </div>
-                            )}
-                            {!job.pickupRiderId && !job.deliveryRiderId && job.riderId && (
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-semibold text-[11.5px] text-slate-800 truncate max-w-[115px]">
-                                  {riders.find(r => r.id === job.riderId)?.name || 'Unknown'}
-                                </span>
-                              </div>
-                            )}
-                            {!job.pickupRiderId && !job.deliveryRiderId && !job.riderId && (
-                              <span className="text-[11px] text-slate-400 italic">Unassigned</span>
-                            )}
-                          </div>
-                          <div className="text-[10px] font-medium">
-                            {durationMin !== null ? (
-                              <span className="text-emerald-700 font-semibold">Done in {durationMin}m</span>
-                            ) : (
-                              <span className="text-slate-400">Active order</span>
-                            )}
-                          </div>
-                        </div>
+                            </div>
+                          );
+                        })()}
                       </TableCell>
 
                       {/* Column 8: Stage */}
@@ -4999,9 +5095,49 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                     <User size={9} className="text-indigo-500" /> {job.createdBy}
                                   </span>
                                 ) : null}
-                                {job.pickupRiderId && <span className="text-[9px] font-bold text-amber-800 bg-amber-100/80 px-1.5 py-0.5 rounded-md border border-amber-200 flex items-center gap-1" title="Pickup Rider Assigned"><Package size={9} /> {(() => { const r = riders.find(r => r.id === job.pickupRiderId); return r?.nickname || r?.name || job.pickupRiderId; })()}</span>}
-                                {job.deliveryRiderId && <span className="text-[9px] font-bold text-teal-800 bg-teal-100/80 px-1.5 py-0.5 rounded-md border border-teal-200 flex items-center gap-1" title="Delivery Rider Assigned"><Truck size={9} /> {(() => { const r = riders.find(r => r.id === job.deliveryRiderId); return r?.nickname || r?.name || job.deliveryRiderId; })()}</span>}
-                                {status === 'delivery' && isRiderDeliveryJob(job) && !bMeta.isRiderDelivered && !bMeta.hasDeliveryPhoto && (
+                                {job.pickupRiderId && (() => {
+                                  const tpInfo = parseJobThirdPartyInfo(job.adminNotesJson);
+                                  if (isThirdPartyRiderId(job.pickupRiderId)) {
+                                    const pMeta = getThirdPartyVendorMeta(job.pickupRiderId);
+                                    const label = getThirdPartyDisplayName(job.pickupRiderId, tpInfo.pickup);
+                                    return (
+                                      <span
+                                        className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border flex items-center gap-1 ${pMeta?.badgeClass || "bg-emerald-100 text-emerald-800 border-emerald-300"}`}
+                                        title={`3rd-Party Pickup: ${getThirdPartySummaryText(job.pickupRiderId, tpInfo.pickup)}`}
+                                      >
+                                        <Package size={9} /> 🛵 {label}
+                                        {tpInfo.pickup?.cost ? <span>฿{Number(tpInfo.pickup.cost).toLocaleString()}</span> : null}
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <span className="text-[9px] font-bold text-amber-800 bg-amber-100/80 px-1.5 py-0.5 rounded-md border border-amber-200 flex items-center gap-1" title="Pickup Rider Assigned">
+                                      <Package size={9} /> {(() => { const r = riders.find(r => r.id === job.pickupRiderId); return r?.nickname || r?.name || job.pickupRiderId; })()}
+                                    </span>
+                                  );
+                                })()}
+                                {job.deliveryRiderId && (() => {
+                                  const tpInfo = parseJobThirdPartyInfo(job.adminNotesJson);
+                                  if (isThirdPartyRiderId(job.deliveryRiderId)) {
+                                    const dMeta = getThirdPartyVendorMeta(job.deliveryRiderId);
+                                    const label = getThirdPartyDisplayName(job.deliveryRiderId, tpInfo.delivery);
+                                    return (
+                                      <span
+                                        className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border flex items-center gap-1 ${dMeta?.badgeClass || "bg-emerald-100 text-emerald-800 border-emerald-300"}`}
+                                        title={`3rd-Party Delivery: ${getThirdPartySummaryText(job.deliveryRiderId, tpInfo.delivery)}`}
+                                      >
+                                        <Truck size={9} /> 🛵 {label}
+                                        {tpInfo.delivery?.cost ? <span>฿{Number(tpInfo.delivery.cost).toLocaleString()}</span> : null}
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <span className="text-[9px] font-bold text-teal-800 bg-teal-100/80 px-1.5 py-0.5 rounded-md border border-teal-200 flex items-center gap-1" title="Delivery Rider Assigned">
+                                      <Truck size={9} /> {(() => { const r = riders.find(r => r.id === job.deliveryRiderId); return r?.nickname || r?.name || job.deliveryRiderId; })()}
+                                    </span>
+                                  );
+                                })()}
+                                {status === 'delivery' && isRiderDeliveryJob(job) && !isThirdPartyRiderId(job.deliveryRiderId) && !bMeta.isRiderDelivered && !bMeta.hasDeliveryPhoto && (
                                   bMeta.isLoadedOnVehicle ? (
                                     <span
                                       className="text-[9px] font-black text-white bg-teal-600 p-1 rounded-md border border-teal-700 flex items-center justify-center shadow-2xs"
@@ -5048,6 +5184,59 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                  )}
                               </div>
                             </div>
+
+                            {(isThirdPartyRiderId(job.pickupRiderId) || isThirdPartyRiderId(job.deliveryRiderId)) && (() => {
+                              const tpInfo = parseJobThirdPartyInfo(job.adminNotesJson);
+                              const legs: Array<{
+                                legLabel: "Pickup" | "Delivery";
+                                riderId: string;
+                                info: typeof tpInfo.pickup;
+                              }> = [];
+                              if (isThirdPartyRiderId(job.pickupRiderId) && job.pickupRiderId) {
+                                legs.push({ legLabel: "Pickup", riderId: job.pickupRiderId, info: tpInfo.pickup });
+                              }
+                              if (isThirdPartyRiderId(job.deliveryRiderId) && job.deliveryRiderId) {
+                                legs.push({ legLabel: "Delivery", riderId: job.deliveryRiderId, info: tpInfo.delivery });
+                              }
+                              const legsWithDetails = legs.filter(
+                                (l) => Boolean(l.info?.trackingUrl)
+                              );
+                              if (legsWithDetails.length === 0) return null;
+                              return (
+                                <div className="pt-1 border-t border-slate-100 space-y-1">
+                                  {legsWithDetails.map((l) => {
+                                    const vMeta = getThirdPartyVendorMeta(l.riderId);
+                                    return (
+                                      <div
+                                        key={`${job.id}-tp-${l.legLabel}`}
+                                        className={`flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-md border text-[9.5px] ${vMeta?.accentBgClass || "bg-emerald-50/70"} ${vMeta?.accentBorderClass || "border-emerald-200"}`}
+                                      >
+                                        <div className="min-w-0 flex items-center gap-1 text-slate-700 truncate">
+                                          <span className={`font-extrabold shrink-0 ${vMeta?.accentTextClass || "text-emerald-800"}`}>
+                                            {l.legLabel === "Pickup" ? "P" : "D"}·{getThirdPartyDisplayName(l.riderId, l.info)}
+                                          </span>
+                                          {l.info?.cost ? (
+                                            <span className="font-bold text-slate-800 shrink-0">฿{Number(l.info.cost).toLocaleString()}</span>
+                                          ) : null}
+                                        </div>
+                                        {l.info?.trackingUrl && (
+                                          <a
+                                            href={l.info.trackingUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="shrink-0 inline-flex items-center gap-0.5 font-bold text-indigo-600 hover:text-indigo-800 bg-white/80 px-1 py-0.5 rounded border border-indigo-200/80"
+                                            title="Open 3rd-party tracking link"
+                                          >
+                                            Track <ExternalLink size={8.5} />
+                                          </a>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })()}
 
                             {((status === 'delivery' && isRiderDeliveryJob(job)) || (status === 'completed' && isRiderDeliveryCompletedJob(job))) && (() => {
                               const isPhotoSent = bMeta.isDeliveryPhotoSent;
