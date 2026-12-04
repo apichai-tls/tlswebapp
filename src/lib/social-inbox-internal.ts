@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '@/lib/prisma';
@@ -2014,6 +2015,7 @@ export async function recordInboundSocialMessageInternal(input: {
   senderName?: string;
   text: string;
   attachments?: SocialMessageAttachment[];
+  replyTo?: SocialMessageReplyRef;
   pendingMediaJob?: PendingSocialMediaJobInput;
   customerId?: string | null;
   messageId?: string;
@@ -2123,6 +2125,7 @@ export async function recordInboundSocialMessageInternal(input: {
       direction: 'inbound',
       text: input.text,
       attachments: input.attachments,
+      replyTo: input.replyTo,
       senderName: input.senderName || conv.contactName,
       status: 'delivered',
       deliveryMethod: input.deliveryMethod,
@@ -2231,6 +2234,7 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
   text: string;
   imageUrls?: string[];
   attachments?: SocialMessageAttachment[];
+  replyTo?: SocialMessageReplyRef;
   pendingMediaJob?: PendingSocialMediaJobInput;
   senderName?: string;
   messageId?: string;
@@ -2347,6 +2351,7 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
       direction: 'outbound',
       text: input.text,
       attachments: combinedAttachments.length > 0 ? combinedAttachments : undefined,
+      replyTo: input.replyTo,
       senderName: input.senderName || 'LINE OA Bot',
       status: 'delivered',
       deliveryMethod:
@@ -2443,6 +2448,202 @@ export async function recordOutboundSocialMessageFromSystemInternal(input: {
       reason: String(err?.message || 'unknown_error').slice(0, 160),
     });
     return { success: false, error: err?.message || 'Failed to record outbound message' };
+  }
+}
+
+export async function recordWhatsAppMessageEditInternal(input: {
+  externalContactId?: string;
+  contactName?: string;
+  contactPhone?: string;
+  contactHandle?: string;
+  direction: 'inbound' | 'outbound';
+  originalStanzaId?: string;
+  originalExternalMessageId?: string;
+  newText: string;
+  editedAt?: string;
+  editEventId?: string;
+  deliveryMethod?: SocialMessage['deliveryMethod'];
+  isHistorySync?: boolean;
+  webhookReceivedAtMs?: number;
+}): Promise<{
+  success: boolean;
+  skipped?: boolean;
+  deduped?: boolean;
+  error?: string;
+}> {
+  try {
+    await ensureSocialInboxSchemaAndMigrate();
+    const cleanNewText = String(input.newText || '').trim();
+    if (!cleanNewText) {
+      return { success: true, skipped: true };
+    }
+
+    const rawOrigStanza = String(input.originalStanzaId || '').trim();
+    const rawOrigExtId = String(input.originalExternalMessageId || '').trim();
+    const targetStanzaUpper =
+      extractWhatsAppStanzaId(
+        rawOrigStanza ? `msg_wa_in_${rawOrigStanza}` : undefined,
+        rawOrigExtId || undefined
+      ) || (rawOrigStanza ? rawOrigStanza.toUpperCase() : null);
+
+    let conv = input.externalContactId
+      ? await findSocialConversationForContact({
+          channel: 'whatsapp',
+          externalContactId: input.externalContactId,
+          contactPhone: input.contactPhone,
+        })
+      : null;
+
+    let origMsg: {
+      id: string;
+      conversationId: string;
+      text: string;
+      externalMessageId: string | null;
+    } | null = null;
+
+    // 1. Direct indexed lookup by exact Baileys message ID or Cloud wamid
+    const directOr: any[] = [];
+    if (rawOrigStanza) {
+      directOr.push({ id: { in: [`msg_wa_in_${rawOrigStanza}`, `msg_wa_echo_${rawOrigStanza}`] } });
+    }
+    if (rawOrigExtId) {
+      directOr.push({ externalMessageId: rawOrigExtId });
+    }
+    if (directOr.length > 0) {
+      origMsg = await prisma.socialMessage.findFirst({
+        where: {
+          OR: directOr,
+          NOT: { id: { startsWith: 'msg_wa_edit_' } },
+        },
+        select: {
+          id: true,
+          conversationId: true,
+          text: true,
+          externalMessageId: true,
+        },
+      });
+    }
+
+    // 2. Match within the resolved conversation by decoded WhatsApp stanza ID (e.g. original arrived via Cloud API wamid)
+    if (!origMsg && conv && targetStanzaUpper) {
+      const convMsgs = await prisma.socialMessage.findMany({
+        where: {
+          conversationId: conv.id,
+          NOT: { id: { startsWith: 'msg_wa_edit_' } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+        select: {
+          id: true,
+          conversationId: true,
+          text: true,
+          externalMessageId: true,
+        },
+      });
+      origMsg =
+        convMsgs.find(
+          (m) => extractWhatsAppStanzaId(m.id, m.externalMessageId) === targetStanzaUpper
+        ) || null;
+    }
+
+    // 3. Fallback scan for unresolved @lid edits where externalContactId wasn't resolved beforehand
+    if (!origMsg && !conv && targetStanzaUpper) {
+      const recentMsgs = await prisma.socialMessage.findMany({
+        where: {
+          channel: 'whatsapp',
+          createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+          NOT: { id: { startsWith: 'msg_wa_edit_' } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 150,
+        select: {
+          id: true,
+          conversationId: true,
+          text: true,
+          externalMessageId: true,
+        },
+      });
+      origMsg =
+        recentMsgs.find(
+          (m) => extractWhatsAppStanzaId(m.id, m.externalMessageId) === targetStanzaUpper
+        ) || null;
+    }
+
+    if (origMsg && !conv) {
+      conv = await findSocialConversationById(origMsg.conversationId);
+    }
+
+    const resolvedExtId = conv?.externalContactId || input.externalContactId || '';
+    if (!resolvedExtId) {
+      return { success: false, skipped: true };
+    }
+
+    const replyTo: SocialMessageReplyRef | undefined = origMsg
+      ? {
+          messageId: origMsg.id,
+          senderName: '✏️ แก้ไขจากข้อความเดิม',
+          text: (origMsg.text || '(ไม่มีข้อความ)').slice(0, 300),
+        }
+      : undefined;
+
+    const textHash = crypto.createHash('sha1').update(cleanNewText).digest('hex').slice(0, 10);
+    const targetKey = (
+      targetStanzaUpper ||
+      input.editEventId ||
+      String(Date.now())
+    ).replace(/[^A-Za-z0-9_-]/g, '');
+    const messageId = `msg_wa_edit_${
+      input.direction === 'outbound' ? 'out' : 'in'
+    }_${targetKey}_${textHash}`;
+    const formattedText = `✏️ [แก้ไขข้อความ]\n${cleanNewText}`;
+
+    if (input.direction === 'outbound') {
+      const res = await recordOutboundSocialMessageFromSystemInternal({
+        channel: 'whatsapp',
+        externalContactId: resolvedExtId,
+        contactName: input.contactName || conv?.contactName,
+        contactPhone: input.contactPhone || conv?.contactPhone || undefined,
+        contactHandle: input.contactHandle || conv?.contactHandle,
+        text: formattedText,
+        replyTo,
+        senderName: 'Admin (WhatsApp App)',
+        messageId,
+        deliveryMethod: input.deliveryMethod,
+        createdAt: input.editedAt,
+        isHistorySync: input.isHistorySync,
+        webhookReceivedAtMs: input.webhookReceivedAtMs,
+      });
+      return {
+        success: res.success,
+        deduped: res.deduped,
+        error: res.error,
+      };
+    }
+
+    const res = await recordInboundSocialMessageInternal({
+      channel: 'whatsapp',
+      externalContactId: resolvedExtId,
+      contactName: input.contactName || conv?.contactName,
+      contactPhone: input.contactPhone || conv?.contactPhone || undefined,
+      contactHandle: input.contactHandle || conv?.contactHandle,
+      text: formattedText,
+      replyTo,
+      messageId,
+      deliveryMethod: input.deliveryMethod,
+      createdAt: input.editedAt,
+      isHistorySync: input.isHistorySync,
+      webhookReceivedAtMs: input.webhookReceivedAtMs,
+    });
+    return {
+      success: res.success,
+      deduped: res.deduped,
+      error: res.error,
+    };
+  } catch (err: any) {
+    console.error('[recordWhatsAppMessageEditInternal] Error:', {
+      reason: String(err?.message || 'unknown_error').slice(0, 160),
+    });
+    return { success: false, error: err?.message || 'Failed to record edited message' };
   }
 }
 

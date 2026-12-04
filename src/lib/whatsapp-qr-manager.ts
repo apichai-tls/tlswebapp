@@ -597,6 +597,64 @@ function unwrapWhatsAppMessageContent(rawMsg: any): any {
   return inner;
 }
 
+type WhatsAppEditedMessagePayload =
+  | { isEdit: true; targetOriginalMsgId?: string; editedText: string }
+  | { isEdit: false };
+
+function extractWhatsAppEditedMessagePayload(rawMsg: any): WhatsAppEditedMessagePayload {
+  let cur = rawMsg;
+  for (let i = 0; i < 3 && cur; i++) {
+    if (cur.ephemeralMessage?.message) {
+      cur = cur.ephemeralMessage.message;
+    } else if (cur.viewOnceMessage?.message) {
+      cur = cur.viewOnceMessage.message;
+    } else if (cur.viewOnceMessageV2?.message) {
+      cur = cur.viewOnceMessageV2.message;
+    } else if (cur.viewOnceMessageV2Extension?.message) {
+      cur = cur.viewOnceMessageV2Extension.message;
+    } else {
+      break;
+    }
+  }
+  if (!cur || typeof cur !== 'object') {
+    return { isEdit: false };
+  }
+
+  let targetOriginalMsgId: string | undefined;
+  let editedInner: any = null;
+
+  if (cur.editedMessage?.message) {
+    targetOriginalMsgId = cur.editedMessage.message?.protocolMessage?.key?.id
+      ? String(cur.editedMessage.message.protocolMessage.key.id)
+      : undefined;
+    editedInner = unwrapWhatsAppMessageContent(cur.editedMessage.message);
+  } else if (cur.protocolMessage?.editedMessage || Number(cur.protocolMessage?.type) === 14) {
+    targetOriginalMsgId = cur.protocolMessage?.key?.id
+      ? String(cur.protocolMessage.key.id)
+      : undefined;
+    editedInner = cur.protocolMessage?.editedMessage
+      ? unwrapWhatsAppMessageContent(cur.protocolMessage.editedMessage)
+      : null;
+  } else {
+    return { isEdit: false };
+  }
+
+  const editedText = String(
+    editedInner?.conversation ||
+      editedInner?.extendedTextMessage?.text ||
+      editedInner?.imageMessage?.caption ||
+      editedInner?.videoMessage?.caption ||
+      editedInner?.documentMessage?.caption ||
+      ''
+  ).trim();
+
+  return {
+    isEdit: true,
+    targetOriginalMsgId,
+    editedText,
+  };
+}
+
 export function getWhatsAppQrStatus(): WhatsAppQrState {
   if (isLiveMessagingDisabled()) {
     return {
@@ -1088,6 +1146,56 @@ export async function startWhatsAppQrConnection(
           return;
         }
 
+        const editPayload = extractWhatsAppEditedMessagePayload(m.message);
+        if (editPayload.isEdit) {
+          if (!editPayload.editedText) return;
+          const editCreatedAtIso = extractWhatsAppMessageTimestampIso(m);
+          const editPhoneDigits = await resolvePhoneDigitsAsync(
+            sock,
+            remoteJid,
+            m.key.remoteJidAlt,
+            [m.key.senderPn, m.key.participantAlt, m.key.participant]
+          );
+          let externalContactIdForEdit = editPhoneDigits || '';
+          if (remoteJid.endsWith('@lid')) {
+            const rawLidDigits = extractWhatsAppLidDigits(remoteJid);
+            if (rawLidDigits && (!editPhoneDigits || editPhoneDigits === rawLidDigits)) {
+              const cachedMapped = s.lidToExternalIdMap.get(rawLidDigits) || '';
+              if (cachedMapped) {
+                externalContactIdForEdit = cachedMapped;
+              } else if (!resolveWhatsAppCloudCredentials().isConfigured && rawLidDigits.length >= 14) {
+                externalContactIdForEdit = normalizeWhatsAppLidContactId(remoteJid);
+              } else {
+                externalContactIdForEdit = '';
+              }
+            }
+          }
+          const editFromMe = Boolean(m.key.fromMe);
+          const editIsNonPhone =
+            !externalContactIdForEdit ||
+            isWhatsAppBsuid(externalContactIdForEdit) ||
+            isWhatsAppLidId(externalContactIdForEdit);
+          const editDisplayPhone = editIsNonPhone
+            ? ''
+            : formatDisplayPhone(externalContactIdForEdit, '66');
+          const editPushName = !editFromMe && m.pushName ? String(m.pushName).trim() : '';
+
+          const { recordWhatsAppMessageEditInternal } = await import('@/lib/social-inbox-internal');
+          await recordWhatsAppMessageEditInternal({
+            externalContactId: externalContactIdForEdit,
+            contactName: editPushName || editDisplayPhone || undefined,
+            contactPhone: editDisplayPhone || undefined,
+            direction: editFromMe ? 'outbound' : 'inbound',
+            originalStanzaId: editPayload.targetOriginalMsgId || msgId || undefined,
+            newText: editPayload.editedText,
+            editedAt: editCreatedAtIso,
+            editEventId: msgId || undefined,
+            deliveryMethod: 'whatsapp_web_bridge',
+            isHistorySync: opts.isHistorySync,
+          });
+          return;
+        }
+
         const inner = unwrapWhatsAppMessageContent(m.message);
         if (!inner) return;
 
@@ -1529,6 +1637,68 @@ export async function startWhatsAppQrConnection(
           const readMsgIds = new Set<string>();
           for (const item of updates) {
             const key = item?.key;
+            const editPayload = item?.update?.message
+              ? extractWhatsAppEditedMessagePayload(item.update.message)
+              : ({ isEdit: false } as const);
+            if (editPayload.isEdit) {
+              if (editPayload.editedText && key) {
+                const jid = String(key.remoteJid || '');
+                if (
+                  jid &&
+                  jid !== 'status@broadcast' &&
+                  !jid.endsWith('@g.us') &&
+                  !jid.endsWith('@broadcast') &&
+                  !jid.endsWith('@newsletter')
+                ) {
+                  const digits = await resolvePhoneDigitsAsync(
+                    sock,
+                    jid,
+                    key.remoteJidAlt,
+                    [key.participantAlt, key.participant]
+                  );
+                  let externalContactIdForEdit = digits || '';
+                  if (jid.endsWith('@lid')) {
+                    const rawLidDigits = extractWhatsAppLidDigits(jid);
+                    if (rawLidDigits && (!digits || digits === rawLidDigits)) {
+                      const cachedMapped = s.lidToExternalIdMap.get(rawLidDigits) || '';
+                      if (cachedMapped) {
+                        externalContactIdForEdit = cachedMapped;
+                      } else if (!resolveWhatsAppCloudCredentials().isConfigured && rawLidDigits.length >= 14) {
+                        externalContactIdForEdit = normalizeWhatsAppLidContactId(jid);
+                      } else {
+                        externalContactIdForEdit = '';
+                      }
+                    }
+                  }
+                  const editIsNonPhone =
+                    !externalContactIdForEdit ||
+                    isWhatsAppBsuid(externalContactIdForEdit) ||
+                    isWhatsAppLidId(externalContactIdForEdit);
+                  const editDisplayPhone = editIsNonPhone
+                    ? ''
+                    : formatDisplayPhone(externalContactIdForEdit, '66');
+                  const editedAtIso = item.update.messageTimestamp
+                    ? extractWhatsAppMessageTimestampIso({
+                        messageTimestamp: item.update.messageTimestamp,
+                      })
+                    : new Date().toISOString();
+                  const { recordWhatsAppMessageEditInternal } = await import(
+                    '@/lib/social-inbox-internal'
+                  );
+                  await recordWhatsAppMessageEditInternal({
+                    externalContactId: externalContactIdForEdit,
+                    contactPhone: editDisplayPhone || undefined,
+                    direction: key.fromMe ? 'outbound' : 'inbound',
+                    originalStanzaId:
+                      editPayload.targetOriginalMsgId || (key.id ? String(key.id) : undefined),
+                    newText: editPayload.editedText,
+                    editedAt: editedAtIso,
+                    deliveryMethod: 'whatsapp_web_bridge',
+                  });
+                }
+              }
+              continue;
+            }
             const status = item?.update?.status;
             if (!key || key.fromMe) continue;
             if (typeof status !== 'number' || status < 4) continue;

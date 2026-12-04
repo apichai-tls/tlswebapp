@@ -87,7 +87,8 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
 
   const [googleApiKey, setGoogleApiKey] = useState("");
   const [enableGoogleApi, setEnableGoogleApi] = useState(false);
-  const [commissionRateInput, setCommissionRateInput] = useState("2");
+  const [bkkCommissionRateInput, setBkkCommissionRateInput] = useState("2");
+  const [ptyCommissionRateInput, setPtyCommissionRateInput] = useState("2");
   const [enablePromptPay, setEnablePromptPay] = useState(false);
   const [ppSettings, setPpSettings] = useState<Record<string, string>>({});
 
@@ -424,7 +425,8 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
     if (systemSettings) {
       setGoogleApiKey(systemSettings.googleMapsApiKey || "");
       setEnableGoogleApi(systemSettings.enableGoogleApi === "true");
-      setCommissionRateInput(systemSettings.riderCommissionPerKm || "2");
+      setBkkCommissionRateInput(systemSettings.riderCommissionPerKm_BKK || systemSettings.riderCommissionPerKm || "2");
+      setPtyCommissionRateInput(systemSettings.riderCommissionPerKm_PTY || systemSettings.riderCommissionPerKm || "2");
       setEnablePromptPay(systemSettings.enablePromptPay === "true");
       setReceiptPaperSize(systemSettings.receiptPaperSize || "80mm");
       setCurrentLanguage(systemSettings.language || "th");
@@ -598,14 +600,19 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
   };
 
   const handleSaveCommissionSettings = async () => {
-    const val = parseFloat(commissionRateInput);
-    if (isNaN(val) || val < 0) {
-      toast.error("Please enter a valid commission rate");
+    const bkkVal = parseFloat(bkkCommissionRateInput);
+    const ptyVal = parseFloat(ptyCommissionRateInput);
+    if (isNaN(bkkVal) || bkkVal < 0 || isNaN(ptyVal) || ptyVal < 0) {
+      toast.error("Please enter valid non-negative commission rates for BKK and PTY");
       return;
     }
     try {
-      await settingsStore.updateSetting("riderCommissionPerKm", commissionRateInput);
-      toast.success("Rider Commission Rate updated successfully");
+      await settingsStore.updateSettingsBatch({
+        riderCommissionPerKm: String(bkkVal),
+        riderCommissionPerKm_BKK: String(bkkVal),
+        riderCommissionPerKm_PTY: String(ptyVal),
+      });
+      toast.success(`Rider Commission Rates updated (BKK: ฿${bkkVal}/km, PTY: ฿${ptyVal}/km)`);
     } catch (err) {
       toast.error("Failed to save setting: " + (err instanceof Error ? err.message : "Unknown error"));
     }
@@ -2865,22 +2872,47 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <Label className="font-bold text-xs uppercase tracking-wider text-slate-700">Commission Rate (฿ per km)</Label>
-                    <div className="relative max-w-[200px]">
-                      <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-black">฿</span>
-                      <Input 
-                        id="rider-commission-input"
-                        type="number" 
-                        step="0.1"
-                        value={commissionRateInput} 
-                        onChange={e => setCommissionRateInput(e.target.value)} 
-                        placeholder="2.0" 
-                        className="pl-8 font-black text-sm h-11 rounded-xl"
-                      />
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label className="font-bold text-xs uppercase tracking-wider text-slate-700">
+                          BKK Zone (กรุงเทพฯ) — ฿ / km
+                        </Label>
+                        <div className="relative">
+                          <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-black">฿</span>
+                          <Input
+                            id="rider-commission-bkk-input"
+                            type="number"
+                            min="0"
+                            step="0.1"
+                            value={bkkCommissionRateInput}
+                            onChange={(e) => setBkkCommissionRateInput(e.target.value)}
+                            placeholder="2.0"
+                            className="pl-8 font-black text-sm h-11 rounded-xl"
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label className="font-bold text-xs uppercase tracking-wider text-slate-700">
+                          PTY Zone (พัทยา) — ฿ / km
+                        </Label>
+                        <div className="relative">
+                          <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-black">฿</span>
+                          <Input
+                            id="rider-commission-pty-input"
+                            type="number"
+                            min="0"
+                            step="0.1"
+                            value={ptyCommissionRateInput}
+                            onChange={(e) => setPtyCommissionRateInput(e.target.value)}
+                            placeholder="2.0"
+                            className="pl-8 font-black text-sm h-11 rounded-xl"
+                          />
+                        </div>
+                      </div>
                     </div>
                     <p className="text-[11px] text-slate-400 leading-normal">
-                      Used to calculate pickup and delivery rider payout based on distance from branch. Default is ฿2.0 / km.
+                      Applies per zone to new &amp; active jobs (including Corporate Standard customers) without altering completed/cancelled jobs or custom Corporate fixed/per-km contracts.
                     </p>
                   </div>
                 </div>

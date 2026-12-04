@@ -26,6 +26,59 @@ export function formatProformaNumber(rawBase: string | null | undefined, revisio
 }
 
 /**
+ * Resolves the issue date of the very first Proforma Invoice (INV) for a job so subsequent
+ * revisions (rev1, rev2, ...) preserve the original INV issue date instead of today's date.
+ */
+export function resolveFirstProformaIssuedAt(job: {
+  adminNotesJson?: string | null;
+  billImageUrl?: string | null;
+  createdAt?: Date | string | null;
+} | null | undefined): Date | null {
+  if (!job) return null;
+
+  if (job.adminNotesJson) {
+    try {
+      const parsed = JSON.parse(job.adminNotesJson);
+      if (parsed?.proformaIssuedAt) {
+        const dt = new Date(parsed.proformaIssuedAt);
+        if (!isNaN(dt.getTime())) return dt;
+      }
+    } catch {}
+  }
+
+  if (job.billImageUrl) {
+    try {
+      const parsedUrls = JSON.parse(job.billImageUrl);
+      const urlList: string[] = Array.isArray(parsedUrls)
+        ? parsedUrls
+        : typeof parsedUrls === "string"
+          ? [parsedUrls]
+          : [];
+      const proformaUrls = urlList.filter((u) => typeof u === "string" && u.includes("proforma-"));
+      if (proformaUrls.length > 0) {
+        const rev0 = proformaUrls.find((u) => /-rev0\.png/i.test(u));
+        const candidates = rev0 ? [rev0] : proformaUrls;
+        let earliestTs: number | null = null;
+        for (const u of candidates) {
+          const m = u.match(/[?&]v=(\d+)/);
+          if (!m) continue;
+          const ts = parseInt(m[1], 10);
+          if (Number.isFinite(ts) && ts > 1577836800000 && (earliestTs === null || ts < earliestTs)) {
+            earliestTs = ts;
+          }
+        }
+        if (earliestTs !== null) {
+          const dt = new Date(earliestTs);
+          if (!isNaN(dt.getTime())) return dt;
+        }
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+/**
  * Format a number as Thai Baht currency with two decimals.
  */
 export function formatCurrency(amount: number | null | undefined): string {
@@ -1277,15 +1330,57 @@ export function matchCustomerSearch(
 }
 
 /**
- * Gets base system rider commission rate per km (default 2 THB/km)
+ * Resolves the commission billing zone ("BKK" or "PTY") from branch / area metadata.
  */
-export function getCommissionRate(settings?: Record<string, string> | null): number {
-  return parseFloat(settings?.riderCommissionPerKm || "2") || 2;
+export function resolveCommissionZone(opts?: {
+  area?: string | null;
+  branchId?: string | null;
+  branchName?: string | null;
+}): "BKK" | "PTY" {
+  const areaUpper = String(opts?.area || "").trim().toUpperCase();
+  const branchIdClean = String(opts?.branchId || "").trim();
+  const branchNameLower = String(opts?.branchName || "").trim().toLowerCase();
+  if (
+    areaUpper === "PTY" ||
+    areaUpper === "PATTAYA" ||
+    branchIdClean === "SHOP-MOLCJ2X8" ||
+    branchNameLower.includes("pattaya")
+  ) {
+    return "PTY";
+  }
+  return "BKK";
+}
+
+/**
+ * Gets rider commission rate per km (supports zone overrides riderCommissionPerKm_BKK / riderCommissionPerKm_PTY,
+ * falling back to global riderCommissionPerKm or default 2 THB/km).
+ */
+export function getCommissionRate(
+  settings?: Record<string, string> | null,
+  opts?: { area?: string | null; branchId?: string | null; branchName?: string | null }
+): number {
+  const baseRaw = settings?.riderCommissionPerKm;
+  const baseParsed = baseRaw !== undefined && baseRaw !== "" ? parseFloat(baseRaw) : NaN;
+  const baseRate = !isNaN(baseParsed) && baseParsed >= 0 ? baseParsed : 2;
+
+  if (opts && (opts.area || opts.branchId || opts.branchName)) {
+    const zone = resolveCommissionZone(opts);
+    const zoneRaw =
+      zone === "PTY" ? settings?.riderCommissionPerKm_PTY : settings?.riderCommissionPerKm_BKK;
+    if (zoneRaw !== undefined && zoneRaw !== "") {
+      const zoneParsed = parseFloat(zoneRaw);
+      if (!isNaN(zoneParsed) && zoneParsed >= 0) {
+        return zoneParsed;
+      }
+    }
+  }
+
+  return baseRate;
 }
 
 /**
  * Calculates Rider Commission for Pickup and Delivery based on customer profile rules
- * (supports Corporate B2B contract rules: None, Fixed per trip, Custom Rate/km, or Standard)
+ * and zone-specific base rates (BKK / PTY), preserving Corporate B2B contract overrides.
  */
 export function calculateRiderCommission({
   customer,
@@ -1294,6 +1389,9 @@ export function calculateRiderCommission({
   isDelivery,
   deliveryDist,
   systemSettings,
+  area,
+  branchId,
+  branchName,
   isVIP = false,
   isFreeDelivery = false,
   isRewash = false,
@@ -1305,6 +1403,9 @@ export function calculateRiderCommission({
   isDelivery: boolean;
   deliveryDist: number;
   systemSettings?: Record<string, string> | null;
+  area?: string | null;
+  branchId?: string | null;
+  branchName?: string | null;
   isVIP?: boolean;
   isFreeDelivery?: boolean;
   isRewash?: boolean;
@@ -1325,6 +1426,10 @@ export function calculateRiderCommission({
     };
   }
 
+  const hasZoneCtx = Boolean(area || branchId || branchName);
+  const zoneTag = hasZoneCtx ? ` ${resolveCommissionZone({ area, branchId, branchName })}` : "";
+  const zoneRate = getCommissionRate(systemSettings, hasZoneCtx ? { area, branchId, branchName } : undefined);
+
   const isCorp = Boolean(customer?.isCorporate || customer?.tier === "corporate");
   const commType = isCorp ? (customer?.corporateCommissionType || "default") : "default";
 
@@ -1342,8 +1447,8 @@ export function calculateRiderCommission({
 
     // 2. Fixed: Flat rate per trip (preserved even if Free Delivery is active)
     if (commType === "fixed") {
-      const pComm = isPickup ? (Number(customer?.corporatePickupCommission) || 0) : 0;
-      const dComm = isDelivery ? (Number(customer?.corporateDeliveryCommission) || 0) : 0;
+      const pComm = isPickup ? Math.max(0, Number(customer?.corporatePickupCommission) || 0) : 0;
+      const dComm = isDelivery ? Math.max(0, Number(customer?.corporateDeliveryCommission) || 0) : 0;
       return {
         pickupCommission: pComm,
         deliveryCommission: dComm,
@@ -1354,9 +1459,9 @@ export function calculateRiderCommission({
 
     // 3. Custom Rate per KM (preserved even if Free Delivery is active)
     if (commType === "custom_km") {
-      const customRate = Number(customer?.corporateCommissionRatePerKm) || getCommissionRate(systemSettings);
-      const pComm = isPickup ? Math.floor(pickupDist) * customRate : 0;
-      const dComm = isDelivery ? Math.floor(deliveryDist) * customRate : 0;
+      const customRate = Math.max(0, Number(customer?.corporateCommissionRatePerKm) || zoneRate);
+      const pComm = isPickup ? Math.max(0, Math.floor(pickupDist) * customRate) : 0;
+      const dComm = isDelivery ? Math.max(0, Math.floor(deliveryDist) * customRate) : 0;
       return {
         pickupCommission: pComm,
         deliveryCommission: dComm,
@@ -1365,15 +1470,14 @@ export function calculateRiderCommission({
       };
     }
 
-    // 4. Default for Corporate: Standard system rate (preserved even if Free Delivery is active)
-    const defaultRate = getCommissionRate(systemSettings);
-    const pComm = isPickup ? Math.floor(pickupDist) * defaultRate : 0;
-    const dComm = isDelivery ? Math.floor(deliveryDist) * defaultRate : 0;
+    // 4. Default for Corporate: Standard zone rate (preserved even if Free Delivery is active)
+    const pComm = isPickup ? Math.max(0, Math.floor(pickupDist) * zoneRate) : 0;
+    const dComm = isDelivery ? Math.max(0, Math.floor(deliveryDist) * zoneRate) : 0;
     return {
       pickupCommission: pComm,
       deliveryCommission: dComm,
       isCorporateRule: true,
-      ruleLabel: `Corporate: Standard (฿${defaultRate}/km)`,
+      ruleLabel: `Corporate: Standard${zoneTag} (฿${zoneRate}/km)`,
     };
   }
 
@@ -1387,15 +1491,14 @@ export function calculateRiderCommission({
     };
   }
 
-  // Standard non-corporate rate
-  const defaultRate = getCommissionRate(systemSettings);
-  const pComm = isPickup ? Math.floor(pickupDist) * defaultRate : 0;
-  const dComm = isDelivery ? Math.floor(deliveryDist) * defaultRate : 0;
+  // Standard non-corporate zone rate
+  const pComm = isPickup ? Math.max(0, Math.floor(pickupDist) * zoneRate) : 0;
+  const dComm = isDelivery ? Math.max(0, Math.floor(deliveryDist) * zoneRate) : 0;
   return {
     pickupCommission: pComm,
     deliveryCommission: dComm,
     isCorporateRule: false,
-    ruleLabel: `Standard (฿${defaultRate}/km)`,
+    ruleLabel: `Standard${zoneTag} (฿${zoneRate}/km)`,
   };
 }
 

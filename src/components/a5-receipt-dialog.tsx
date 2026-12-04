@@ -217,9 +217,7 @@ export function A5ReceiptDialog({
             }
             let newBills: string[];
             if (isProforma) {
-              const cleanBase = snapshotData.proformaId && snapshotData.proformaId !== "DRAFT" ? snapshotData.proformaId : effectiveJobId;
-              const curRev = snapshotData.proformaRevision || 0;
-              const filtered = existingBills.filter((u: string) => !u.includes(`proforma-${cleanBase}-rev${curRev}.png`) && !u.includes("proforma-DRAFT") && !u.includes("/DRAFT/"));
+              const filtered = existingBills.filter((u: string) => !u.includes("proforma-") && !u.includes("/DRAFT/"));
               newBills = Array.from(new Set([uploadResult.publicUrl, ...filtered]));
               newBills.sort((a: string, b: string) => {
                 const aIsPf = a.includes("proforma-");
@@ -410,7 +408,7 @@ export function A5ReceiptDialog({
               existingBills = Array.isArray(parsed) ? parsed : [parsed];
             }
           } catch {}
-          const filtered = existingBills.filter((u: string) => !u.includes(`proforma-${cleanBaseProforma}-rev${currentRev}.png`));
+          const filtered = existingBills.filter((u: string) => !u.includes("proforma-") && !u.includes("/DRAFT/"));
           const newBills = [uploadResult.publicUrl, ...filtered];
           await jobStore.updateJobDetails(targetId, { billImageUrl: JSON.stringify(newBills) } as any);
         }

@@ -34,6 +34,7 @@ model Customer {
   taxId            String?
   companyName      String?
   vatType          String?   @default("default")
+  isFreeDelivery   Boolean   @default(false)
   corporateCommissionType      String?   @default("default")
   corporatePickupCommission    Float?    @default(0)
   corporateDeliveryCommission  Float?    @default(0)

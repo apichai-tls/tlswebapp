@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { format } from "date-fns";
 import {
   Bot,
@@ -17,7 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
-import { Job, jobStore, LatLng, Rider, ShopLocation } from "@/lib/store";
+import { Job, jobStore, LatLng, Rider, settingsStore, ShopLocation } from "@/lib/store";
 import { calculateRiderCommission } from "@/lib/utils";
 import { useCustomers } from "@/lib/use-customers";
 import {
@@ -322,6 +322,11 @@ export function AdminDispatchAutoSim({
 }) {
   const { user } = useAuth();
   const customers = useCustomers();
+  const systemSettings = useSyncExternalStore(
+    settingsStore.subscribe,
+    settingsStore.getSnapshot,
+    settingsStore.getSnapshot
+  );
   const [previewStaffView, setPreviewStaffView] = useState<boolean>(false);
   const showManagementControls = Boolean(canManageAutoAssign && !previewStaffView);
   const isRiderRole = (user?.role || "").toLowerCase() === "rider";
@@ -1233,6 +1238,10 @@ export function AdminDispatchAutoSim({
       pickupDist: dKm,
       isDelivery: hydrated.legType === "delivery",
       deliveryDist: dKm,
+      systemSettings,
+      branchId: bShop?.id,
+      area: bShop?.area,
+      branchName: bShop?.name,
       isVIP: Boolean(cust?.isVIP),
       noRiderCommission: Boolean(bShop?.noCommission) || jobNoComm,
     });
@@ -1249,7 +1258,7 @@ export function AdminDispatchAutoSim({
         })
         .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime()),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [simState.simTasks, completedTaskTimes, shopLocations, customers, mergedLiveJobs]
+    [simState.simTasks, completedTaskTimes, shopLocations, customers, mergedLiveJobs, systemSettings]
   );
 
   const isSimTaskRunnable = (t: SimTaskItem): boolean =>

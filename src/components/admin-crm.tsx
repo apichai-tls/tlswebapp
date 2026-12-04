@@ -550,8 +550,12 @@ export const AdminCRM = memo(function AdminCRM({
     }
     let isCancelled = false;
     setIsLoadingReportJobs(true);
+    const activeDateFrom =
+      reportDateRange === "custom" && reportCustomStartDate ? reportCustomStartDate : undefined;
     Promise.all([
-      getCustomerJobsAction(selectedCustomerForReport.id, selectedCustomerForReport.phone),
+      getCustomerJobsAction(selectedCustomerForReport.id, selectedCustomerForReport.phone, {
+        dateFrom: activeDateFrom,
+      }),
       getCustomerWalletAdjustmentsAction(selectedCustomerForReport.id)
     ])
       .then(([resJobs, resAdjustments]) => {
@@ -574,7 +578,7 @@ export const AdminCRM = memo(function AdminCRM({
     return () => {
       isCancelled = true;
     };
-  }, [selectedCustomerForReport?.id, selectedCustomerForReport?.phone, selectedCustomerForReport?.creditBalance, selectedCustomerForReport?.updatedAt]);
+  }, [selectedCustomerForReport?.id, selectedCustomerForReport?.phone, selectedCustomerForReport?.creditBalance, selectedCustomerForReport?.updatedAt, reportDateRange, reportCustomStartDate]);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
@@ -1333,12 +1337,12 @@ export const AdminCRM = memo(function AdminCRM({
         dateFilterPassed = jobDate.getMonth() === today.getMonth() && jobDate.getFullYear() === today.getFullYear();
       } else if (reportDateRange === "custom") {
         if (reportCustomStartDate) {
-          const startMs = new Date(reportCustomStartDate).setHours(0, 0, 0, 0);
-          if (jobDate.getTime() < startMs) dateFilterPassed = false;
+          const startMs = new Date(`${reportCustomStartDate}T00:00:00`).getTime();
+          if (!isNaN(startMs) && jobDate.getTime() < startMs) dateFilterPassed = false;
         }
         if (reportCustomEndDate) {
-          const endMs = new Date(reportCustomEndDate).setHours(23, 59, 59, 999);
-          if (jobDate.getTime() > endMs) dateFilterPassed = false;
+          const endMs = new Date(`${reportCustomEndDate}T23:59:59.999`).getTime();
+          if (!isNaN(endMs) && jobDate.getTime() > endMs) dateFilterPassed = false;
         }
       }
 
@@ -1359,42 +1363,149 @@ export const AdminCRM = memo(function AdminCRM({
   const handleExportCustomerStatement = () => {
     if (!selectedCustomerForReport) return;
 
-    let csvContent = "data:text/csv;charset=utf-8,\uFEFF";
-    csvContent += `Customer Statement: ${selectedCustomerForReport.name}\n`;
-    csvContent += `Phone: ${selectedCustomerForReport.phone}\n`;
-    csvContent += `Current Credit Balance: ฿${selectedCustomerForReport.creditBalance || 0}\n\n`;
-    csvContent += "Date,Transaction ID,Type,Details / Items,Total Amount,Payment Channel,Wallet Balance After,Status\n";
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
 
-    customerJobsForReport.forEach(job => {
+    const periodSummary = (() => {
+      if (reportDateRange === "custom" && (reportCustomStartDate || reportCustomEndDate)) {
+        return `${reportCustomStartDate || "..."} to ${reportCustomEndDate || "..."}`;
+      }
+      if (reportDateRange === "today") return `Today (${format(new Date(), "yyyy-MM-dd")})`;
+      if (reportDateRange === "7days") return `Last 7 Days (${format(subDays(new Date(), 7), "yyyy-MM-dd")} to ${format(new Date(), "yyyy-MM-dd")})`;
+      if (reportDateRange === "30days") return `Last 30 Days (${format(subDays(new Date(), 30), "yyyy-MM-dd")} to ${format(new Date(), "yyyy-MM-dd")})`;
+      if (reportDateRange === "month") return `This Month (${format(new Date(), "yyyy-MM")})`;
+      return "All Time";
+    })();
+
+    let totalBeforeVat = 0;
+    let totalVat = 0;
+    let totalAfterVat = 0;
+
+    const rows: string[][] = [
+      ["Customer Statement", selectedCustomerForReport.name],
+      ["Phone", selectedCustomerForReport.phone || "-"],
+      ["Period", periodSummary],
+      ["Current Credit Balance (THB)", (Number(selectedCustomerForReport.creditBalance) || 0).toFixed(2)],
+      [],
+      [
+        "Date",
+        "Transaction ID",
+        "Type",
+        "Details / Items",
+        "VAT Type",
+        "ก่อน VAT (Before VAT)",
+        "VAT",
+        "หลัง VAT (After VAT)",
+        "Payment Channel",
+        "Wallet Balance After",
+        "Status",
+      ],
+    ];
+
+    customerJobsForReport.forEach((job: any) => {
       const dateStr = job.createdAt ? format(new Date(job.createdAt), "yyyy-MM-dd HH:mm:ss") : "";
       const isTopup = job.status === "topup";
       const isAdjust = job.isAdjust || job.status === "adjust";
-      const typeStr = isTopup 
-        ? "Wallet Topup" 
-        : isAdjust 
-          ? (job.adjustMode === "add" ? "Wallet Adjust (Credit +)" : "Wallet Adjust (Debit -)") 
+      const typeStr = isTopup
+        ? "Wallet Topup"
+        : isAdjust
+          ? (job.adjustMode === "add" ? "Wallet Adjust (Credit +)" : "Wallet Adjust (Debit -)")
           : "Laundry Service";
-      const channelStr = isAdjust 
-        ? (job.paymentChannel || `Adjust (${job.actorName || "Manual"})`) 
-        : isTopup 
-          ? (job.paymentChannel || "Transfer") 
+      const channelStr = isAdjust
+        ? (job.paymentChannel || `Adjust (${job.actorName || "Manual"})`)
+        : isTopup
+          ? (job.paymentChannel || "Transfer")
           : (job.paymentChannel || job.paymentMethod || "-");
-      const detailsStr = isAdjust 
-        ? (job.reason || "Manual adjustment") 
-        : isTopup 
-          ? (job.packageName || "Member Package") 
+      const detailsStr = isAdjust
+        ? (job.reason || "Manual adjustment")
+        : isTopup
+          ? (job.packageName || "Member Package")
           : (job.items || []).map((it: any) => `${it.name} (x${it.quantity})`).join("; ");
 
-      csvContent += `"${dateStr}","${job.id}","${typeStr}","${detailsStr.replace(/"/g, '""')}",${job.totalAmount || 0},"${channelStr}",${job.displayWalletBalance || 0},"${job.status}"\n`;
+      const afterVat = round2(Math.max(0, Number(job.totalAmount) || 0));
+      let vatTypeLabel = "-";
+      let beforeVat = afterVat;
+      let vatAmount = 0;
+
+      if (!isTopup && !isAdjust) {
+        let vatType = "none";
+        let vatRate = 0;
+        const remarkStr = String(job.remark || "");
+        const vatMatch = remarkStr.match(/VAT:\s*(inclusive|exclusive|none)\s*\((\d+(?:\.\d+)?)%\)/i);
+        if (vatMatch) {
+          vatType = vatMatch[1].toLowerCase();
+          vatRate = parseFloat(vatMatch[2]) || 0;
+        } else if (job.proformaCartHash) {
+          try {
+            const parsedHash = JSON.parse(job.proformaCartHash);
+            if (parsedHash?.vatType) {
+              vatType = String(parsedHash.vatType).toLowerCase();
+              vatRate = Number(parsedHash.vatRate) || 0;
+            }
+          } catch {}
+        }
+
+        if ((vatType === "exclusive" || vatType === "inclusive") && vatRate > 0 && afterVat > 0) {
+          beforeVat = round2(afterVat / (1 + vatRate / 100));
+          vatAmount = round2(afterVat - beforeVat);
+          vatTypeLabel = vatType === "exclusive" ? `EXC VAT ${vatRate}%` : `INC VAT ${vatRate}%`;
+        } else {
+          vatTypeLabel = "No VAT";
+        }
+      }
+
+      const isCancelledJob = String(job.status || "").toLowerCase() === "cancel";
+      if (!isCancelledJob) {
+        totalBeforeVat = round2(totalBeforeVat + beforeVat);
+        totalVat = round2(totalVat + vatAmount);
+        totalAfterVat = round2(totalAfterVat + afterVat);
+      }
+
+      rows.push([
+        dateStr,
+        String(job.id || ""),
+        typeStr,
+        detailsStr,
+        vatTypeLabel,
+        beforeVat.toFixed(2),
+        vatAmount.toFixed(2),
+        afterVat.toFixed(2),
+        channelStr,
+        (Number(job.displayWalletBalance) || 0).toFixed(2),
+        String(job.status || ""),
+      ]);
     });
 
-    const encodedUri = encodeURI(csvContent);
+    rows.push([
+      "",
+      "",
+      "TOTAL (Excluding Cancelled)",
+      `${customerJobsForReport.filter((j: any) => String(j.status || "").toLowerCase() !== "cancel").length} items`,
+      "",
+      totalBeforeVat.toFixed(2),
+      totalVat.toFixed(2),
+      totalAfterVat.toFixed(2),
+      "",
+      "",
+      "",
+    ]);
+
+    const csvText = rows.map((r) => r.map(esc).join(",")).join("\n");
+    const blob = new Blob(["\uFEFF" + csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `customer_statement_${selectedCustomerForReport.name.replace(/\s+/g, '_')}_${format(new Date(), "yyyyMMdd")}.csv`);
+    link.href = url;
+    const rangeTag =
+      reportCustomStartDate || reportCustomEndDate
+        ? `_${reportCustomStartDate || "start"}_to_${reportCustomEndDate || "end"}`
+        : reportDateRange !== "all"
+          ? `_${reportDateRange}`
+          : "";
+    link.download = `customer_statement_${selectedCustomerForReport.name.replace(/\s+/g, "_")}${rangeTag}_${format(new Date(), "yyyyMMdd")}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const totalItems = activeTab === "topup_history" ? filteredTopUpTxs.length : sortedCustomers.length;
@@ -2064,6 +2175,56 @@ export const AdminCRM = memo(function AdminCRM({
 
               {/* Filters & Export Action */}
               <div className="flex flex-wrap items-center gap-2">
+                {/* Inline Date Range Filter */}
+                <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl px-2.5 h-9 shadow-sm">
+                  <Calendar size={13} className="text-slate-400 shrink-0" />
+                  <input
+                    type="date"
+                    value={reportCustomStartDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setReportCustomStartDate(val);
+                      if (val || reportCustomEndDate) {
+                        setReportDateRange("custom");
+                      } else {
+                        setReportDateRange("all");
+                      }
+                    }}
+                    title="ตั้งแต่วันที่ (Start Date)"
+                    className="h-7 text-xs font-bold bg-transparent text-slate-700 outline-none cursor-pointer"
+                  />
+                  <span className="text-slate-400 text-xs">–</span>
+                  <input
+                    type="date"
+                    value={reportCustomEndDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setReportCustomEndDate(val);
+                      if (reportCustomStartDate || val) {
+                        setReportDateRange("custom");
+                      } else {
+                        setReportDateRange("all");
+                      }
+                    }}
+                    title="ถึงวันที่ (End Date)"
+                    className="h-7 text-xs font-bold bg-transparent text-slate-700 outline-none cursor-pointer"
+                  />
+                  {(reportCustomStartDate || reportCustomEndDate) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportCustomStartDate("");
+                        setReportCustomEndDate("");
+                        setReportDateRange("all");
+                      }}
+                      title="ล้างตัวกรองวันที่"
+                      className="p-0.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+
                 {/* Branch Filter */}
                 <select
                   value={reportBranchFilter}
@@ -2080,7 +2241,30 @@ export const AdminCRM = memo(function AdminCRM({
                 {/* Date Range Filter */}
                 <select
                   value={reportDateRange}
-                  onChange={(e) => setReportDateRange(e.target.value as any)}
+                  onChange={(e) => {
+                    const next = e.target.value as "all" | "today" | "7days" | "30days" | "month" | "custom";
+                    setReportDateRange(next);
+                    const today = new Date();
+                    if (next === "all") {
+                      setReportCustomStartDate("");
+                      setReportCustomEndDate("");
+                    } else if (next === "today") {
+                      const tStr = format(today, "yyyy-MM-dd");
+                      setReportCustomStartDate(tStr);
+                      setReportCustomEndDate(tStr);
+                    } else if (next === "7days") {
+                      setReportCustomStartDate(format(subDays(today, 7), "yyyy-MM-dd"));
+                      setReportCustomEndDate(format(today, "yyyy-MM-dd"));
+                    } else if (next === "30days") {
+                      setReportCustomStartDate(format(subDays(today, 30), "yyyy-MM-dd"));
+                      setReportCustomEndDate(format(today, "yyyy-MM-dd"));
+                    } else if (next === "month") {
+                      const mStart = new Date(today.getFullYear(), today.getMonth(), 1);
+                      const mEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+                      setReportCustomStartDate(format(mStart, "yyyy-MM-dd"));
+                      setReportCustomEndDate(format(mEnd, "yyyy-MM-dd"));
+                    }
+                  }}
                   className="h-9 px-3 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-700 shadow-sm cursor-pointer"
                 >
                   <option value="all">All Time (ทั้งหมด)</option>
@@ -2090,24 +2274,6 @@ export const AdminCRM = memo(function AdminCRM({
                   <option value="month">This Month</option>
                   <option value="custom">Custom Range</option>
                 </select>
-
-                {reportDateRange === "custom" && (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={reportCustomStartDate}
-                      onChange={(e) => setReportCustomStartDate(e.target.value)}
-                      className="h-9 px-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-700 shadow-sm"
-                    />
-                    <span className="text-slate-400 text-xs">-</span>
-                    <input
-                      type="date"
-                      value={reportCustomEndDate}
-                      onChange={(e) => setReportCustomEndDate(e.target.value)}
-                      className="h-9 px-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-700 shadow-sm"
-                    />
-                  </div>
-                )}
 
                 {/* Transaction Type Filter */}
                 <select

@@ -204,6 +204,7 @@ export interface Customer {
   taxId?: string | null;
   companyName?: string | null;
   vatType?: "default" | "inclusive" | "exclusive" | "none" | null;
+  isFreeDelivery?: boolean;
   corporateCommissionType?: "default" | "fixed" | "custom_km" | "none" | null;
   corporatePickupCommission?: number | null;
   corporateDeliveryCommission?: number | null;

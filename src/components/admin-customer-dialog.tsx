@@ -163,6 +163,7 @@ export function AdminCustomerDialog({
   const [memberExpiryDate, setMemberExpiryDate] = useState("");
   const [priceListId, setPriceListId] = useState("regular");
   const [customerVatType, setCustomerVatType] = useState<"default" | "inclusive" | "exclusive" | "none">("default");
+  const [customerFreeDelivery, setCustomerFreeDelivery] = useState(false);
   const [corporateCommissionType, setCorporateCommissionType] = useState<"default" | "fixed" | "custom_km" | "none">("default");
   const [corporatePickupCommission, setCorporatePickupCommission] = useState<number>(0);
   const [corporateDeliveryCommission, setCorporateDeliveryCommission] = useState<number>(0);
@@ -363,6 +364,7 @@ export function AdminCustomerDialog({
       companyName: hasTax ? (cust.companyName || "").trim() || null : null,
       isVIP: isVipBool,
       isCorporate: isCorpBool,
+      isFreeDelivery: isCorpBool ? Boolean(cust.isFreeDelivery) : false,
       corporateCommissionType: isCorpBool ? commType : "default",
       corporatePickupCommission: isCorpBool && commType === "fixed" ? Number(cust.corporatePickupCommission) || 0 : 0,
       corporateDeliveryCommission: isCorpBool && commType === "fixed" ? Number(cust.corporateDeliveryCommission) || 0 : 0,
@@ -447,6 +449,7 @@ export function AdminCustomerDialog({
     }
     if (shouldSet("priceListId")) setPriceListId(cust.priceListId || "regular");
     if (shouldSet("vatType")) setCustomerVatType((cust.vatType as any) || "default");
+    if (shouldSet("isFreeDelivery")) setCustomerFreeDelivery(Boolean(cust.isFreeDelivery));
     if (shouldSet("corporateCommissionType")) setCorporateCommissionType((cust.corporateCommissionType as any) || "default");
     if (shouldSet("corporatePickupCommission")) setCorporatePickupCommission(cust.corporatePickupCommission || 0);
     if (shouldSet("corporateDeliveryCommission")) setCorporateDeliveryCommission(cust.corporateDeliveryCommission || 0);
@@ -547,6 +550,7 @@ export function AdminCustomerDialog({
       setMemberExpiryDate("");
       setPriceListId("regular");
       setCustomerVatType("default");
+      setCustomerFreeDelivery(false);
       setCorporateCommissionType("default");
       setCorporatePickupCommission(0);
       setCorporateDeliveryCommission(0);
@@ -785,6 +789,7 @@ export function AdminCustomerDialog({
         companyName: requiresTaxInvoice ? companyName.trim() || null : null,
         isVIP: isVIPBool,
         isCorporate: isCorporateBool,
+        isFreeDelivery: isCorporateBool ? customerFreeDelivery : false,
         corporateCommissionType: isCorporateBool ? corporateCommissionType : "default",
         corporatePickupCommission: isCorporateBool && corporateCommissionType === "fixed" ? Number(corporatePickupCommission) || 0 : 0,
         corporateDeliveryCommission: isCorporateBool && corporateCommissionType === "fixed" ? Number(corporateDeliveryCommission) || 0 : 0,
@@ -1323,6 +1328,32 @@ export function AdminCustomerDialog({
                           </div>
                         )}
                       </div>
+                    </div>
+
+                    {/* Free Delivery Auto-Check Setting for Corporate */}
+                    <div className="pt-2 border-t border-amber-200/60 col-span-1 sm:col-span-2">
+                      <label
+                        className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                          customerFreeDelivery
+                            ? "bg-emerald-50/90 border-emerald-300 text-emerald-950"
+                            : "bg-white border-amber-200/80 text-slate-700 hover:bg-amber-50/40"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={customerFreeDelivery}
+                          onChange={(e) => setCustomerFreeDelivery(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 rounded border-emerald-400 text-emerald-600 accent-emerald-600 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-extrabold flex items-center gap-1.5">
+                            <span>🚚 Free Delivery (ติ๊กฟรีค่าส่งอัตโนมัติเมื่อเปิดงาน)</span>
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                            เมื่อเปิดงานใหม่หรือสร้างงานประจำให้ลูกค้านิติบุคคลรายนี้ ระบบจะติ๊ก Free Delivery และคิดค่าส่ง ฿0 ให้อัตโนมัติ (สามารถเอาออกเฉพาะบิลได้)
+                          </p>
+                        </div>
+                      </label>
                     </div>
                   </div>
                 </div>

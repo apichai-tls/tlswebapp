@@ -40,6 +40,7 @@ import {
   ArrowRight,
   X,
   Lock,
+  Fuel,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -63,6 +64,7 @@ import {
   savePettyCashCategoriesAction,
   savePettyCashHolderLimitAction,
   savePettyCashVehiclePlatesAction,
+  saveRiderPettyCashExpenseEnabledAction,
   submitPettyCashReplenishmentReportAction,
   reviewPettyCashReplenishmentReportAction,
 } from "@/actions/db";
@@ -401,6 +403,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   // Store snapshots for holders (Authorized AdminUsers) and branches
   const [adminUsers, setAdminUsers] = useState<any[]>([]);
   const [shops, setShops] = useState<any[]>([]);
+  const [riderExpenseEnabled, setRiderExpenseEnabled] = useState<boolean>(true);
+  const [isTogglingRiderExpense, setIsTogglingRiderExpense] = useState<boolean>(false);
 
   useEffect(() => {
     getUsers()
@@ -559,6 +563,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         }
         if (Array.isArray((res as any).replenishmentReports)) {
           setReplenishmentReports((res as any).replenishmentReports);
+        }
+        if (typeof (res as any).riderExpenseEnabled === "boolean") {
+          setRiderExpenseEnabled((res as any).riderExpenseEnabled);
         }
         if (typeof window !== "undefined") {
           window.dispatchEvent(new Event("petty-cash-updated"));
@@ -3099,6 +3106,47 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               >
                 <Settings2 size={15} />
               </Button>
+
+              <button
+                type="button"
+                disabled={isTogglingRiderExpense}
+                onClick={async () => {
+                  const next = !riderExpenseEnabled;
+                  setIsTogglingRiderExpense(true);
+                  try {
+                    const res = await saveRiderPettyCashExpenseEnabledAction(next);
+                    if (res.success) {
+                      setRiderExpenseEnabled(Boolean(res.enabled));
+                      toast.success(
+                        res.enabled
+                          ? "เปิดฟังก์ชันบันทึกรายจ่ายบน Rider App แล้ว"
+                          : "ปิดฟังก์ชันบันทึกรายจ่ายบน Rider App แล้ว"
+                      );
+                    } else {
+                      toast.error(res.error || "อัปเดตสถานะไม่สำเร็จ");
+                    }
+                  } finally {
+                    setIsTogglingRiderExpense(false);
+                  }
+                }}
+                className={`h-10 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer shrink-0 shadow-2xs ${
+                  riderExpenseEnabled
+                    ? "border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100"
+                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                }`}
+                title="เปิด/ปิด ปุ่มบันทึกรายจ่ายค่าน้ำมันและซ่อมบำรุงบน Rider App"
+              >
+                <Fuel size={14} className={riderExpenseEnabled ? "text-emerald-600" : "text-slate-400"} />
+                <span className="hidden sm:inline">Rider รายจ่าย:</span>
+                <span>{riderExpenseEnabled ? "ON" : "OFF"}</span>
+                <span
+                  className={`w-7 h-4 rounded-full p-0.5 flex items-center transition-colors ${
+                    riderExpenseEnabled ? "bg-emerald-500 justify-end" : "bg-slate-300 justify-start"
+                  }`}
+                >
+                  <span className="w-3 h-3 rounded-full bg-white shadow-2xs" />
+                </span>
+              </button>
             </>
           )}
 
@@ -5499,19 +5547,26 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                                   );
                                 })()}
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!canApproveOrTopUp) return;
-                                  setHolderFilter(holderFilter === tx.holderId ? "ALL" : tx.holderId);
-                                  setBranchFilter("ALL");
-                                }}
-                                className={`text-[11.5px] text-slate-400 mt-1 block text-left ${
-                                  canApproveOrTopUp ? "hover:text-slate-700 hover:underline cursor-pointer" : ""
-                                }`}
-                              >
-                                {tx.holderName}
-                              </button>
+                              <div className="flex items-center gap-2 flex-wrap mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!canApproveOrTopUp) return;
+                                    setHolderFilter(holderFilter === tx.holderId ? "ALL" : tx.holderId);
+                                    setBranchFilter("ALL");
+                                  }}
+                                  className={`text-[11.5px] text-slate-400 block text-left ${
+                                    canApproveOrTopUp ? "hover:text-slate-700 hover:underline cursor-pointer" : ""
+                                  }`}
+                                >
+                                  {tx.holderName}
+                                </button>
+                                {tx.createdByName && tx.createdByName !== tx.holderName && (
+                                  <span className="text-[11px] text-indigo-600/85 font-medium">
+                                    • บันทึกโดย {tx.createdByName}
+                                  </span>
+                                )}
+                              </div>
                               {tx.rejectReason && (
                                 <div className="text-[11px] text-rose-600 mt-1">
                                   Reason: {tx.rejectReason.replace(/\s*\[Task:\s*[^\]]+\]/gi, "")}

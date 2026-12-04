@@ -24,3 +24,4 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 # Saved Technical Notes (Future Backlog)
 - **WhatsApp `smb_message_echoes` (Meta Developer Dashboard):** Saved checklist and verification steps in `docs/WHATSAPP_SMB_MESSAGE_ECHOES.md` for enabling 24/7 WA Web/App outbound reply sync via Meta Webhook without requiring Cloud Run `--no-cpu-throttling` (deferred until user asks to do it).
+- **Corporate Free Delivery & INV Versioning:** Saved feasibility and implementation notes in `docs/BACKLOG_CORP_FREE_DELIVERY_AND_INV.md` covering (1) Corp CRM `Free Delivery` auto-check on Create Job/Auto-Recurring, (2) preserving the first INV issue date across revisions (`rev1+`), and (3) keeping only the latest INV revision while removing prior INV versions (deferred until user asks to do it).

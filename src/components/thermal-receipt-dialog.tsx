@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { type Job, customerStore, shopStore, serviceStore, type ServiceItem } from "@/lib/store";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice, resolveFirstProformaIssuedAt } from "@/lib/utils";
 
 export interface ReceiptItem {
   name: string;
@@ -347,9 +347,12 @@ export function formatJobToReceiptData(job: Job): ReceiptData {
 
   const isDraftJob = (job as any).isDraft !== undefined ? Boolean((job as any).isDraft) : !isJobPaid;
   const walletBalance = isDraftJob ? preDeductWalletBalance : postDeductWalletBalance;
-  const receiptDate = (isJobPaid && paymentTime && !isNaN(paymentTime.getTime()))
-    ? paymentTime
-    : (job.createdAt ? new Date(job.createdAt) : new Date());
+  const firstProformaDate = isDraftJob ? resolveFirstProformaIssuedAt(rawJob) : null;
+  const receiptDate = isDraftJob
+    ? (firstProformaDate || (job.createdAt ? new Date(job.createdAt) : new Date()))
+    : (isJobPaid && paymentTime && !isNaN(paymentTime.getTime()))
+      ? paymentTime
+      : (job.createdAt ? new Date(job.createdAt) : new Date());
 
 
   const shops = typeof window !== "undefined" ? shopStore.getSnapshot() : [];

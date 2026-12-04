@@ -543,7 +543,7 @@ export function AutoReceiptWorker() {
                 }
               } catch {}
 
-              const cleanFiltered = existingBills.filter((u: string) => !u.includes(filename));
+              const cleanFiltered = existingBills.filter((u: string) => !u.includes("proforma-") && !u.includes("/DRAFT/"));
               const mergedBills = Array.from(new Set([publicUrl, ...cleanFiltered]));
               mergedBills.sort((a, b) => {
                 const aIsPf = a.includes("proforma-");

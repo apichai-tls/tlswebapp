@@ -372,6 +372,8 @@ const EXCLUDED_DB_POLL_SETTING_SET = new Set<string>(EXCLUDED_DB_POLL_SETTING_KE
 const SAFE_UI_SETTING_EXACT_KEYS = new Set<string>([
   'enableGoogleApi',
   'riderCommissionPerKm',
+  'riderCommissionPerKm_BKK',
+  'riderCommissionPerKm_PTY',
   'enablePromptPay',
   'promptpayId_global',
   'promptpayName_global',
@@ -414,6 +416,8 @@ const SAFE_UI_SETTING_EXACT_KEYS = new Set<string>([
 const RIDER_ALLOWED_SETTING_KEYS = new Set<string>([
   'enableGoogleApi',
   'riderCommissionPerKm',
+  'riderCommissionPerKm_BKK',
+  'riderCommissionPerKm_PTY',
   'language',
   'sessionTimeoutMinutes',
   'shopOpenTime',

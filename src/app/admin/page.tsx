@@ -24,7 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice, resolveFirstProformaIssuedAt } from "@/lib/utils";
 import {
   THIRD_PARTY_VENDOR_OPTIONS,
   isThirdPartyRiderId,
@@ -209,12 +209,6 @@ import {
   getStageMeta,
 } from "@/components/admin-laundry-checklist";
 
-const getCommissionRate = (settings: Record<string, string> | undefined | null) => {
-  if (!settings) return 2;
-  const val = parseFloat(settings.riderCommissionPerKm);
-  return isNaN(val) ? 2 : val;
-};
-
 const statusConfig: Record<string, { label: string; className: string }> = {
   pending: {
     label: "Pending",
@@ -347,7 +341,7 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
   const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
   useEffect(() => {
     if (activeTab === "inbox" && !hasOpenedInbox) {
@@ -419,7 +413,7 @@ function AdminPageContent() {
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -443,7 +437,7 @@ function AdminPageContent() {
     }
 
     // For all other roles: jump to the first tab they have access to (default is dashboard)
-    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
+    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
       "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
@@ -475,7 +469,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -2226,7 +2220,16 @@ function AdminPageContent() {
     } else {
       setDialogVatType("none");
     }
-  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, editingJobId, currentLanguage]);
+
+    if (!isRewashJob) {
+      if (selectedProfileCustomer?.isCorporate && selectedProfileCustomer?.isFreeDelivery) {
+        setIsFreeDelivery(true);
+        toast.info(currentLanguage === "en" ? "Corporate contract: Free Delivery applied" : "ลูกค้าองค์กร: ติ๊ก Free Delivery ให้อัตโนมัติแล้ว");
+      } else {
+        setIsFreeDelivery(false);
+      }
+    }
+  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, selectedProfileCustomer?.isCorporate, selectedProfileCustomer?.isFreeDelivery, editingJobId, isRewashJob, currentLanguage]);
 
   const [showAllStoreServicesInDialog, setShowAllStoreServicesInDialog] = useState(false);
 
@@ -2790,6 +2793,7 @@ function AdminPageContent() {
     setIsDeliveryDirty(Boolean(payload.isDeliveryDirty));
     const effectiveVip = Boolean(payload.isVip || c?.isVIP);
     setSelectedVIPLabel(effectiveVip ? "VIP" : "");
+    setIsFreeDelivery(Boolean(c?.isCorporate && c?.isFreeDelivery));
 
     if (payload.lockedFee > 0 && (payload.pickupLoc || payload.deliveryLoc)) {
       setEditingFeeLock(payload.lockedFee);
@@ -3944,12 +3948,18 @@ function AdminPageContent() {
       const rawList = flattenAndResolve(imgUrl).filter(Boolean);
       const byKey = new globalThis.Map<string, string>();
       for (const u of rawList) {
-        const pfMatch = u.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
-        const rcMatch = !pfMatch ? u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
-        const key = pfMatch ? `pf:${pfMatch[1].toLowerCase()}` : rcMatch ? `rc:${rcMatch[1].toLowerCase()}` : u.split("?")[0];
+        const isPf = u.includes("proforma-");
+        const rcMatch = !isPf ? u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
+        const key = isPf ? "pf:latest" : rcMatch ? `rc:${rcMatch[1].toLowerCase()}` : u.split("?")[0];
         const prev = byKey.get(key);
         if (!prev) {
           byKey.set(key, u);
+        } else if (isPf) {
+          const prevRev = parseInt((prev.match(/-rev(\d+)\.png/i) || [])[1] || "0", 10);
+          const nextRev = parseInt((u.match(/-rev(\d+)\.png/i) || [])[1] || "0", 10);
+          const prevV = parseInt((prev.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          const nextV = parseInt((u.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          if (nextRev > prevRev || (nextRev === prevRev && nextV >= prevV)) byKey.set(key, u);
         } else {
           const prevV = parseInt((prev.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
           const nextV = parseInt((u.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
@@ -4680,6 +4690,9 @@ function AdminPageContent() {
                   isDelivery,
                   deliveryDist,
                   systemSettings,
+                  branchId: shop?.id,
+                  area: shop?.area,
+                  branchName: shop?.name,
                   isVIP: Boolean(selectedVIPLabel),
                   isFreeDelivery: activeIsFreeDelivery,
                   isRewash: isRewashJob,
@@ -4698,6 +4711,9 @@ function AdminPageContent() {
                   isDelivery,
                   deliveryDist,
                   systemSettings,
+                  branchId: shop?.id,
+                  area: shop?.area,
+                  branchName: shop?.name,
                   isVIP: Boolean(selectedVIPLabel),
                   isFreeDelivery: isSplitChildJob ? false : activeIsFreeDelivery,
                   isRewash: isRewashJob,
@@ -5291,6 +5307,7 @@ function AdminPageContent() {
                 isShopPaid: false,
                 isPaid: false,
                 adminNotesJson: proformaAdminNotesJson,
+                billImageUrl: existingJob?.billImageUrl || (safeBillUrls.length > 0 ? JSON.stringify(safeBillUrls) : null),
                 walletBalance: walletBalanceBeforePay,
                 walletBalanceAfter: undefined,
                 isDraft: true,
@@ -5329,7 +5346,6 @@ function AdminPageContent() {
                 }
                 if (proformaUrl) {
                     const capturedUrl = proformaUrl;
-                    const cleanBase = finalProformaNum;
                     const sortBills = (arr: string[]) => {
                       arr.sort((a, b) => {
                         const aIsPf = a.includes("proforma-");
@@ -5359,7 +5375,7 @@ function AdminPageContent() {
                       }
                     } catch {}
                     const filteredTargetBills = targetCurrentBills
-                      .filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes(`proforma-${cleanBase}-rev${finalRevision}.png`));
+                      .filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes("proforma-"));
                     const nextTargetBills = sortBills(Array.from(new Set([capturedUrl, ...filteredTargetBills])));
 
                     const updatedProformaJob = await jobStore.updateJobDetails(targetEditingJobId, { billImageUrl: JSON.stringify(nextTargetBills), __silentBackground: true } as any);
@@ -5369,7 +5385,7 @@ function AdminPageContent() {
 
                     if (editingJobIdRef.current === targetEditingJobId) {
                       setBillImageUrls(prev => {
-                        const filtered = prev.filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes(`proforma-${cleanBase}-rev${finalRevision}.png`));
+                        const filtered = prev.filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes("proforma-"));
                         const next = sortBills(Array.from(new Set([capturedUrl, ...filtered])));
                         setOrigBillImageUrls(next);
                         if (originalJobRef.current) {
@@ -5995,10 +6011,18 @@ function AdminPageContent() {
         ? (Number((existingJobForProforma as any).walletBalanceAfter) + (existingJobWalletPaid > 0 ? existingJobWalletPaid : (Number(existingJobForProforma?.totalAmount) || 0)))
         : (selectedProfileCustomer?.creditBalance !== undefined ? selectedProfileCustomer.creditBalance : undefined);
 
+      const firstProformaIssuedDate = resolveFirstProformaIssuedAt(
+        existingJobForProforma || {
+          billImageUrl: billImageUrls.length > 0 ? JSON.stringify(billImageUrls) : null,
+          adminNotesJson: null,
+        }
+      );
+
       const mockJob: any = {
         id: editingJobId || "DRAFT",
         customerId: selectedProfileCustomer?.id || (editingJobId ? jobs.find(j => j.id === editingJobId)?.customerId : undefined),
-        createdAt: draftCreatedAt,
+        createdAt: firstProformaIssuedDate || (existingJobForProforma?.createdAt ? new Date(existingJobForProforma.createdAt) : draftCreatedAt),
+        billImageUrl: existingJobForProforma?.billImageUrl || (billImageUrls.length > 0 ? JSON.stringify(billImageUrls) : null),
         customerName: customerName || "Walk-In",
         customerPhone: formatReceiptCustomerPhone({ jobPhone: customerPhone, customer: selectedProfileCustomer }),
         isMember: selectedProfileCustomer?.isMember !== undefined ? selectedProfileCustomer.isMember : (editingJobId ? (jobs.find(j => j.id === editingJobId) as any)?.isMember : undefined),
@@ -8087,7 +8111,7 @@ function AdminPageContent() {
                                     }
                                     setPickupRoom(custRoomVal);
                                     setDeliveryRoom(custRoomVal);
-                                    setIsFreeDelivery(false);
+                                    setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
                                   } else {
                                     setPickupLoc(cleanCustAddr);
                                     setPickupRoom(custRoomVal);
@@ -8097,7 +8121,7 @@ function AdminPageContent() {
                                     setDeliveryCoords(validCustCoords);
                                     setDifferentDeliveryAddress(false);
                                     setIsDeliveryDirty(false);
-                                    setIsFreeDelivery(false);
+                                    setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
                                     updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
                                     setEditingFeeLock(null);
                                   }
@@ -10121,6 +10145,9 @@ function AdminPageContent() {
                                   isDelivery,
                                   deliveryDist,
                                   systemSettings,
+                                  branchId: (currentShopConfig || activeShopConfig)?.id,
+                                  area: (currentShopConfig || activeShopConfig)?.area,
+                                  branchName: (currentShopConfig || activeShopConfig)?.name,
                                   isVIP: Boolean(selectedVIPLabel),
                                   isFreeDelivery: activeIsFreeDelivery,
                                   isRewash: isRewashJob,
@@ -11372,6 +11399,9 @@ function AdminPageContent() {
                                     isDelivery,
                                     deliveryDist,
                                     systemSettings,
+                                    branchId: (currentShopConfig || activeShopConfig)?.id,
+                                    area: (currentShopConfig || activeShopConfig)?.area,
+                                    branchName: (currentShopConfig || activeShopConfig)?.name,
                                     isVIP: Boolean(selectedVIPLabel),
                                     isFreeDelivery: activeIsFreeDelivery,
                                     isRewash: isRewashJob,
@@ -12684,6 +12714,9 @@ function AdminPageContent() {
                             isDelivery,
                             deliveryDist,
                             systemSettings,
+                            branchId: (currentShopConfig || activeShopConfig)?.id,
+                            area: (currentShopConfig || activeShopConfig)?.area,
+                            branchName: (currentShopConfig || activeShopConfig)?.name,
                             isVIP: Boolean(selectedVIPLabel),
                             isFreeDelivery,
                             isRewash: isRewashJob,
@@ -13858,7 +13891,7 @@ function AdminPageContent() {
                 }
                 setPickupRoom(custRoomVal);
                 setDeliveryRoom(custRoomVal);
-                setIsFreeDelivery(false);
+                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
               } else {
                 setPickupLoc(cleanCustAddr);
                 setPickupRoom(custRoomVal);
@@ -13869,7 +13902,7 @@ function AdminPageContent() {
                 setDeliveryCoords(validCustCoords);
                 
                 setIsDeliveryDirty(false);
-                setIsFreeDelivery(false);
+                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
                 updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
                 setEditingFeeLock(null);
               }
@@ -14187,9 +14220,8 @@ function AdminPageContent() {
               const rcMatch = !pfMatch ? newUrl.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
               setBillImageUrls(prev => {
                 const filtered = prev.filter(u => {
-                  if (pfMatch) {
-                    const m = u.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
-                    if (m && m[1].toLowerCase() === pfMatch[1].toLowerCase()) return false;
+                  if (pfMatch && u.includes("proforma-")) {
+                    return false;
                   } else if (rcMatch) {
                     const m = u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i);
                     if (m && m[1].toLowerCase() === rcMatch[1].toLowerCase()) return false;
@@ -14235,9 +14267,8 @@ function AdminPageContent() {
               const rcMatch = !pfMatch ? newUrl.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
               setBillImageUrls(prev => {
                 const filtered = prev.filter(u => {
-                  if (pfMatch) {
-                    const m = u.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
-                    if (m && m[1].toLowerCase() === pfMatch[1].toLowerCase()) return false;
+                  if (pfMatch && u.includes("proforma-")) {
+                    return false;
                   } else if (rcMatch) {
                     const m = u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i);
                     if (m && m[1].toLowerCase() === rcMatch[1].toLowerCase()) return false;

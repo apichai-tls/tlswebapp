@@ -6,6 +6,7 @@ import {
   PendingSocialMediaJobInput,
   recordInboundSocialMessageInternal,
   recordOutboundSocialMessageFromSystemInternal,
+  recordWhatsAppMessageEditInternal,
   updateOutboundSocialMessageStatusInternal,
 } from '@/lib/social-inbox-internal';
 import { isWhatsAppBsuid, resolveWhatsAppCloudCredentials } from '@/lib/whatsapp-cloud-api';
@@ -147,7 +148,16 @@ function extractWhatsAppCloudMessageContent(
       errDetail ? ` — ${errDetail}` : ''
     }]`;
   } else if (msgType === 'edit') {
-    textBody = '✏️ [ลูกค้าแก้ไขข้อความใน WhatsApp]';
+    const editedText = String(
+      msg?.edit?.text?.body ||
+        msg?.edit?.message?.text?.body ||
+        msg?.edit?.caption ||
+        msg?.text?.body ||
+        ''
+    ).trim();
+    textBody = editedText
+      ? `✏️ [แก้ไขข้อความ]\n${editedText}`
+      : '✏️ [ลูกค้าแก้ไขข้อความใน WhatsApp]';
   } else if (msgType === 'revoke') {
     textBody = '🗑️ [ลูกค้ายกเลิกข้อความใน WhatsApp]';
   } else if (msgType === 'system') {
@@ -365,6 +375,40 @@ export async function POST(req: NextRequest) {
               : undefined;
             const profileName =
               contactProfile?.profile?.name || contactHandle || undefined;
+
+            const msgTypeLower = String(msg?.type || '').toLowerCase();
+            if (msgTypeLower === 'edit') {
+              const editedText = String(
+                msg?.edit?.text?.body ||
+                  msg?.edit?.message?.text?.body ||
+                  msg?.edit?.caption ||
+                  msg?.text?.body ||
+                  ''
+              ).trim();
+              const origWamid =
+                String(
+                  msg?.edit?.original_message_id || msg?.edit?.message_id || msg?.context?.id || ''
+                ).trim() || undefined;
+              if (editedText) {
+                const editRes = await recordWhatsAppMessageEditInternal({
+                  externalContactId: senderExtId,
+                  contactName: profileName,
+                  contactPhone: displayPhone || undefined,
+                  contactHandle,
+                  direction: 'inbound',
+                  originalExternalMessageId: origWamid,
+                  newText: editedText,
+                  editedAt: createdAtIso,
+                  editEventId: wamid,
+                  deliveryMethod: 'whatsapp_cloud_api',
+                  webhookReceivedAtMs,
+                });
+                if (!editRes.success && !editRes.skipped) {
+                  storageFailureCount++;
+                }
+                continue;
+              }
+            }
 
             const { textBody, attachments, pendingMediaJob } = extractWhatsAppCloudMessageContent(
               msg,

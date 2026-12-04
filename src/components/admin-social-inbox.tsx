@@ -2412,22 +2412,40 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 }`}
               >
                 {/* Quoted Reply Block if present */}
-                {msg.replyTo && (
-                  <div
-                    className={`mb-2 px-2.5 py-1.5 rounded-lg border-l-4 text-[10px] ${
-                      isOutbound &&
-                      activeConversation.channel !== 'whatsapp' &&
-                      activeConversation.channel !== 'line'
-                        ? 'bg-black/15 border-white/70 text-white/90'
-                        : 'bg-white/70 border-emerald-500 text-slate-600'
-                    }`}
-                  >
-                    <p className="font-black">{msg.replyTo.senderName}</p>
-                    <p className="truncate opacity-90">{msg.replyTo.text}</p>
-                  </div>
-                )}
+                {msg.replyTo && (() => {
+                  const isEditReplyQuote = Boolean(msg.replyTo.senderName?.startsWith('✏️'));
+                  return (
+                    <div
+                      className={`mb-2 px-2.5 py-1.5 rounded-lg border-l-4 text-[10px] ${
+                        isEditReplyQuote
+                          ? 'bg-amber-50/90 border-amber-400 text-amber-950'
+                          : isOutbound &&
+                            activeConversation.channel !== 'whatsapp' &&
+                            activeConversation.channel !== 'line'
+                          ? 'bg-black/15 border-white/70 text-white/90'
+                          : 'bg-white/70 border-emerald-500 text-slate-600'
+                      }`}
+                    >
+                      <p className="font-black">{msg.replyTo.senderName}</p>
+                      <p className="truncate opacity-90">{msg.replyTo.text}</p>
+                    </div>
+                  );
+                })()}
 
-                {msg.text && <div className={fontScale.msgText}>{msg.text}</div>}
+                {msg.text && (
+                  msg.text.startsWith('✏️ [แก้ไขข้อความ]\n') ? (
+                    <div className="space-y-1">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300/80 text-amber-900 text-[10px] font-black">
+                        ✏️ แก้ไขข้อความ
+                      </span>
+                      <div className={fontScale.msgText}>
+                        {msg.text.slice('✏️ [แก้ไขข้อความ]\n'.length)}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={fontScale.msgText}>{msg.text}</div>
+                  )
+                )}
 
                 {/* Clean Responsive Photo Grid for Image Attachments */}
                 {imageAttachments.length > 0 && (

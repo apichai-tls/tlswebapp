@@ -3,7 +3,7 @@
 import { after } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { listFilesForJob } from '@/lib/gcs';
-import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate, isExpressIncludedInItemPrice } from '@/lib/utils';
+import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate, isExpressIncludedInItemPrice, getCommissionRate, resolveFirstProformaIssuedAt } from '@/lib/utils';
 import { createTask, addTaskNote } from '@/actions/tasks';
 import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
@@ -215,6 +215,7 @@ export async function addCustomerAction(data: any): Promise<{ success: boolean; 
             taxId: data.taxId,
             companyName: data.companyName,
             vatType: data.vatType || 'default',
+            isFreeDelivery: Boolean(data.isCorporate && data.isFreeDelivery),
             corporateCommissionType: data.corporateCommissionType || 'default',
             corporatePickupCommission: data.corporatePickupCommission != null ? Number(data.corporatePickupCommission) : 0,
             corporateDeliveryCommission: data.corporateDeliveryCommission != null ? Number(data.corporateDeliveryCommission) : 0,
@@ -567,6 +568,7 @@ const CUSTOMER_FIELD_LABELS: Record<string, string> = {
   companyName: 'ชื่อบริษัท (Company Name)',
   taxId: 'เลขประจำตัวผู้เสียภาษี (Tax ID)',
   vatType: 'รูปแบบภาษี (VAT Type)',
+  isFreeDelivery: 'ส่งฟรีอัตโนมัติ (Free Delivery)',
   corporateCommissionType: 'รูปแบบค่าคอมฯ องค์กร',
   corporatePickupCommission: 'ค่าคอมฯ รับผ้าองค์กร',
   corporateDeliveryCommission: 'ค่าคอมฯ ส่งผ้าองค์กร',
@@ -779,6 +781,8 @@ export async function updateCustomerAction(
           if (updates.taxId !== undefined) data.taxId = updates.taxId;
           if (updates.companyName !== undefined) data.companyName = updates.companyName;
           if (updates.vatType !== undefined) data.vatType = updates.vatType;
+          if (updates.isFreeDelivery !== undefined) data.isFreeDelivery = Boolean(updates.isFreeDelivery);
+          if (data.isCorporate === false) data.isFreeDelivery = false;
           if (updates.corporateCommissionType !== undefined) data.corporateCommissionType = updates.corporateCommissionType;
           if (updates.corporatePickupCommission !== undefined) {
             data.corporatePickupCommission = updates.corporatePickupCommission != null ? Number(updates.corporatePickupCommission) : 0;
@@ -864,7 +868,7 @@ export async function updateCustomerAction(
                 }
 
                 // Group related membership/tier fields and corporate commission fields
-                const tierGroup = ['tier', 'isMember', 'isVIP', 'isCorporate', 'memberId', 'priceListId'];
+                const tierGroup = ['tier', 'isMember', 'isVIP', 'isCorporate', 'isFreeDelivery', 'memberId', 'priceListId'];
                 if (tierGroup.some((f) => interveningFields.has(f))) {
                   tierGroup.forEach((f) => interveningFields.add(f));
                 }
@@ -1998,6 +2002,17 @@ export async function addJobAction(data: any) {
           beamCutoffEffectivePaidAt: createBeamSettlement.effectiveDate.toISOString(),
         });
       }
+      if (resolvedProformaNumber) {
+        const pfParsed = parseStructuredAdminNotes(resolvedCreateAdminNotesJson);
+        if (!pfParsed.obj.proformaIssuedAt) {
+          resolvedCreateAdminNotesJson = JSON.stringify({
+            ...pfParsed.obj,
+            notes: pfParsed.notes,
+            ...(pfParsed.payments.length > 0 || Array.isArray(pfParsed.obj.payments) ? { payments: pfParsed.payments } : {}),
+            proformaIssuedAt: (data.createdAt ? new Date(data.createdAt) : new Date()).toISOString(),
+          });
+        }
+      }
 
       let resolvedBranchId = data.branchId || null;
       const isOnlineBranch = Boolean(resolvedBranchId && String(resolvedBranchId).trim().toUpperCase() === 'ONLINE');
@@ -2709,11 +2724,30 @@ export async function splitJobDeliveryAction(data: {
         }
       }
 
-      // Commission for Part 2
+      // Commission for Part 2 (zone-aware rate based on job branch)
       let deliveryCommission = 0;
       if (!data.noRiderCommission) {
         const dist = Math.max(0, Number(freshOriginal.deliveryDistance || freshOriginal.distance) || 0);
-        deliveryCommission = Math.max(0, Math.round(dist * 2));
+        const [branchRow, commSettingRows] = await Promise.all([
+          freshOriginal.branchId
+            ? tx.shopLocation.findUnique({
+                where: { id: freshOriginal.branchId },
+                select: { id: true, area: true, name: true },
+              })
+            : Promise.resolve(null),
+          tx.setting.findMany({
+            where: {
+              key: { in: ['riderCommissionPerKm', 'riderCommissionPerKm_BKK', 'riderCommissionPerKm_PTY'] },
+            },
+          }),
+        ]);
+        const settingMap = Object.fromEntries(commSettingRows.map((s) => [s.key, s.value]));
+        const rate = getCommissionRate(settingMap, {
+          branchId: freshOriginal.branchId,
+          area: branchRow?.area,
+          branchName: branchRow?.name,
+        });
+        deliveryCommission = Math.max(0, Math.floor(dist) * rate);
       }
 
       const splitSummary = data.itemsToSplit.map(it => `${it.name} x${it.quantity}`).join(', ');
@@ -2866,7 +2900,11 @@ export async function getJobsByIdsAction(ids: string[]) {
   return jobs.filter(j => canUserAccessJob(authUser, j));
 }
 
-export async function getCustomerJobsAction(customerId: string, customerPhone?: string | null) {
+export async function getCustomerJobsAction(
+  customerId: string,
+  customerPhone?: string | null,
+  options?: { dateFrom?: string; dateTo?: string; limit?: number }
+) {
   const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
   if (customerId) {
     const targetCustomer = await prisma.customer.findUnique({
@@ -2915,14 +2953,21 @@ export async function getCustomerJobsAction(customerId: string, customerPhone?: 
     }
 
     const whereClause: any = { OR: orConditions };
+    if (options?.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(options.dateFrom)) {
+      const fromDate = new Date(`${options.dateFrom}T00:00:00+07:00`);
+      if (!isNaN(fromDate.getTime())) {
+        whereClause.createdAt = { gte: fromDate };
+      }
+    }
     if (!isAdminOrSuperadmin(authUser) && !canAccessCustomerRecords(authUser, '__cross_branch__') && authUser.branchId && authUser.branchId !== 'all') {
       whereClause.branchId = authUser.branchId;
     }
+    const takeLimit = Math.min(500, Math.max(40, Number(options?.limit) || (options?.dateFrom ? 500 : 300)));
     const [jobsRaw, adjustLogs] = await Promise.all([
       prisma.job.findMany({
         where: whereClause,
         orderBy: { createdAt: 'desc' },
-        take: 40,
+        take: takeLimit,
       }),
       customerId
         ? prisma.activityLog.findMany({
@@ -3895,11 +3940,14 @@ async function updateJobActionInternal(id: string, updates: any) {
   }
   if (updates.billImageUrl !== undefined) {
     const getBillUrlCanonicalKey = (u: string): string => {
-      const pfMatch = u.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
-      if (pfMatch) return `pf:${pfMatch[1].toLowerCase()}`;
+      if (u.includes("proforma-")) return "pf:latest";
       const rcMatch = u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i);
       if (rcMatch) return `rc:${rcMatch[1].toLowerCase()}`;
       return u.split("?")[0];
+    };
+    const getProformaRevNum = (u: string): number => {
+      const revMatch = u.match(/-rev(\d+)\.png/i);
+      return revMatch ? parseInt(revMatch[1], 10) : 0;
     };
     const getBillUrlVersionTs = (u: string): number => {
       const vMatch = u.match(/[?&]v=(\d+)/);
@@ -3913,6 +3961,12 @@ async function updateJobActionInternal(id: string, updates: any) {
         const prev = byKey.get(key);
         if (!prev) {
           byKey.set(key, u);
+        } else if (key === "pf:latest") {
+          const prevRev = getProformaRevNum(prev);
+          const nextRev = getProformaRevNum(u);
+          if (nextRev > prevRev || (nextRev === prevRev && getBillUrlVersionTs(u) >= getBillUrlVersionTs(prev))) {
+            byKey.set(key, u);
+          }
         } else {
           const prevTs = getBillUrlVersionTs(prev);
           const nextTs = getBillUrlVersionTs(u);
@@ -4152,6 +4206,27 @@ async function updateJobActionInternal(id: string, updates: any) {
           ...cleanedObj,
           notes: parsed.notes,
           ...(parsed.payments.length > 0 || Array.isArray(parsed.obj.payments) ? { payments: parsed.payments } : {}),
+        });
+      }
+    }
+  }
+  {
+    const hasIncomingProformaUrl = Boolean(updates.billImageUrl && String(updates.billImageUrl).includes('proforma-'));
+    const hasProformaNumberNow = Boolean(
+      (data as any).proformaNumber || existingJob?.proformaNumber || hasIncomingProformaUrl
+    );
+    if (hasProformaNumberNow && ((updates as any).proformaNumber !== undefined || hasIncomingProformaUrl)) {
+      const currentNotesRaw = data.adminNotesJson !== undefined ? data.adminNotesJson : existingJob?.adminNotesJson;
+      const parsedPfNotes = parseStructuredAdminNotes(currentNotesRaw);
+      if (!parsedPfNotes.obj.proformaIssuedAt) {
+        const recoveredFirstDate =
+          resolveFirstProformaIssuedAt(existingJob) ||
+          (existingJob?.proformaNumber && existingJob?.createdAt ? new Date(existingJob.createdAt) : new Date());
+        data.adminNotesJson = JSON.stringify({
+          ...parsedPfNotes.obj,
+          notes: parsedPfNotes.notes,
+          ...(parsedPfNotes.payments.length > 0 || Array.isArray(parsedPfNotes.obj.payments) ? { payments: parsedPfNotes.payments } : {}),
+          proformaIssuedAt: recoveredFirstDate.toISOString(),
         });
       }
     }
@@ -5451,6 +5526,8 @@ function isAdminOnlySettingKey(key: string): boolean {
     key === 'enableCustomerPortal' ||
     key === 'sessionTimeoutMinutes' ||
     key === 'riderCommissionPerKm' ||
+    key === 'riderCommissionPerKm_BKK' ||
+    key === 'riderCommissionPerKm_PTY' ||
     key === 'vatType' ||
     key === 'vatRate' ||
     key === 'paymentChannels' ||
@@ -5481,6 +5558,14 @@ export async function updateSettingAction(key: string, value: string, options?: 
     return existing || { key, value: '' };
   }
 
+  const isCommissionKey =
+    key === 'riderCommissionPerKm' ||
+    key === 'riderCommissionPerKm_BKK' ||
+    key === 'riderCommissionPerKm_PTY';
+  const prevSettingRow = isCommissionKey
+    ? await prisma.setting.findUnique({ where: { key }, select: { value: true } })
+    : null;
+
   const result = await withSettingUpdateLock(key, async () => {
     return prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`setting:${key}`}))`;
@@ -5501,44 +5586,141 @@ export async function updateSettingAction(key: string, value: string, options?: 
 
   patchSettingsInCache({ [key]: result.value });
 
-  if (key === 'riderCommissionPerKm') {
+  if (isCommissionKey) {
     const rate = parseFloat(value);
-    if (!isNaN(rate)) {
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: 'setting',
+          entityId: key,
+          action: 'update',
+          userId: authUser.id,
+          userName: authUser.name || authUser.email,
+          details: JSON.stringify({
+            key,
+            from: prevSettingRow?.value ?? null,
+            to: result.value,
+          }),
+        },
+      })
+      .catch(() => {});
+
+    if (!isNaN(rate) && rate >= 0) {
+      const clampedRate = Math.max(0, rate);
       schedulePostCommitTask(async () => {
-        try {
-          await prisma.$executeRaw`
-            UPDATE "Job"
-            SET "pickupCommission" = FLOOR("pickupDistance") * ${rate}
-            WHERE "pickupDistance" > 0
-              AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
-              AND (
-                ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
-                OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
-              )
-              AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
-              AND "status" NOT IN ('billing', 'completed', 'cancel')
-          `;
-          await prisma.$executeRaw`
-            UPDATE "Job"
-            SET "deliveryCommission" = FLOOR("deliveryDistance") * ${rate}
-            WHERE "deliveryDistance" > 0
-              AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
-              AND (
-                ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
-                OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
-              )
-              AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
-              AND "status" NOT IN ('completed', 'cancel')
-          `;
-          invalidateDbCache('jobs');
-        } catch (err: any) {
-          console.error("Failed to update active job commissions on setting change:", err.message);
+        if (key === 'riderCommissionPerKm_BKK') {
+          await recalculateActiveJobCommissionsByZone({ BKK: clampedRate });
+        } else if (key === 'riderCommissionPerKm_PTY') {
+          await recalculateActiveJobCommissionsByZone({ PTY: clampedRate });
+        } else {
+          const overrideRows = await prisma.setting.findMany({
+            where: { key: { in: ['riderCommissionPerKm_BKK', 'riderCommissionPerKm_PTY'] } },
+          });
+          const hasBkk = overrideRows.some((r) => r.key === 'riderCommissionPerKm_BKK' && r.value !== '');
+          const hasPty = overrideRows.some((r) => r.key === 'riderCommissionPerKm_PTY' && r.value !== '');
+          await recalculateActiveJobCommissionsByZone({
+            ...(hasBkk ? {} : { BKK: clampedRate }),
+            ...(hasPty ? {} : { PTY: clampedRate }),
+          });
         }
       });
     }
   }
 
   return result;
+}
+
+const COMMISSION_SETTING_KEYS = [
+  'riderCommissionPerKm',
+  'riderCommissionPerKm_BKK',
+  'riderCommissionPerKm_PTY',
+] as const;
+
+async function recalculateActiveJobCommissionsByZone(zoneRates: { BKK?: number; PTY?: number }) {
+  try {
+    const shops = await prisma.shopLocation.findMany({
+      select: { id: true, area: true, name: true },
+    });
+    const ptySet = new Set<string>(['SHOP-MOLCJ2X8']);
+    for (const s of shops) {
+      const areaUpper = String(s.area || '').trim().toUpperCase();
+      const nameLower = String(s.name || '').trim().toLowerCase();
+      if (areaUpper === 'PTY' || areaUpper === 'PATTAYA' || nameLower.includes('pattaya')) {
+        ptySet.add(s.id);
+      }
+    }
+    const ptyBranchIds = Array.from(ptySet);
+
+    const runZoneSql = async (zone: 'BKK' | 'PTY', rate: number) => {
+      const safeRate = Math.max(0, rate);
+      if (zone === 'PTY') {
+        await prisma.$executeRaw`
+          UPDATE "Job"
+          SET "pickupCommission" = GREATEST(0, FLOOR("pickupDistance") * ${safeRate})
+          WHERE "pickupDistance" > 0
+            AND "branchId" = ANY(${ptyBranchIds}::text[])
+            AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
+            AND (
+              ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
+              OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
+            )
+            AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
+            AND "status" NOT IN ('billing', 'completed', 'cancel')
+        `;
+        await prisma.$executeRaw`
+          UPDATE "Job"
+          SET "deliveryCommission" = GREATEST(0, FLOOR("deliveryDistance") * ${safeRate})
+          WHERE "deliveryDistance" > 0
+            AND "branchId" = ANY(${ptyBranchIds}::text[])
+            AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
+            AND (
+              ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
+              OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
+            )
+            AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
+            AND "status" NOT IN ('completed', 'cancel')
+        `;
+      } else {
+        await prisma.$executeRaw`
+          UPDATE "Job"
+          SET "pickupCommission" = GREATEST(0, FLOOR("pickupDistance") * ${safeRate})
+          WHERE "pickupDistance" > 0
+            AND ("branchId" IS NULL OR NOT ("branchId" = ANY(${ptyBranchIds}::text[])))
+            AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
+            AND (
+              ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
+              OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
+            )
+            AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
+            AND "status" NOT IN ('billing', 'completed', 'cancel')
+        `;
+        await prisma.$executeRaw`
+          UPDATE "Job"
+          SET "deliveryCommission" = GREATEST(0, FLOOR("deliveryDistance") * ${safeRate})
+          WHERE "deliveryDistance" > 0
+            AND ("branchId" IS NULL OR NOT ("branchId" = ANY(${ptyBranchIds}::text[])))
+            AND ("remark" IS NULL OR ("remark" NOT LIKE '%Rewash%' AND "remark" NOT LIKE '%No Rider Comm%'))
+            AND (
+              ("remark" IS NULL OR "remark" NOT LIKE '%Free Delivery%')
+              OR "customerId" IN (SELECT "id" FROM "Customer" WHERE "isCorporate" = true AND ("corporateCommissionType" = 'default' OR "corporateCommissionType" IS NULL))
+            )
+            AND ("customerId" IS NULL OR "customerId" NOT IN (SELECT "id" FROM "Customer" WHERE "isVIP" = true OR ("isCorporate" = true AND "corporateCommissionType" IS NOT NULL AND "corporateCommissionType" != 'default')))
+            AND "status" NOT IN ('completed', 'cancel')
+        `;
+      }
+    };
+
+    if (zoneRates.PTY !== undefined && !isNaN(zoneRates.PTY) && zoneRates.PTY >= 0) {
+      await runZoneSql('PTY', zoneRates.PTY);
+    }
+    if (zoneRates.BKK !== undefined && !isNaN(zoneRates.BKK) && zoneRates.BKK >= 0) {
+      await runZoneSql('BKK', zoneRates.BKK);
+    }
+
+    invalidateDbCache('jobs');
+  } catch (err: any) {
+    console.error('Failed to update active job commissions on setting change:', err?.message || err);
+  }
 }
 
 export async function updateSettingsBatchAction(entries: Record<string, string>) {
@@ -5570,6 +5752,19 @@ export async function updateSettingsBatchAction(entries: Record<string, string>)
     return { success: true };
   }
 
+  const changedCommissionEntries = cleanEntries.filter(([k]) =>
+    (COMMISSION_SETTING_KEYS as readonly string[]).includes(k)
+  );
+  const prevCommissionMap: Record<string, string | null> = {};
+  if (changedCommissionEntries.length > 0) {
+    const existingRows = await prisma.setting.findMany({
+      where: { key: { in: [...COMMISSION_SETTING_KEYS] } },
+    });
+    for (const k of COMMISSION_SETTING_KEYS) {
+      prevCommissionMap[k] = existingRows.find((r) => r.key === k)?.value ?? null;
+    }
+  }
+
   await prisma.$transaction(
     cleanEntries.map(([key, value]) =>
       prisma.setting.upsert({
@@ -5581,6 +5776,44 @@ export async function updateSettingsBatchAction(entries: Record<string, string>)
   );
 
   patchSettingsInCache(Object.fromEntries(cleanEntries));
+
+  if (changedCommissionEntries.length > 0) {
+    const newCommMap = Object.fromEntries(changedCommissionEntries);
+    const changes: Record<string, { from: string | null; to: string }> = {};
+    for (const [k, v] of changedCommissionEntries) {
+      changes[k] = { from: prevCommissionMap[k] ?? null, to: v };
+    }
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: 'setting',
+          entityId: 'riderCommissionPerKm',
+          action: 'update',
+          userId: authUser.id,
+          userName: authUser.name || authUser.email,
+          details: JSON.stringify(changes),
+        },
+      })
+      .catch(() => {});
+
+    const zoneRates: { BKK?: number; PTY?: number } = {};
+    const bkkRaw = newCommMap.riderCommissionPerKm_BKK ?? (prevCommissionMap.riderCommissionPerKm_BKK == null ? newCommMap.riderCommissionPerKm : undefined);
+    const ptyRaw = newCommMap.riderCommissionPerKm_PTY ?? (prevCommissionMap.riderCommissionPerKm_PTY == null ? newCommMap.riderCommissionPerKm : undefined);
+    if (bkkRaw !== undefined) {
+      const parsedBkk = parseFloat(bkkRaw);
+      if (!isNaN(parsedBkk) && parsedBkk >= 0) zoneRates.BKK = Math.max(0, parsedBkk);
+    }
+    if (ptyRaw !== undefined) {
+      const parsedPty = parseFloat(ptyRaw);
+      if (!isNaN(parsedPty) && parsedPty >= 0) zoneRates.PTY = Math.max(0, parsedPty);
+    }
+    if (zoneRates.BKK !== undefined || zoneRates.PTY !== undefined) {
+      schedulePostCommitTask(async () => {
+        await recalculateActiveJobCommissionsByZone(zoneRates);
+      });
+    }
+  }
+
   return { success: true };
 }
 
@@ -10616,13 +10849,14 @@ export async function getPettyCashDataAction(): Promise<{
   holderLimits?: Record<string, number>;
   vehiclePlates?: string[];
   replenishmentReports?: any[];
+  riderExpenseEnabled?: boolean;
 }> {
   try {
     await assertServerActionAuthorized({ forbidRoles: ["rider"] });
     await ensurePettyCashTableExists();
     await ensureSequentialPettyCashTxNumbers();
 
-    const [rows, catSetting, limitSetting, plateSetting, ridersList, reportRows] = await Promise.all([
+    const [rows, catSetting, limitSetting, plateSetting, riderExpSetting, ridersList, reportRows] = await Promise.all([
       prisma.$queryRaw<any[]>`
         SELECT * FROM "PettyCashTransaction"
         ORDER BY "transactionDate" DESC, "createdAt" DESC
@@ -10630,6 +10864,7 @@ export async function getPettyCashDataAction(): Promise<{
       prisma.setting.findUnique({ where: { key: "pettyCashCategories" } }),
       prisma.setting.findUnique({ where: { key: "pettyCashHolderLimits" } }),
       prisma.setting.findUnique({ where: { key: "pettyCashVehiclePlates" } }),
+      prisma.setting.findUnique({ where: { key: "riderPettyCashExpenseEnabled" } }),
       prisma.rider.findMany({ where: { isActive: true }, select: { name: true, nickname: true, vehiclePlate: true } }),
       prisma.$queryRaw<any[]>`
         SELECT * FROM "PettyCashReplenishmentReport"
@@ -10716,6 +10951,7 @@ export async function getPettyCashDataAction(): Promise<{
       holderLimits,
       vehiclePlates,
       replenishmentReports,
+      riderExpenseEnabled: riderExpSetting?.value !== "false",
     };
   } catch (err: any) {
     console.error("[getPettyCashDataAction] Error:", err);
@@ -11386,6 +11622,351 @@ export async function savePettyCashVehiclePlatesAction(plates: string[]): Promis
   } catch (err: any) {
     console.error("[savePettyCashVehiclePlatesAction] Error:", err);
     return { success: false, error: err?.message || "Failed to save vehicle plates" };
+  }
+}
+
+const RIDER_ALLOWED_PETTY_CASH_CATEGORIES = [
+  "Transport & Fuel (ค่าน้ำมัน/ทางด่วน/ค่ารถ)",
+  "Maintenance & Parts (ค่าซ่อมบำรุง/อะไหล่)",
+];
+
+const FALLBACK_RIDER_MANAGER_IDS = new Set([
+  "6448f2cb-2c11-46c8-99e7-559f8c52f782", // Arthid (BKK)
+  "d1982383-7eeb-478c-9e0c-dc76c1536de2", // Titinan (BKK)
+  "0a4ee6e7-c90f-4392-b3c6-2897d9fa16ff", // Chanokkarn (PTY)
+]);
+
+export async function saveRiderPettyCashExpenseEnabledAction(enabled: boolean): Promise<{
+  success: boolean;
+  error?: string;
+  enabled?: boolean;
+}> {
+  try {
+    const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ["rider"] });
+    const role = (authUser.role || "").toLowerCase();
+    const canManage =
+      role === "admin" ||
+      role === "superadmin" ||
+      role === "accounting" ||
+      (authUser.permissions || []).includes("approve-petty-cash");
+    if (!canManage) {
+      return { success: false, error: "เฉพาะฝ่ายบัญชีหรือผู้ดูแลระบบเท่านั้นที่สามารถเปิด/ปิดฟังก์ชันนี้ได้" };
+    }
+
+    const nextVal = enabled ? "true" : "false";
+    await prisma.setting.upsert({
+      where: { key: "riderPettyCashExpenseEnabled" },
+      update: { value: nextVal },
+      create: { key: "riderPettyCashExpenseEnabled", value: nextVal },
+    });
+
+    await prisma.activityLog
+      .create({
+        data: {
+          userId: authUser.id,
+          userName: authUser.name || authUser.email || "Admin",
+          action: "PETTY_CASH_TOGGLE_RIDER_EXPENSE",
+          entityType: "setting",
+          entityId: "riderPettyCashExpenseEnabled",
+          details: `ตั้งค่าฟังก์ชันบันทึกรายจ่ายบน Rider App เป็น ${enabled ? "ON (เปิด)" : "OFF (ปิด)"}`,
+        },
+      })
+      .catch(() => {});
+
+    return { success: true, enabled };
+  } catch (err: any) {
+    console.error("[saveRiderPettyCashExpenseEnabledAction] Error:", err);
+    return { success: false, error: err?.message || "Failed to update rider expense toggle" };
+  }
+}
+
+async function resolveRiderPettyCashScope(effectiveRiderId: string, authUser: any) {
+  const [rider, limitSetting, plateSetting, activeRiders, managerUsers] = await Promise.all([
+    prisma.rider.findUnique({
+      where: { id: effectiveRiderId },
+      include: { branch: { select: { id: true, area: true } } },
+    }),
+    prisma.setting.findUnique({ where: { key: "pettyCashHolderLimits" } }),
+    prisma.setting.findUnique({ where: { key: "pettyCashVehiclePlates" } }),
+    prisma.rider.findMany({ where: { isActive: true }, select: { vehiclePlate: true } }),
+    prisma.adminUser.findMany({
+      where: { isActive: true, role: "manager" },
+      select: { id: true, name: true, department: true, branchId: true, area: true },
+      orderBy: { name: "asc" },
+    }),
+  ]);
+
+  let holderLimits: Record<string, number> = {};
+  if (limitSetting?.value) {
+    try {
+      const parsed = JSON.parse(limitSetting.value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        holderLimits = parsed;
+      }
+    } catch {}
+  }
+  const hasConfiguredLimits = Object.keys(holderLimits).length > 0;
+
+  const isPattaya =
+    rider?.branchId === "SHOP-MOLCJ2X8" ||
+    String(rider?.branch?.area || "").toUpperCase() === "PTY" ||
+    String(authUser?.area || "").toUpperCase().includes("PTY") ||
+    String(authUser?.area || "").includes("SHOP-MOLCJ2X8");
+
+  const managers = (managerUsers || [])
+    .filter((m) => {
+      const hasWallet = hasConfiguredLimits
+        ? Object.prototype.hasOwnProperty.call(holderLimits, m.id)
+        : FALLBACK_RIDER_MANAGER_IDS.has(m.id);
+      if (!hasWallet) return false;
+      const isPtyManager =
+        m.branchId === "SHOP-MOLCJ2X8" ||
+        String(m.department || "").toLowerCase() === "pty_branch_operation";
+      return isPattaya ? isPtyManager : !isPtyManager;
+    })
+    .map((m) => ({
+      id: m.id,
+      name: m.name,
+      branchId: isPattaya ? "SHOP-MOLCJ2X8" : "shop-head",
+    }));
+
+  const plateSet = new Set<string>();
+  if (rider?.vehiclePlate && String(rider.vehiclePlate).trim()) {
+    plateSet.add(String(rider.vehiclePlate).trim());
+  }
+  (activeRiders || []).forEach((r) => {
+    if (r.vehiclePlate && String(r.vehiclePlate).trim()) {
+      plateSet.add(String(r.vehiclePlate).trim());
+    }
+  });
+  if (plateSetting?.value) {
+    try {
+      const parsedPlates = JSON.parse(plateSetting.value);
+      if (Array.isArray(parsedPlates)) {
+        parsedPlates.forEach((p: any) => {
+          if (p && String(p).trim()) plateSet.add(String(p).trim());
+        });
+      }
+    } catch {}
+  }
+
+  return {
+    rider,
+    area: (isPattaya ? "PTY" : "BKK") as "PTY" | "BKK",
+    managers,
+    vehiclePlates: Array.from(plateSet),
+  };
+}
+
+export async function getRiderPettyCashContextAction(previewRiderId?: string): Promise<{
+  success: boolean;
+  error?: string;
+  enabled: boolean;
+  area: "BKK" | "PTY";
+  managers: Array<{ id: string; name: string; branchId: string }>;
+  categories: string[];
+  vehiclePlates: string[];
+  riderVehiclePlate: string;
+  myExpenses: Array<{
+    id: string;
+    txNumber?: string | null;
+    amount: number;
+    holderName: string;
+    category: string;
+    description: string;
+    vehiclePlate?: string | null;
+    receiptUrls: string[];
+    status: string;
+    rejectReason?: string | null;
+    transactionDate: string | Date;
+    createdAt: string | Date;
+  }>;
+}> {
+  try {
+    const authUser = await assertServerActionAuthorized();
+    await ensurePettyCashTableExists();
+
+    const enabledSetting = await prisma.setting.findUnique({
+      where: { key: "riderPettyCashExpenseEnabled" },
+    });
+    const enabled = enabledSetting?.value !== "false";
+    if (!enabled) {
+      return {
+        success: true,
+        enabled: false,
+        area: "BKK",
+        managers: [],
+        categories: [...RIDER_ALLOWED_PETTY_CASH_CATEGORIES],
+        vehiclePlates: [],
+        riderVehiclePlate: "",
+        myExpenses: [],
+      };
+    }
+
+    const isRiderRole = (authUser.role || "").toLowerCase() === "rider";
+    const effectiveRiderId = isRiderRole ? authUser.id : previewRiderId || authUser.id;
+    const scope = await resolveRiderPettyCashScope(effectiveRiderId, authUser);
+
+    const rows: any[] = await prisma.$queryRaw`
+      SELECT "id", "txNumber", "amount", "holderName", "category", "description", "vehiclePlate", "receiptUrls", "status", "rejectReason", "transactionDate", "createdAt"
+      FROM "PettyCashTransaction"
+      WHERE "createdById" = ${effectiveRiderId}
+        AND "type" = 'EXPENSE'
+      ORDER BY "transactionDate" DESC, "createdAt" DESC
+      LIMIT 50
+    `;
+
+    const myExpenses = (rows || []).map((r) => {
+      let receiptUrls: string[] = [];
+      try {
+        if (r.receiptUrls) receiptUrls = JSON.parse(r.receiptUrls);
+      } catch {}
+      return {
+        id: r.id,
+        txNumber: r.txNumber,
+        amount: Number(r.amount) || 0,
+        holderName: r.holderName,
+        category: r.category,
+        description: r.description,
+        vehiclePlate: r.vehiclePlate,
+        receiptUrls: Array.isArray(receiptUrls) ? receiptUrls : [],
+        status: r.status,
+        rejectReason: r.rejectReason,
+        transactionDate: r.transactionDate,
+        createdAt: r.createdAt,
+      };
+    });
+
+    return {
+      success: true,
+      enabled: true,
+      area: scope.area,
+      managers: scope.managers,
+      categories: [...RIDER_ALLOWED_PETTY_CASH_CATEGORIES],
+      vehiclePlates: scope.vehiclePlates,
+      riderVehiclePlate: scope.rider?.vehiclePlate || "",
+      myExpenses,
+    };
+  } catch (err: any) {
+    console.error("[getRiderPettyCashContextAction] Error:", err);
+    return {
+      success: false,
+      error: err?.message || "Failed to load rider petty cash context",
+      enabled: false,
+      area: "BKK",
+      managers: [],
+      categories: [...RIDER_ALLOWED_PETTY_CASH_CATEGORIES],
+      vehiclePlates: [],
+      riderVehiclePlate: "",
+      myExpenses: [],
+    };
+  }
+}
+
+export async function createRiderPettyCashExpenseAction(data: {
+  holderId: string;
+  category: string;
+  amount: number;
+  description: string;
+  vehiclePlate?: string | null;
+  receiptUrls: string[];
+  previewRiderId?: string;
+}): Promise<{ success: boolean; error?: string; id?: string; txNumber?: string }> {
+  try {
+    const authUser = await assertServerActionAuthorized({ requireWrite: true });
+    await ensurePettyCashTableExists();
+
+    const enabledSetting = await prisma.setting.findUnique({
+      where: { key: "riderPettyCashExpenseEnabled" },
+    });
+    if (enabledSetting?.value === "false") {
+      return { success: false, error: "ระบบปิดฟังก์ชันบันทึกรายจ่ายสำหรับ Rider ชั่วคราว" };
+    }
+
+    const amt = Math.round((Number(data.amount) || 0) * 100) / 100;
+    if (isNaN(amt) || amt <= 0) {
+      return { success: false, error: "กรุณาระบุจำนวนเงินที่มากกว่า 0" };
+    }
+    if (!RIDER_ALLOWED_PETTY_CASH_CATEGORIES.includes(data.category)) {
+      return { success: false, error: "เลือกได้เฉพาะหมวดค่าน้ำมันหรือค่าซ่อมบำรุงเท่านั้น" };
+    }
+    const cleanDesc = (data.description || "").trim();
+    if (!cleanDesc) {
+      return { success: false, error: "กรุณาระบุรายละเอียดรายการ" };
+    }
+    const cleanReceipts = (Array.isArray(data.receiptUrls) ? data.receiptUrls : [])
+      .map((u) => String(u || "").trim())
+      .filter(Boolean);
+    if (cleanReceipts.length === 0) {
+      return { success: false, error: "กรุณาแนบรูปใบเสร็จอย่างน้อย 1 รูป" };
+    }
+
+    const isRiderRole = (authUser.role || "").toLowerCase() === "rider";
+    const effectiveRiderId = isRiderRole ? authUser.id : data.previewRiderId || authUser.id;
+    const scope = await resolveRiderPettyCashScope(effectiveRiderId, authUser);
+    const targetManager = scope.managers.find((m) => m.id === data.holderId);
+    if (!targetManager) {
+      return { success: false, error: "ไม่พบ Manager ที่เลือกหรือไม่ได้อยู่ในโซนของท่าน" };
+    }
+
+    // Check Manager wallet balance without exposing exact balance in error message
+    const balRows: any[] = await prisma.$queryRaw`
+      SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
+      FROM "PettyCashTransaction"
+      WHERE "holderId" = ${targetManager.id}
+        AND "status" NOT IN ('REJECTED', 'VOID')
+    `;
+    const currentBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
+    if (Math.round((currentBal - amt) * 100) / 100 < 0) {
+      return {
+        success: false,
+        error: `ยอดเงินในกระเป๋าของ ${targetManager.name} ไม่เพียงพอ กรุณาแจ้ง ${targetManager.name} เพื่อเติมเงินก่อนบันทึก`,
+      };
+    }
+
+    const now = new Date();
+    const id = crypto.randomUUID();
+    const { ym, seqStr } = await getNextPettyCashSeq(now, false);
+    const txNumber = `PC-${ym}-${seqStr}`;
+    const riderDisplayName =
+      scope.rider?.nickname || scope.rider?.name || authUser.name || authUser.email || "Rider";
+    const plate = (data.vehiclePlate || scope.rider?.vehiclePlate || "").trim() || null;
+
+    await prisma.$executeRaw`
+      INSERT INTO "PettyCashTransaction" (
+        "id", "txNumber", "type", "direction", "amount", "balanceBefore", "balanceAfter",
+        "holderId", "holderName", "branchId", "category", "description", "vendorName",
+        "invoiceNo", "vehiclePlate", "paymentMethod", "receiptUrls", "slipUrls", "status", "transactionDate",
+        "createdById", "createdByName", "approvedById", "approvedByName", "approvedAt",
+        "createdAt", "updatedAt"
+      ) VALUES (
+        ${id}, ${txNumber}, 'EXPENSE', 'DEBIT', ${amt}, 0, 0,
+        ${targetManager.id}, ${targetManager.name}, ${targetManager.branchId}, ${data.category}, ${cleanDesc}, null,
+        null, ${plate}, 'Cash', ${JSON.stringify(cleanReceipts)}, '[]', 'PENDING', ${now},
+        ${effectiveRiderId}, ${riderDisplayName}, null, null, null,
+        ${now}, ${now}
+      )
+    `;
+
+    await recalculateHolderPettyCashBalances(targetManager.id);
+
+    await prisma.activityLog
+      .create({
+        data: {
+          userId: effectiveRiderId,
+          userName: riderDisplayName,
+          action: "PETTY_CASH_RIDER_EXPENSE",
+          entityType: "petty_cash",
+          entityId: id,
+          details: `[${txNumber}] Rider ${riderDisplayName} บันทึกรายจ่าย ฿${amt.toLocaleString()} (ตัดกระเป๋า ${targetManager.name}) - ${data.category}: ${cleanDesc}${plate ? ` [${plate}]` : ""}`,
+        },
+      })
+      .catch(() => {});
+
+    return { success: true, id, txNumber };
+  } catch (err: any) {
+    console.error("[createRiderPettyCashExpenseAction] Error:", err);
+    return { success: false, error: err?.message || "Failed to save rider expense" };
   }
 }
 
@@ -12084,12 +12665,14 @@ async function buildRecurringJobPayload(params: {
       ? ` | VAT: ${resolvedVatType} (${sysVatRate}%)`
       : '';
 
+  const isCustFreeDelivery = Boolean((customer as any)?.isCorporate && (customer as any)?.isFreeDelivery);
+  const freeDeliverySuffix = isCustFreeDelivery ? ' | Free Delivery' : '';
   const specialNotes = schedule.specialInstructions ? ` [Notes: ${schedule.specialInstructions}]` : '';
   const remarkPrefix =
     source === 'recurring_manual_trigger'
       ? `[Manual Trigger: Recurring Order] ${schedule.frequencyType === 'weekly' ? 'Weekly' : 'Multi-day'}`
       : `[Auto-Recurring Order] ${schedule.frequencyType === 'weekly' ? 'Weekly pickup' : 'Multi-day pickup'}`;
-  const jobRemark = `${remarkPrefix}${specialNotes}${vatSuffix}`;
+  const jobRemark = `${remarkPrefix}${specialNotes}${vatSuffix}${freeDeliverySuffix}`;
 
   const defaultServiceItems =
     Array.isArray(schedule.defaultItems) && schedule.defaultItems.length > 0
@@ -12124,7 +12707,7 @@ async function buildRecurringJobPayload(params: {
       pickupCoords: { lat: pickupLat, lng: pickupLng },
       dropoffCoords: { lat: dropoffLat, lng: dropoffLng },
       distance: latestCustomerJob?.distance ?? 0,
-      fee: latestCustomerJob?.fee ?? 0,
+      fee: isCustFreeDelivery ? 0 : (latestCustomerJob?.fee ?? 0),
       branchId: resolvedBranchId,
       brand: schedule.brand || customer?.brand || 'that_laundry_shop',
       type: 'full_service',

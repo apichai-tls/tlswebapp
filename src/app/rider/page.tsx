@@ -5,7 +5,8 @@ import { format, isToday, addDays, isSameDay, addMonths, isSameMonth, startOfDay
 import { motion, AnimatePresence } from "framer-motion";
 import { Logo } from "@/components/logo";
 import { ProtectedRoute } from "@/components/protected-route";
-import { addJobLogAction, updateJobAction, getRiderTransactionsAction, getJobsByIdsAction } from "@/actions/db";
+import { addJobLogAction, updateJobAction, getRiderTransactionsAction, getJobsByIdsAction, getRiderPettyCashContextAction } from "@/actions/db";
+import { RiderExpenseModal, type RiderExpenseContextData } from "@/components/rider-expense-modal";
 import { getClientAuthHeaders } from "@/lib/client-auth";
 import { useJobs } from "@/lib/use-jobs";
 import { jobStore, Job, type AdminNoteLog } from "@/lib/store";
@@ -69,7 +70,8 @@ import {
   RotateCcw,
   Download,
   Search,
-  Sparkles
+  Sparkles,
+  Fuel
 } from "lucide-react";
 import { toast } from "sonner";
 import Link from "next/link";
@@ -753,6 +755,8 @@ export default function RiderPage() {
   const [riderNoteInput, setRiderNoteInput] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [previewChatImage, setPreviewChatImage] = useState<string | null>(null);
+  const [riderExpenseOpen, setRiderExpenseOpen] = useState(false);
+  const [riderExpenseContext, setRiderExpenseContext] = useState<RiderExpenseContextData | null>(null);
 
   const selectedJobRef = useRef<RiderTask | null>(null);
   const showOnlinePopupRef = useRef(false);
@@ -1114,6 +1118,28 @@ export default function RiderPage() {
       intendedStatusDateRef.current = todayBkk;
     }
   }, [activeRider?.id]); // ✅ only fire on rider ID change, not on every status update
+
+  const loadRiderExpenseContext = async (targetRiderId?: string) => {
+    try {
+      const res = await getRiderPettyCashContextAction(targetRiderId || activeRider?.id);
+      if (res.success) {
+        setRiderExpenseContext({
+          enabled: res.enabled,
+          area: res.area,
+          managers: res.managers,
+          categories: res.categories,
+          vehiclePlates: res.vehiclePlates,
+          riderVehiclePlate: res.riderVehiclePlate,
+          myExpenses: res.myExpenses,
+        });
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!user?.id || !activeRider?.id) return;
+    loadRiderExpenseContext(activeRider.id);
+  }, [activeRider?.id, user?.id]);
 
   // ✅ FIX: After every refreshDb, if DB returned a stale status within 15s of manual toggle, restore intended status.
   // If a new Bangkok day has started (after 00:00) or server marked rider offline after idle timeout, respect offline.
@@ -3016,9 +3042,9 @@ export default function RiderPage() {
         <div className="mx-auto max-w-md min-h-screen flex flex-col shadow-xl bg-slate-50/70">
           {/* Redesigned App Header */}
           <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-3">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center justify-between gap-2">
               {/* Left: Rider Avatar & Identity */}
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden">
                 <button
                   onClick={toggleRiderStatus}
                   className="relative group transition-transform hover:scale-105 active:scale-95 shrink-0 cursor-pointer"
@@ -3042,12 +3068,12 @@ export default function RiderPage() {
                   }`} />
                 </button>
 
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-black text-slate-900 text-[15px] leading-tight truncate">
                     {activeRider?.name || "Rider"}
                   </h3>
                   <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                    <span className="uppercase text-[10.5px] font-bold tracking-wide text-slate-600 bg-slate-100 border border-slate-200/80 px-1.5 py-0.2 rounded-md whitespace-nowrap">
+                    <span className="uppercase text-[10.5px] font-bold tracking-wide text-slate-600 bg-slate-100 border border-slate-200/80 px-1.5 py-0.2 rounded-md whitespace-nowrap max-w-full truncate">
                       {activeRider?.vehiclePlate || "1กข 1234"}
                     </span>
                     <span className="text-[11px] text-amber-500 font-extrabold whitespace-nowrap">
@@ -3069,6 +3095,20 @@ export default function RiderPage() {
 
               {/* Right: Status Pill & Logout */}
               <div className="flex items-center gap-1.5 shrink-0">
+                {riderExpenseContext?.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadRiderExpenseContext(activeRider?.id);
+                      setRiderExpenseOpen(true);
+                    }}
+                    className="p-2 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 active:scale-95 transition-colors cursor-pointer shrink-0"
+                    title="บันทึกรายจ่ายค่าน้ำมัน / ซ่อมบำรุง"
+                    aria-label="บันทึกรายจ่ายค่าน้ำมัน / ซ่อมบำรุง"
+                  >
+                    <Fuel size={15} className="text-amber-600" />
+                  </button>
+                )}
                 <FitScreenToggle variant="compact" showSettings={false} />
                 <button
                   type="button"
@@ -4705,6 +4745,15 @@ export default function RiderPage() {
           </DialogContent>
         </Dialog>
       )}
+      <RiderExpenseModal
+        open={riderExpenseOpen}
+        onOpenChange={setRiderExpenseOpen}
+        riderId={activeRider?.id || user?.id || ""}
+        riderName={activeRider?.name || user?.name || "Rider"}
+        riderVehiclePlate={activeRider?.vehiclePlate || ""}
+        context={riderExpenseContext}
+        onSubmitted={() => loadRiderExpenseContext(activeRider?.id)}
+      />
     </ProtectedRoute>
   );
 }
