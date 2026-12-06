@@ -15,7 +15,12 @@
 
 # next.js
 /.next/
+/.next */
+/.next_old*/
 /out/
+
+# misc
+desktop.ini
 
 # production
 /build

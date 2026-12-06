@@ -1,6 +1,7 @@
 'use server';
 
 import crypto from 'crypto';
+import { after } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { uploadBufferToGcs } from '@/lib/gcs';
 import { assertServerActionAuthorized } from '@/lib/server-auth';
@@ -2358,10 +2359,21 @@ export async function updateSocialConversationAction(input: {
           conv.customerWalletBalance = cust.creditBalance || 0;
           if (!conv.contactPhone && cust.phone) conv.contactPhone = cust.phone;
           if (conv.channel === 'line' && isValidLineUserId(conv.externalContactId)) {
-            await prisma.customer.update({
-              where: { id: cust.id },
-              data: { lineId: conv.externalContactId },
-            });
+            const targetCustId = cust.id;
+            const targetLineId = conv.externalContactId;
+            try {
+              after(async () => {
+                await prisma.customer.update({
+                  where: { id: targetCustId },
+                  data: { lineId: targetLineId },
+                }).catch(() => {});
+              });
+            } catch {
+              void prisma.customer.update({
+                where: { id: targetCustId },
+                data: { lineId: targetLineId },
+              }).catch(() => {});
+            }
           }
         }
       } else {
@@ -2455,33 +2467,39 @@ export async function updateSocialConversationAction(input: {
         .catch(() => {});
     }
 
+    const publishTask = async () => {
+      try {
+        const { publishOrderEvent } = await import('@/lib/realtime-bus');
+        await publishOrderEvent({
+          type: 'social.updated',
+          jobId: `__SOCIAL_CONV_${conv.id}_${nowMs}`,
+          updatedAt: new Date(nowMs),
+          socialPayload: input.markAsRead && !hasMetadataEdit
+            ? {
+                kind: 'read',
+                readConversationIds: [conv.id],
+                readById: upserted.conversation.lastReadById,
+                readByName: upserted.conversation.lastReadByName,
+                readAt: upserted.conversation.lastReadAt,
+                channel: conv.channel,
+                version,
+              }
+            : { kind: 'message', conversation: upserted.conversation, version },
+        });
+      } catch {}
+    };
     try {
-      const { publishOrderEvent } = await import('@/lib/realtime-bus');
-      await publishOrderEvent({
-        type: 'social.updated',
-        jobId: `__SOCIAL_CONV_${conv.id}_${nowMs}`,
-        updatedAt: new Date(nowMs),
-        socialPayload: input.markAsRead && !hasMetadataEdit
-          ? {
-              kind: 'read',
-              readConversationIds: [conv.id],
-              readById: upserted.conversation.lastReadById,
-              readByName: upserted.conversation.lastReadByName,
-              readAt: upserted.conversation.lastReadAt,
-              channel: conv.channel,
-              version,
-            }
-          : { kind: 'message', conversation: upserted.conversation, version },
+      after(() => {
+        void publishTask();
       });
-    } catch {}
-
-    const conversations = hasMetadataEdit ? await querySocialConversations(1000) : undefined;
+    } catch {
+      void publishTask();
+    }
 
     return {
       success: true,
       version,
       conversation: upserted.conversation,
-      conversations,
     };
   } catch (err: any) {
     console.error('[updateSocialConversationAction] Error:', err);

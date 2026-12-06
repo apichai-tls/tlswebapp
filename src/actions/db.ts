@@ -137,6 +137,7 @@ export async function addCustomerAction(data: any): Promise<{ success: boolean; 
       if (tailConditions.length > 0) {
         const existingCustomers = await prisma.customer.findMany({
           where: { OR: tailConditions },
+          take: 10,
           select: {
             id: true,
             name: true,
@@ -248,42 +249,50 @@ export async function addCustomerAction(data: any): Promise<{ success: boolean; 
       return { success: false, error: "ไม่สามารถสร้างลูกค้าใหม่ได้ กรุณาลองใหม่อีกครั้ง" };
     }
 
-    // Write ActivityLog asynchronously so Register New Customer returns immediately
-    void prisma.activityLog
-      .create({
-        data: {
-          entityId: c.id,
-          entityType: 'customer',
-          action: 'create',
-          details: JSON.stringify({
-            name: c.name,
-            phone: c.phone,
-            memberId: c.memberId,
-            tier: c.tier,
-            creditBalance: c.creditBalance,
-            brand: c.brand,
-            sourceSystem: c.sourceSystem,
-          }),
-          userId: data.actorId || null,
-          userName: data.actorName || null,
-        },
-      })
-      .then(() => {
-        console.log(`[ActivityLog] Created customer ${c.id} (${c.name}) by ${data.actorName || 'Unknown'}`);
-      })
-      .catch((err: any) => {
-        console.error("Failed to write ActivityLog on customer create:", err?.message);
-      });
-
     const sanitizedCreated = primeCustomerCache(c) || sanitizeCustomerRecord(c);
-    await publishOrderEvent({
-      type: 'customer.updated',
-      customerId: c.id,
-      customer: c,
-      updatedAt: c.updatedAt || new Date(),
-      action: 'customer_create',
-      actorId: data.actorId,
-      actorName: data.actorName,
+    const createdSnapshot = c;
+    const actorIdSnap = data.actorId || null;
+    const actorNameSnap = data.actorName || null;
+
+    // Offload ActivityLog and realtime broadcast to post-response execution so Save returns immediately
+    schedulePostCommitTask(async () => {
+      try {
+        await prisma.activityLog.create({
+          data: {
+            entityId: createdSnapshot.id,
+            entityType: 'customer',
+            action: 'create',
+            details: JSON.stringify({
+              name: createdSnapshot.name,
+              phone: createdSnapshot.phone,
+              memberId: createdSnapshot.memberId,
+              tier: createdSnapshot.tier,
+              creditBalance: createdSnapshot.creditBalance,
+              brand: createdSnapshot.brand,
+              sourceSystem: createdSnapshot.sourceSystem,
+            }),
+            userId: actorIdSnap,
+            userName: actorNameSnap,
+          },
+        });
+        console.log(`[ActivityLog] Created customer ${createdSnapshot.id} (${createdSnapshot.name}) by ${actorNameSnap || 'Unknown'}`);
+      } catch (err: any) {
+        console.error("Failed to write ActivityLog on customer create:", err?.message);
+      }
+
+      try {
+        await publishOrderEvent({
+          type: 'customer.updated',
+          customerId: createdSnapshot.id,
+          customer: createdSnapshot,
+          updatedAt: createdSnapshot.updatedAt || new Date(),
+          action: 'customer_create',
+          actorId: actorIdSnap || undefined,
+          actorName: actorNameSnap || undefined,
+        });
+      } catch (pubErr: any) {
+        console.warn("Failed to publish customer.updated event:", pubErr?.message);
+      }
     });
     return { success: true, customer: sanitizedCreated };
   } catch (err: any) {

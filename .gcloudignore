@@ -1,0 +1,21 @@
+.git/
+.gitignore
+node_modules/
+.next/
+.next*/
+.next */
+.next_old*/
+android/
+android-billing/
+android-test/
+backup_data/
+tests/
+playwright-report/
+test-results/
+*.apk
+*.zip
+*.sql
+.env
+.env.*
+!.env.production
+npm-debug.log

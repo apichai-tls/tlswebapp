@@ -5584,9 +5584,12 @@ function AdminPageContent() {
           setIsPaymentEvent(false);
           setShowReceipt(true);
         } else if (options?.openGatewayOnCreate) {
-          setEditingJobId(job.id);
-          originalJobRef.current = JSON.parse(JSON.stringify(job));
-          setOnlinePaymentJob(job);
+          const latestSavedJob = jobStore.getSnapshot().find(j => j.id === targetEditingJobId);
+          if (latestSavedJob) {
+            setEditingJobId(latestSavedJob.id);
+            originalJobRef.current = JSON.parse(JSON.stringify(latestSavedJob));
+            setOnlinePaymentJob(latestSavedJob);
+          }
         } else {
           resetDialogForm();
         }

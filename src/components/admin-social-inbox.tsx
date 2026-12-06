@@ -3126,18 +3126,47 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     }
   };
 
-  // Link Conversation to CRM Customer
+  // Link Conversation to CRM Customer (optimistic single-row patch — instant UI update)
   const handleLinkCustomer = async (customer: any) => {
     if (!activeConversation) return;
+    const prevConv = activeConversation;
+    const targetConvId = activeConversation.id;
+
+    // 1. Immediately update UI optimistically so Customer 360° reflects the link in 0ms
+    setIsLinkCustomerOpen(false);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === targetConvId
+          ? {
+              ...c,
+              customerId: customer.id,
+              customerName: customer.name || c.customerName,
+              customerMemberId: customer.memberId ?? c.customerMemberId,
+              customerWalletBalance: customer.creditBalance ?? c.customerWalletBalance,
+              contactPhone: c.contactPhone || customer.phone || c.contactPhone,
+            }
+          : c
+      )
+    );
+
     const res = await updateSocialConversationAction({
-      conversationId: activeConversation.id,
+      conversationId: targetConvId,
       customerId: customer.id,
     });
-    if (res.success && res.conversations) {
-      setConversations(res.conversations);
-      setIsLinkCustomerOpen(false);
+    if (res.success) {
+      if (res.conversation) {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === targetConvId ? res.conversation! : c))
+        );
+      } else if (res.conversations) {
+        setConversations(res.conversations);
+      }
       toast.success(`Linked conversation to CRM customer: ${customer.name}`);
     } else {
+      // Roll back optimistic patch if server rejected
+      setConversations((prev) =>
+        prev.map((c) => (c.id === targetConvId ? prevConv : c))
+      );
       toast.error(res.error || 'Failed to link customer');
     }
   };
@@ -3145,14 +3174,32 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   // Toggle Conversation Status (Open vs Resolved)
   const handleToggleResolved = async () => {
     if (!activeConversation) return;
+    const prevConv = activeConversation;
+    const targetConvId = activeConversation.id;
     const nextStatus = activeConversation.status === 'resolved' ? 'open' : 'resolved';
+
+    setConversations((prev) =>
+      prev.map((c) => (c.id === targetConvId ? { ...c, status: nextStatus } : c))
+    );
+
     const res = await updateSocialConversationAction({
-      conversationId: activeConversation.id,
+      conversationId: targetConvId,
       status: nextStatus,
     });
-    if (res.success && res.conversations) {
-      setConversations(res.conversations);
+    if (res.success) {
+      if (res.conversation) {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === targetConvId ? res.conversation! : c))
+        );
+      } else if (res.conversations) {
+        setConversations(res.conversations);
+      }
       toast.success(`Marked conversation as ${nextStatus.toUpperCase()}`);
+    } else {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === targetConvId ? prevConv : c))
+      );
+      toast.error(res.error || 'Failed to update status');
     }
   };
 
