@@ -168,6 +168,7 @@ async function markJobAsPaidInDb(params: {
   });
 
   try {
+    invalidateDbCache('jobs');
     await publishOrderEvent({
       type: 'job.updated',
       job: updated,
@@ -381,7 +382,8 @@ export async function createJobOnlinePaymentAction(
  * Check if the Job has been marked as paid (either by webhook, payment link check, or charge poll)
  */
 export async function checkJobOnlinePaymentStatusAction(
-  jobId: string
+  jobId: string,
+  options?: { background?: boolean }
 ): Promise<CheckPaymentStatusResult> {
   try {
     const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
@@ -446,36 +448,39 @@ export async function checkJobOnlinePaymentStatusAction(
       }
     }
 
-    const chargesRes = await getBeamChargesByReference(job.id);
-    if (chargesRes.success && chargesRes.data && chargesRes.data.length > 0) {
-      const successfulCharge = chargesRes.data.find((c: any) => {
-        const isSuccess = c.status === 'SUCCEEDED' || c.status === 'SUCCESS' || c.status === 'CAPTURED';
-        if (!isSuccess) return false;
-        const cId = c.chargeId || c.id;
-        const sId = c.sourceId;
-        if (cId && ignoredIds.has(cId)) return false;
-        if (sId && ignoredIds.has(sId)) return false;
-        return true;
-      });
-
-      if (successfulCharge) {
-        const paidAmount = successfulCharge.amount ? successfulCharge.amount / 100 : (job.totalAmount || 0);
-        const methodType = successfulCharge.paymentMethod?.paymentMethodType || 'BEAM';
-        const updated = await markJobAsPaidInDb({
-          job,
-          paidAmount,
-          paymentMethodCode: methodType === 'CARD' ? 'card' : 'transfer',
-          channelName: `Beam (${methodType})`,
-          chargeId: successfulCharge.chargeId || successfulCharge.id,
+    // Only scan full /api/v1/charges list when there is no specific Beam payment link or KBank session (and not in background poll)
+    if (!options?.background && !adminNotesObj.lastBeamPaymentLink?.id && !adminNotesObj.lastKbankPaymentSession?.orderId) {
+      const chargesRes = await getBeamChargesByReference(job.id);
+      if (chargesRes.success && chargesRes.data && chargesRes.data.length > 0) {
+        const successfulCharge = chargesRes.data.find((c: any) => {
+          const isSuccess = c.status === 'SUCCEEDED' || c.status === 'SUCCESS' || c.status === 'CAPTURED';
+          if (!isSuccess) return false;
+          const cId = c.chargeId || c.id;
+          const sId = c.sourceId;
+          if (cId && ignoredIds.has(cId)) return false;
+          if (sId && ignoredIds.has(sId)) return false;
+          return true;
         });
 
-        return {
-          success: true,
-          isPaid: Boolean(updated.isShopPaid),
-          paidAmount,
-          paymentChannel: updated.paymentChannel || 'Beam Checkout',
-          paidAt: new Date().toISOString(),
-        };
+        if (successfulCharge) {
+          const paidAmount = successfulCharge.amount ? successfulCharge.amount / 100 : (job.totalAmount || 0);
+          const methodType = successfulCharge.paymentMethod?.paymentMethodType || 'BEAM';
+          const updated = await markJobAsPaidInDb({
+            job,
+            paidAmount,
+            paymentMethodCode: methodType === 'CARD' ? 'card' : 'transfer',
+            channelName: `Beam (${methodType})`,
+            chargeId: successfulCharge.chargeId || successfulCharge.id,
+          });
+
+          return {
+            success: true,
+            isPaid: Boolean(updated.isShopPaid),
+            paidAmount,
+            paymentChannel: updated.paymentChannel || 'Beam Checkout',
+            paidAt: new Date().toISOString(),
+          };
+        }
       }
     }
 
@@ -664,6 +669,26 @@ export async function createJobKBankPaymentAction(
               isAlreadyPaid: true,
               error: 'ออเดอร์นี้ลูกค้าชำระเงินผ่าน KBank เรียบร้อยแล้ว',
             };
+          }
+        }
+        if (existingSession.pendingCardChargeId) {
+          const cardCheck = await inquireKBankCardCharge(existingSession.pendingCardChargeId);
+          if (cardCheck.success && cardCheck.isPaid) {
+            const updated = await markJobAsPaidInDb({
+              job,
+              paidAmount: cardCheck.amount || amount,
+              paymentMethodCode: 'card',
+              channelName: 'KBank Gateway',
+              chargeId: cardCheck.chargeId || existingSession.pendingCardChargeId,
+            });
+            if (updated.isShopPaid) {
+              return {
+                success: false,
+                provider: 'kbank',
+                isAlreadyPaid: true,
+                error: 'ออเดอร์นี้ลูกค้าชำระเงินผ่านบัตร KBank เรียบร้อยแล้ว',
+              };
+            }
           }
         }
         if (statusCheck.success && statusCheck.transactionState !== 'transaction_cancelled') {
@@ -993,6 +1018,13 @@ export async function checkTopUpPaymentStatusAction(
 
       try {
         invalidateDbCache();
+        await publishOrderEvent({
+          type: 'customer.updated',
+          customerId: pendingIntent.memberId,
+          updatedAt: new Date(),
+          action: 'beam_topup_poller',
+          actorName: 'Beam Poller',
+        });
       } catch {}
     }
 

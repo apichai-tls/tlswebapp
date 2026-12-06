@@ -116,6 +116,7 @@ const OnlinePaymentDialog = dynamic(() => import("@/components/online-payment-di
 import { MultiImageUploader, type MultiImageUploaderRef } from "@/components/ui/multi-image-uploader";
 import { addJobLogAction, unlockPaidJobAction, getCustomerCouponsAction, getCustomerJobsAction, splitJobDeliveryAction, getPromotionCampaignsAction, getPettyCashPendingApprovalCountAction } from "@/actions/db";
 import { createTaxInvoiceTaskForJobAction } from "@/actions/tasks";
+import { checkJobOnlinePaymentStatusAction } from "@/actions/online-payment";
 import { useRiders } from "@/lib/use-riders";
 import {
   Plus,
@@ -3470,14 +3471,77 @@ function AdminPageContent() {
       } catch {}
     };
 
-    const initialTimer = setTimeout(pollWiseForDialogJob, 3000);
-    const interval = setInterval(pollWiseForDialogJob, 15000);
+    const initialTimer = setTimeout(pollWiseForDialogJob, 1500);
+    const interval = setInterval(pollWiseForDialogJob, 5000);
     return () => {
       cancelled = true;
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
   }, [dialogOpen, editingJobId, isPaidJob, isCancelledJob, dialogTotal, paymentChannel, wisePaymentJob]);
+
+  // Auto-poll Beam & KBank Gateway API while Edit Order Dialog is open (even if QR popup is closed)
+  const hasActiveGatewaySession = useMemo(() => {
+    const rawNotes = (activeJob as any)?.adminNotesJson;
+    if (!rawNotes) return false;
+    try {
+      const parsed = JSON.parse(rawNotes);
+      return Boolean(
+        parsed?.lastBeamPaymentLink?.id ||
+          parsed?.lastKbankPaymentSession?.orderId ||
+          parsed?.lastKbankPaymentSession?.pendingCardChargeId
+      );
+    } catch {
+      return false;
+    }
+  }, [activeJob?.id, (activeJob as any)?.adminNotesJson]);
+
+  useEffect(() => {
+    if (!dialogOpen || !editingJobId || isPaidJob || isCancelledJob) return;
+    if (dialogTotal <= 0 || onlinePaymentJob) return; // OnlinePaymentDialog already polls every 3s while open
+
+    const chLower = (paymentChannel || "").toLowerCase();
+    const hasGatewayChannel =
+      chLower.includes("beam") ||
+      chLower.includes("gateway") ||
+      chLower.includes("kbank") ||
+      chLower.includes("k-payment") ||
+      chLower.includes("kasikorn");
+
+    if (!hasGatewayChannel && !hasActiveGatewaySession) return;
+
+    let cancelled = false;
+    const pollGatewayForDialogJob = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await checkJobOnlinePaymentStatusAction(editingJobId, { background: true });
+        if (cancelled || !res.success || !res.isPaid) return;
+
+        toast.success(`🎉 ยืนยันการชำระเงิน ${res.paymentChannel || "Gateway"} สำเร็จ!`);
+        setPaymentMethod("paid");
+        setShopPaymentMethod("paid");
+        if (res.paymentChannel) setPaymentChannel(res.paymentChannel);
+        const fetched = await api.fetchAndApplyJob(editingJobId).catch(() => null);
+        if (fetched && originalJobRef.current && originalJobRef.current.id === editingJobId) {
+          originalJobRef.current = JSON.parse(JSON.stringify(fetched));
+        }
+        jobStore.notify();
+        await refreshDb();
+        setIsDraftPreview(false);
+        setIsPaymentEvent(true);
+        setShowReceipt(true);
+      } catch {}
+    };
+
+    const initialTimer = setTimeout(pollGatewayForDialogJob, 1500);
+    const interval = setInterval(pollGatewayForDialogJob, 5000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [dialogOpen, editingJobId, isPaidJob, isCancelledJob, dialogTotal, paymentChannel, hasActiveGatewaySession, onlinePaymentJob]);
 
   const handleEditFullJob = (job: Job) => {
     setSaveError(null);
@@ -4114,7 +4178,7 @@ function AdminPageContent() {
   };
 
 
-  async function handleCreate(isPayment: boolean = false, options?: { confirmProformaOnSave?: boolean }) {
+  async function handleCreate(isPayment: boolean = false, options?: { confirmProformaOnSave?: boolean; openGatewayOnCreate?: boolean }) {
     if (isSubmittingLockRef.current) {
       console.warn("handleCreate blocked: submit is already in progress");
       return;
@@ -5517,6 +5581,10 @@ function AdminPageContent() {
           setIsDraftPreview(true);
           setIsPaymentEvent(false);
           setShowReceipt(true);
+        } else if (options?.openGatewayOnCreate) {
+          setEditingJobId(job.id);
+          originalJobRef.current = JSON.parse(JSON.stringify(job));
+          setOnlinePaymentJob(job);
         } else {
           resetDialogForm();
         }
@@ -5886,6 +5954,10 @@ function AdminPageContent() {
           if (appliedPromo && savedJobId) {
             handleRedeemPromo(appliedPromo.code, savedJobId, calculatedTotal + promoDiscountAmount, promoDiscountAmount);
           }
+        } else if (options?.openGatewayOnCreate) {
+          setEditingJobId(job.id);
+          originalJobRef.current = JSON.parse(JSON.stringify(job));
+          setOnlinePaymentJob(job);
         } else {
           resetDialogForm();
         }
@@ -6301,7 +6373,16 @@ function AdminPageContent() {
   };
 
   const handleOpenBeamPaymentFromDialog = async () => {
-    if (!editingJobId || isStartingBeamPayment) return;
+    if (isStartingBeamPayment) return;
+    if (!editingJobId) {
+      setIsStartingBeamPayment(true);
+      try {
+        await handleCreate(false, { openGatewayOnCreate: true });
+      } finally {
+        setIsStartingBeamPayment(false);
+      }
+      return;
+    }
     setIsStartingBeamPayment(true);
     try {
       const current = jobs.find((j) => j.id === editingJobId) || activeJob;
@@ -11751,7 +11832,7 @@ function AdminPageContent() {
                                     </div>
                                   </div>
                                 )}
-                                {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam") || paymentChannel?.toLowerCase().includes("kbank")) && (
+                                {!isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam") || paymentChannel?.toLowerCase().includes("kbank")) && (
                                   <button
                                     type="button"
                                     disabled={isStartingBeamPayment}

@@ -160,6 +160,66 @@ async function fulfillKBankJobPaymentInDb(params: {
   return updated;
 }
 
+export async function GET(req: Request) {
+  try {
+    const url = new URL(req.url);
+    const chargeId = (
+      url.searchParams.get('objectId') ||
+      url.searchParams.get('chargeId') ||
+      url.searchParams.get('id') ||
+      ''
+    ).trim();
+    const queryJobId = (url.searchParams.get('jobId') || '').trim();
+
+    if (!chargeId) {
+      if (queryJobId) {
+        return NextResponse.redirect(new URL(`/pay/kbank/${encodeURIComponent(queryJobId)}`, req.url), 303);
+      }
+      return NextResponse.json({ ok: true, service: 'kbank-webhook' });
+    }
+
+    const cardStatus = await inquireKBankCardCharge(chargeId);
+    let job = queryJobId ? await prisma.job.findUnique({ where: { id: queryJobId } }) : null;
+    if (!job) {
+      job = await prisma.job.findFirst({
+        where: { adminNotesJson: { contains: chargeId } },
+      });
+    }
+
+    if (job && cardStatus.success && cardStatus.isPaid) {
+      await fulfillKBankJobPaymentInDb({
+        job,
+        paidAmount: cardStatus.amount || Number(job.totalAmount) || 0,
+        paymentMethodCode: 'card',
+        channelName: 'KBank Gateway',
+        chargeId: cardStatus.chargeId || chargeId,
+      });
+      return NextResponse.redirect(
+        new URL(`/pay/kbank/${encodeURIComponent(job.id)}?status=paid`, req.url),
+        303
+      );
+    }
+
+    if (job) {
+      const errMsg = encodeURIComponent(cardStatus.failureMessage || cardStatus.error || 'Card authorization was not completed');
+      return NextResponse.redirect(
+        new URL(`/pay/kbank/${encodeURIComponent(job.id)}?error=${errMsg}`, req.url),
+        303
+      );
+    }
+
+    return NextResponse.json({
+      received: true,
+      isPaid: Boolean(cardStatus.isPaid),
+      chargeId,
+      transactionState: cardStatus.transactionState,
+    });
+  } catch (err: any) {
+    console.error('[KBank 3DS Return GET] Error:', err);
+    return NextResponse.json({ error: err?.message || 'Internal Server Error' }, { status: 500 });
+  }
+}
+
 export async function POST(req: Request) {
   try {
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
@@ -177,7 +237,40 @@ export async function POST(req: Request) {
       const formData = await req.formData();
       const token = String(formData.get('token') || '').trim();
       const qrChargeId = String(formData.get('chargeId') || '').trim();
+      const returnObjectId = String(formData.get('objectId') || '').trim();
       const jobId = String(formData.get('jobId') || queryJobId || '').trim();
+
+      // 1-RETURN: KBank 3DS Browser Return POST (`objectId=chrg_...`)
+      if (returnObjectId && !token && !qrChargeId) {
+        const cardStatus = await inquireKBankCardCharge(returnObjectId);
+        let targetJob = jobId ? await prisma.job.findUnique({ where: { id: jobId } }) : null;
+        if (!targetJob) {
+          targetJob = await prisma.job.findFirst({
+            where: { adminNotesJson: { contains: returnObjectId } },
+          });
+        }
+        if (targetJob && cardStatus.success && cardStatus.isPaid) {
+          await fulfillKBankJobPaymentInDb({
+            job: targetJob,
+            paidAmount: cardStatus.amount || Number(targetJob.totalAmount) || 0,
+            paymentMethodCode: 'card',
+            channelName: 'KBank Gateway',
+            chargeId: cardStatus.chargeId || returnObjectId,
+          });
+          return NextResponse.redirect(
+            new URL(`/pay/kbank/${encodeURIComponent(targetJob.id)}?status=paid`, req.url),
+            303
+          );
+        }
+        if (targetJob) {
+          const errMsg = encodeURIComponent(cardStatus.failureMessage || cardStatus.error || 'Card authorization failed');
+          return NextResponse.redirect(
+            new URL(`/pay/kbank/${encodeURIComponent(targetJob.id)}?error=${errMsg}`, req.url),
+            303
+          );
+        }
+        return NextResponse.json({ received: true, objectId: returnObjectId, isPaid: Boolean(cardStatus.isPaid) });
+      }
 
       if (!jobId) {
         return NextResponse.json({ error: 'Missing jobId' }, { status: 400 });

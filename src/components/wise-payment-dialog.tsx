@@ -273,7 +273,7 @@ export function WisePaymentDialog({
     pollTimerRef.current = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       checkWiseFnRef.current(false);
-    }, 10000);
+    }, 4000);
 
     return () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);

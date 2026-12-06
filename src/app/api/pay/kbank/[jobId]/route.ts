@@ -137,6 +137,7 @@ export async function GET(
     const { jobId } = await context.params;
     const url = new URL(req.url);
     const forceNewQr = url.searchParams.get('refreshQr') === '1';
+    const isInitialLoad = url.searchParams.get('initial') === '1';
 
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) {
@@ -176,10 +177,26 @@ export async function GET(
     const kbankCfg = getKBankConfig();
     let session = adminNotesObj.lastKbankPaymentSession;
 
-    // 1. Check if an existing QR or Card charge has completed
-    if (session?.orderId && !forceNewQr) {
-      const qrStatus = await inquireKBankQrStatus(session.orderId);
-      if (qrStatus.success && qrStatus.isPaid) {
+    const ageSec = session?.createdAt
+      ? (Date.now() - new Date(session.createdAt).getTime()) / 1000
+      : 9999;
+
+    const hasReusableQr = Boolean(
+      !forceNewQr &&
+      session?.orderId &&
+      session?.qrCodeDataUri &&
+      ageSec < 540 &&
+      Math.abs((Number(session?.amount) || 0) - amountToPay) <= 0.01
+    );
+
+    // 1. Check if an existing QR or Card charge has completed (skip blocking inquiry on initial load when QR is already fresh)
+    if (!isInitialLoad || !hasReusableQr) {
+      const [qrStatus, cardStatus] = await Promise.all([
+        session?.orderId && !forceNewQr ? inquireKBankQrStatus(session.orderId) : Promise.resolve(null),
+        session?.pendingCardChargeId ? inquireKBankCardCharge(session.pendingCardChargeId) : Promise.resolve(null),
+      ]);
+
+      if (qrStatus?.success && qrStatus.isPaid) {
         await markPaidFromPublicPoll({
           job,
           paidAmount: qrStatus.amount || amountToPay || jobTotal,
@@ -196,11 +213,8 @@ export async function GET(
           paymentChannel: 'KBank Gateway (Thai QR)',
         });
       }
-    }
 
-    if (session?.pendingCardChargeId) {
-      const cardStatus = await inquireKBankCardCharge(session.pendingCardChargeId);
-      if (cardStatus.success && cardStatus.isPaid) {
+      if (cardStatus?.success && cardStatus.isPaid) {
         await markPaidFromPublicPoll({
           job,
           paidAmount: cardStatus.amount || amountToPay || jobTotal,
@@ -220,17 +234,7 @@ export async function GET(
     }
 
     // 2. Ensure a fresh KBank QR session exists if missing, expired, or refresh requested
-    const ageSec = session?.createdAt
-      ? (Date.now() - new Date(session.createdAt).getTime()) / 1000
-      : 9999;
-
-    if (
-      forceNewQr ||
-      !session?.orderId ||
-      !session?.qrCodeDataUri ||
-      ageSec >= 540 ||
-      Math.abs((Number(session?.amount) || 0) - amountToPay) > 0.01
-    ) {
+    if (!hasReusableQr) {
       if (amountToPay > 0) {
         const created = await createKBankQrPaymentSession({
           referenceId: job.id,

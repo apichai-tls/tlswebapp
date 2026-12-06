@@ -451,6 +451,7 @@ export async function POST(req: Request) {
     const updatedJob = txResult.updatedJob
 
     try {
+      invalidateDbCache('jobs')
       await publishOrderEvent({
         type: 'job.updated',
         job: updatedJob,

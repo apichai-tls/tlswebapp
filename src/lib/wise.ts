@@ -136,7 +136,7 @@ interface WiseApiCacheState {
   consecutive429Count: number;
 }
 
-const ACTIVITIES_CACHE_TTL_MS = 20_000; // 20s shared server cache across all clients/tabs
+const ACTIVITIES_CACHE_TTL_MS = 5_000; // 5s shared server cache across all clients/tabs (fast sync + deduplication)
 const ACTIVITIES_FORCE_MIN_INTERVAL_MS = 6_000; // 6s floor even on manual clicks
 const TRANSFER_DETAIL_TTL_MS = 24 * 60 * 60 * 1000; // 24h cache for immutable transfer details
 const TRANSFER_DETAIL_MISS_TTL_MS = 5 * 60 * 1000; // 5m cache for missing/non-429 detail lookups

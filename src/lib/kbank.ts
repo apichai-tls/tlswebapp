@@ -109,6 +109,7 @@ export async function createKBankQrPaymentSession(params: {
         reference_order: cleanRef,
       }),
       cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
     });
 
     const orderData = await orderRes.json().catch(() => ({}));
@@ -142,6 +143,7 @@ export async function createKBankQrPaymentSession(params: {
         metadata: [],
       }),
       cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
     });
 
     const qrData = await qrRes.json().catch(() => ({}));
@@ -211,6 +213,7 @@ export async function inquireKBankQrStatus(orderId: string): Promise<KBankTransa
         'x-api-key': secretKey,
       },
       cache: 'no-store',
+      signal: AbortSignal.timeout(6000),
     });
 
     const data = await res.json().catch(() => ({}));
@@ -350,6 +353,7 @@ export async function inquireKBankCardCharge(chargeId: string): Promise<KBankTra
         'x-api-key': secretKey,
       },
       cache: 'no-store',
+      signal: AbortSignal.timeout(6000),
     });
 
     if (res.status === 417) {

@@ -183,6 +183,49 @@ export function AdminAllJobsTopUpTab({
     };
   }, [loadTopUps]);
 
+  // Live background sync for pending Beam Top-Ups (every 12s while visible)
+  const itemsRef = useRef<AllJobsTopUpItem[]>([]);
+  itemsRef.current = items;
+  const autoSyncTopUpInFlightRef = useRef(false);
+
+  useEffect(() => {
+    const syncPendingBeamInBackground = async () => {
+      if (autoSyncTopUpInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const now = Date.now();
+      const maxAgeMs = 24 * 60 * 60 * 1000;
+      const pendingBeam = itemsRef.current.filter((it) => {
+        if (it.status !== "PENDING" || !it.isBeam || !it.paymentLinkId) return false;
+        const created = it.createdAt ? new Date(it.createdAt).getTime() : 0;
+        return now - created <= maxAgeMs;
+      });
+      if (pendingBeam.length === 0) return;
+
+      autoSyncTopUpInFlightRef.current = true;
+      try {
+        let paidCount = 0;
+        for (const it of pendingBeam.slice(0, 5)) {
+          if (!it.paymentLinkId) continue;
+          const res = await checkTopUpPaymentStatusAction(it.paymentLinkId).catch(() => null);
+          if (res?.success && res.isPaid) {
+            paidCount += 1;
+          }
+        }
+        if (paidCount > 0) {
+          toast.success(`🎉 Beam Top-Up Synced: ${paidCount} รายการเติมเงินสำเร็จแล้ว!`);
+          await loadTopUps(true);
+        }
+      } finally {
+        autoSyncTopUpInFlightRef.current = false;
+      }
+    };
+
+    const timer = setInterval(() => {
+      void syncPendingBeamInBackground();
+    }, 8_000);
+    return () => clearInterval(timer);
+  }, [loadTopUps]);
+
   const branchNameMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of shopLocations) {

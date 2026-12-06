@@ -202,6 +202,7 @@ export async function getBeamChargesByReference(referenceId: string): Promise<Be
         'Authorization': authHeader,
         'Content-Type': 'application/json',
       },
+      cache: 'no-store',
     });
 
     if (!response.ok) {
@@ -240,6 +241,7 @@ export async function getBeamPaymentLink(paymentLinkId: string): Promise<BeamApi
         'Content-Type': 'application/json',
       },
       cache: 'no-store',
+      signal: AbortSignal.timeout(6000),
     });
 
     if (!response.ok) {

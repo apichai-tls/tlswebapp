@@ -68,7 +68,9 @@ export function AutoReceiptWorker() {
 
       const currentUser = userRef.current;
       if (!currentUser || currentUser.role === "rider") return;
-      if (!tryClaimWorkerLeadership(tabIdRef.current)) return;
+      const isLeader = tryClaimWorkerLeadership(tabIdRef.current);
+      const isFocused = typeof document.hasFocus === "function" ? document.hasFocus() : false;
+      if (!isLeader && !isFocused) return;
 
       const isBranchRestricted = Boolean(
         currentUser.role !== "admin" &&
@@ -88,38 +90,63 @@ export function AutoReceiptWorker() {
       const MAX_JOB_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours window for proforma & active pollers
       const MAX_RECEIPT_JOB_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days window for paid jobs (covers multi-day/weekend Beam & Wise payments)
 
-      // 0. Auto-check and synchronize unpaid Beam / Gateway jobs in the background (within 2h window)
-      const unpaidBeamJob = jobs.find((job) => {
-        if (!job.id || job.id === "DRAFT" || job.isPaid || job.isShopPaid) return false;
-        if (['cancel', 'return', 'completed'].includes(job.status)) return false;
-        if (isBranchRestricted && shopLocations.length > 0) {
-          const allowedIds = getUserAssignedBranchIds(currentUser, shopLocations);
-          if (!job.branchId || !allowedIds.includes(job.branchId)) return false;
-        }
-        if ((false as boolean) && isBranchRestricted && userArea) {
-          const jobShop = shopLocations.find((s) => s.id === job.branchId);
-          if (!jobShop || (jobShop.area || "").toUpperCase() !== userArea) return false;
-        }
-        const channel = (job.paymentChannel || "").toLowerCase();
-        if (!channel.includes("beam") && !channel.includes("gateway")) return false;
-        const jobUpdatedTime = job.updatedAt ? new Date(job.updatedAt).getTime() : 0;
-        if (now - jobUpdatedTime > MAX_JOB_AGE_MS) return false;
-        const lastCheck = lastBeamCheckMap.current.get(job.id) || 0;
-        return (now - lastCheck) > 12000; // at most once every 12s per job
-      });
+      const MAX_GATEWAY_JOB_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours window for pending Beam / KBank links
 
-      if (unpaidBeamJob) {
-        lastBeamCheckMap.current.set(unpaidBeamJob.id, now);
-        checkJobOnlinePaymentStatusAction(unpaidBeamJob.id).then(async (res) => {
-          if (res.success && res.isPaid) {
-            console.log(`[AutoReceiptWorker] ✔ Detected online payment for Job #${unpaidBeamJob.id} via background poller`);
-            const { api } = await import("@/lib/api");
-            await api.fetchAndApplyJob(unpaidBeamJob.id);
-            jobStore.notify();
+      // 0. Auto-check and synchronize unpaid Beam / KBank / Gateway jobs in the background
+      const unpaidGatewayJobs = jobs
+        .filter((job) => {
+          if (!job.id || job.id === "DRAFT" || job.isPaid || job.isShopPaid) return false;
+          if (['cancel', 'return'].includes(job.status)) return false;
+          if (isBranchRestricted && shopLocations.length > 0) {
+            const allowedIds = getUserAssignedBranchIds(currentUser, shopLocations);
+            if (!job.branchId || !allowedIds.includes(job.branchId)) return false;
           }
-        }).catch((err) => {
-          console.warn(`[AutoReceiptWorker] Background check failed for Job #${unpaidBeamJob.id}:`, err);
-        });
+          const channel = (job.paymentChannel || "").toLowerCase();
+          const hasGatewayChannel =
+            channel.includes("beam") ||
+            channel.includes("gateway") ||
+            channel.includes("kbank") ||
+            channel.includes("k-payment") ||
+            channel.includes("kasikorn");
+
+          let hasGatewaySession = false;
+          if (!hasGatewayChannel && job.adminNotesJson) {
+            try {
+              const notes = JSON.parse(job.adminNotesJson);
+              hasGatewaySession = Boolean(
+                notes?.lastBeamPaymentLink?.id ||
+                  notes?.lastKbankPaymentSession?.orderId ||
+                  notes?.lastKbankPaymentSession?.pendingCardChargeId
+              );
+            } catch {}
+          }
+
+          if (!hasGatewayChannel && !hasGatewaySession) return false;
+          const jobUpdatedTime = job.updatedAt ? new Date(job.updatedAt).getTime() : 0;
+          if (now - jobUpdatedTime > MAX_GATEWAY_JOB_AGE_MS) return false;
+          const lastCheck = lastBeamCheckMap.current.get(job.id) || 0;
+          return (now - lastCheck) > 6000; // at most once every 6s per job
+        })
+        .slice(0, 1);
+
+      if (unpaidGatewayJobs.length > 0) {
+        const gwJob = unpaidGatewayJobs[0];
+        lastBeamCheckMap.current.set(gwJob.id, now);
+        checkJobOnlinePaymentStatusAction(gwJob.id, { background: true })
+          .then(async (res) => {
+            if (res.success && res.isPaid) {
+              console.log(`[AutoReceiptWorker] ✔ Detected online payment for Job #${gwJob.id} via background poller`);
+              const { api } = await import("@/lib/api");
+              await api.fetchAndApplyJob(gwJob.id);
+              jobStore.notify();
+              toast.success(
+                `🎉 ${res.paymentChannel || "Gateway"} Synced: Order #${gwJob.billNo || gwJob.id} marked as PAID!`
+              );
+            }
+          })
+          .catch((err) => {
+            console.warn(`[AutoReceiptWorker] Background check failed for Job #${gwJob.id}:`, err);
+          });
       }
 
       // 0B. Auto-check and synchronize unpaid Wise jobs in the background (even when Wise dialog is closed)
@@ -131,7 +158,7 @@ export function AutoReceiptWorker() {
         const jobUpdatedTime = job.updatedAt ? new Date(job.updatedAt).getTime() : 0;
         if (now - jobUpdatedTime > 24 * 60 * 60 * 1000) return false;
         const lastCheck = lastBeamCheckMap.current.get(`wise_${job.id}`) || 0;
-        return (now - lastCheck) > 30000; // check every 30s per active Wise job (server cache deduplicates across tabs)
+        return (now - lastCheck) > 8000; // check every 8s per active Wise job (5s server cache deduplicates across tabs)
       });
 
       const hasAnyRecentUnpaidOrder = jobs.some((job) => {
@@ -162,8 +189,8 @@ export function AutoReceiptWorker() {
         }).catch((err) => {
           console.warn(`[AutoReceiptWorker] Wise background check failed for Job #${unpaidWiseJob.id}:`, err);
         });
-      } else if (hasAnyRecentUnpaidOrder && now - lastWiseBatchSyncRef.current > 120000) {
-        // Run batch Wise sync at most every 120s when recent unpaid orders exist
+      } else if (hasAnyRecentUnpaidOrder && now - lastWiseBatchSyncRef.current > 15000) {
+        // Run batch Wise sync every 15s when recent unpaid orders exist
         lastWiseBatchSyncRef.current = now;
         syncAllPendingWiseJobsAction().then(async (res) => {
           if (res.success && res.paidJobs && res.paidJobs.length > 0) {
@@ -182,6 +209,7 @@ export function AutoReceiptWorker() {
       }
 
       // 1. Find newly paid jobs (specifically from Beam or recent cashier checkout) missing receipt image
+      if (!isLeader) return;
       const pendingPaidJob = jobs.find((job) => {
         if (!job.id || job.id === "DRAFT") return false;
         if (processingRef.current.has(job.id)) return false;
@@ -596,8 +624,8 @@ export function AutoReceiptWorker() {
       }
     };
 
-    // Run queue check every 8 seconds (lightweight, non-intrusive)
-    const interval = setInterval(processQueue, 8000);
+    // Run queue check every 5 seconds (lightweight, non-intrusive)
+    const interval = setInterval(processQueue, 5000);
 
     // Initial check after 3 seconds to let initial render settle
     const initialTimer = setTimeout(processQueue, 3000);

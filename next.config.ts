@@ -1,4 +1,10 @@
 import type { NextConfig } from "next";
+import os from "os";
+
+const localLanIps = Object.values(os.networkInterfaces())
+  .flat()
+  .filter((net): net is os.NetworkInterfaceInfo => Boolean(net && net.family === "IPv4" && !net.internal))
+  .map((net) => net.address);
 
 const securityHeaders = [
   {
@@ -28,6 +34,12 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  allowedDevOrigins: [
+    "localhost",
+    "127.0.0.1",
+    "*.local",
+    ...localLanIps,
+  ],
   output: "standalone",
   distDir: process.env.NEXT_DIST_DIR || ".next",
   poweredByHeader: false,

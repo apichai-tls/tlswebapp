@@ -44,30 +44,45 @@ export default function KBankHostedCheckoutPage() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<"qr" | "card">("qr");
   const [isChecking, setIsChecking] = useState(false);
+  const [cardScriptReady, setCardScriptReady] = useState(false);
+  const [cardScriptError, setCardScriptError] = useState<string | null>(null);
   const cardFormContainerRef = useRef<HTMLFormElement | null>(null);
+  const fetchInFlightRef = useRef(false);
 
   const fetchSession = useCallback(
-    async (refreshQr = false) => {
+    async (refreshQr = false, isInitial = false) => {
       if (!jobId) return;
+      if (fetchInFlightRef.current && !refreshQr) return;
+      fetchInFlightRef.current = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
       try {
         if (refreshQr) setIsChecking(true);
+        const query = refreshQr ? "?refreshQr=1" : isInitial ? "?initial=1" : "";
         const res = await fetch(
-          `/api/pay/kbank/${encodeURIComponent(jobId)}${refreshQr ? "?refreshQr=1" : ""}`,
-          { cache: "no-store" }
+          `/api/pay/kbank/${encodeURIComponent(jobId)}${query}`,
+          { cache: "no-store", signal: controller.signal }
         );
         const data: KBankCheckoutSession = await res.json();
         setSession(data);
       } catch (err: any) {
-        setSession({
-          success: false,
-          isPaid: false,
-          jobId,
-          billNo: jobId,
-          customerName: "",
-          amount: 0,
-          error: err?.message || "Failed to load payment details",
-        });
+        if (isInitial || refreshQr) {
+          setSession({
+            success: false,
+            isPaid: false,
+            jobId,
+            billNo: jobId,
+            customerName: "",
+            amount: 0,
+            error:
+              err?.name === "AbortError"
+                ? "Connection timed out while contacting K-Payment Gateway. Please tap Retry."
+                : err?.message || "Failed to load payment details",
+          });
+        }
       } finally {
+        clearTimeout(timeoutId);
+        fetchInFlightRef.current = false;
         setLoading(false);
         setIsChecking(false);
       }
@@ -76,17 +91,20 @@ export default function KBankHostedCheckoutPage() {
   );
 
   useEffect(() => {
-    fetchSession(false);
+    fetchSession(false, true);
   }, [fetchSession]);
 
-  // Poll every 3.5 seconds until paid
+  // Poll every 5 seconds until paid (with in-flight guard)
+  const isSessionReady = Boolean(session?.success);
+  const isSessionPaid = Boolean(session?.isPaid);
   useEffect(() => {
-    if (!session || session.isPaid || !session.success) return;
+    if (!isSessionReady || isSessionPaid) return;
     const timer = setInterval(() => {
-      fetchSession(false);
-    }, 3500);
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchSession(false, false);
+    }, 5000);
     return () => clearInterval(timer);
-  }, [session, fetchSession]);
+  }, [isSessionReady, isSessionPaid, fetchSession]);
 
   // Mount K-Payment Gateway official 3D Secure Card Script (`kpayment.min.js`) when on Card tab
   useEffect(() => {
@@ -102,7 +120,43 @@ export default function KBankHostedCheckoutPage() {
     }
 
     const formEl = cardFormContainerRef.current;
-    // Remove previous KPayment script/button instances before re-mounting
+    setCardScriptReady(false);
+    setCardScriptError(null);
+
+    const initKPayment = () => {
+      const w = window as any;
+      if (!w.KPayment) return false;
+      try {
+        if (typeof w.KPayment.configure === "function") {
+          w.KPayment.configure({
+            publicKey: session.publicKey,
+            apikey: session.publicKey,
+            amount: session.amount.toFixed(2),
+            currency: "THB",
+            paymentMethods: "card",
+            name: session.merchantName || "THAT LAUNDRY SHOP",
+            showButton: "false",
+            ...(session.cardMid ? { mid: session.cardMid } : {}),
+          });
+        }
+        if (typeof w.KPayment.create === "function") {
+          w.KPayment.create();
+        }
+        setCardScriptReady(true);
+        return true;
+      } catch (err: any) {
+        setCardScriptError(err?.message || "Failed to initialize KBank Card form");
+        return false;
+      }
+    };
+
+    // If KPayment was already loaded on window (e.g. tab switch), configure & reuse without deleting its container
+    if ((window as any).KPayment && document.querySelector(".payment-container[_kpayment]")) {
+      initKPayment();
+      return;
+    }
+
+    // Remove previous KPayment script/button instances before mounting
     const oldScripts = formEl.querySelectorAll("script, .pay-button");
     oldScripts.forEach((n) => n.remove());
     const oldContainers = document.querySelectorAll(".payment-container[_kpayment]");
@@ -118,11 +172,21 @@ export default function KBankHostedCheckoutPage() {
     script.setAttribute("data-currency", "THB");
     script.setAttribute("data-payment-methods", "card");
     script.setAttribute("data-name", session.merchantName || "THAT LAUNDRY SHOP");
+    script.setAttribute("data-show-button", "false");
     if (session.cardMid) {
       script.setAttribute("data-mid", session.cardMid);
     }
+    script.onload = () => {
+      initKPayment();
+    };
+    script.onerror = () => {
+      setCardScriptError("Unable to load Kasikornbank card payment script. Please check your connection or disable ad-blockers.");
+    };
 
     formEl.appendChild(script);
+    if ((window as any).KPayment) {
+      initKPayment();
+    }
   }, [activeTab, session?.publicKey, session?.amount, session?.cardMid, session?.isPaid, session?.uiScriptUrl, session?.merchantName]);
 
   const handleDownloadQr = () => {
@@ -351,23 +415,37 @@ export default function KBankHostedCheckoutPage() {
                       <input type="hidden" name="jobId" value={session.jobId} />
                     </form>
 
+                    {cardScriptError && (
+                      <div className="w-full rounded-xl bg-rose-50 border border-rose-200 p-2.5 text-xs text-rose-700">
+                        {cardScriptError}
+                      </div>
+                    )}
+
                     <button
                       type="button"
+                      disabled={!cardScriptReady && !cardScriptError}
                       onClick={() => {
                         const w = window as any;
-                        if (w.KPayment && typeof w.KPayment.show === "function") {
+                        if (!w.KPayment) {
+                          setCardScriptError("Card payment UI is still loading or blocked. Please refresh the page.");
+                          return;
+                        }
+                        if (!document.querySelector(".payment-container[_kpayment]") && typeof w.KPayment.create === "function") {
+                          w.KPayment.create();
+                        }
+                        if (typeof w.KPayment.show === "function") {
                           w.KPayment.show();
                         }
                       }}
-                      className="w-full py-3 px-4 rounded-xl bg-[#00A950] hover:bg-[#008A40] text-white font-black text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
+                      className="w-full py-3 px-4 rounded-xl bg-[#00A950] hover:bg-[#008A40] disabled:opacity-60 text-white font-black text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       <CreditCard size={16} />
                       <span>
-                        Enter Card Details (฿
-                        {session.amount.toLocaleString(undefined, {
-                          minimumFractionDigits: 2,
-                        })}
-                        )
+                        {!cardScriptReady && !cardScriptError
+                          ? "Loading Card Form..."
+                          : `Enter Card Details (฿${session.amount.toLocaleString(undefined, {
+                              minimumFractionDigits: 2,
+                            })})`}
                       </span>
                     </button>
                   </div>
