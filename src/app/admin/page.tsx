@@ -86,6 +86,7 @@ const AdminServiceMenu = dynamic(() => import("@/components/admin-service-menu")
 const AdminPriceLists = dynamic(() => import("@/components/admin-price-lists").then((m) => m.AdminPriceLists), { ssr: false, loading: TabLoadingFallback });
 const AdminCRM = dynamic(() => import("@/components/admin-crm").then((m) => m.AdminCRM), { ssr: false, loading: TabLoadingFallback });
 const AdminSettings = dynamic(() => import("@/components/admin-settings").then((m) => m.AdminSettings), { ssr: false, loading: TabLoadingFallback });
+const AdminRemoteDesk = dynamic(() => import("@/components/admin-remote-desk").then((m) => m.AdminRemoteDesk), { ssr: false, loading: TabLoadingFallback });
 const AdminUsers = dynamic(() => import("@/components/admin-users").then((m) => m.AdminUsers), { ssr: false, loading: TabLoadingFallback });
 const AdminDispatch = dynamic(() => import("@/components/admin-dispatch").then((m) => m.AdminDispatch), { ssr: false, loading: TabLoadingFallback });
 const AdminVerify = dynamic(() => import("@/components/admin-verify").then((m) => m.AdminVerify), { ssr: false, loading: TabLoadingFallback });
@@ -149,6 +150,7 @@ import {
   Zap,
   LogOut,
   Settings,
+  Monitor,
   CalendarClock,
   Calculator,
   BarChart3,
@@ -342,7 +344,7 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
   const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
   useEffect(() => {
     if (activeTab === "inbox" && !hasOpenedInbox) {
@@ -414,7 +416,7 @@ function AdminPageContent() {
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "remote-desk", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -438,8 +440,8 @@ function AdminPageContent() {
     }
 
     // For all other roles: jump to the first tab they have access to (default is dashboard)
-    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
-      "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs", "supplies"
+    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
+      "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "remote-desk", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
       if (user.role === 'rider') {
@@ -470,7 +472,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -7154,6 +7156,26 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
+              {hasAccess("settings") && (
+                <motion.a
+                  href="#remote-desk"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("remote-desk"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "remote-desk"
+                      ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Remote Desk (Branch PCs)"
+                >
+                  {activeTab === "remote-desk" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                  )}
+                  <Monitor size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "remote-desk" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Remote Desk</span>}
+                </motion.a>
+              )}
+
               {hasAccess("supplies") && (
               <motion.a
                 href="#supplies"
@@ -7659,6 +7681,22 @@ function AdminPageContent() {
                       >
                         <Settings size={17} className={activeTab === "settings" ? "text-indigo-600" : "text-slate-400"} />
                         <span>Settings</span>
+                      </a>
+                    )}
+                    {hasAccess("settings") && (
+                      <a
+                        href="#remote-desk"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("remote-desk");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "remote-desk" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Monitor size={17} className={activeTab === "remote-desk" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Remote Desk</span>
                       </a>
                     )}
                     {hasAccess("inbox") && (
