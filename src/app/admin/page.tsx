@@ -13855,6 +13855,7 @@ function AdminPageContent() {
             />
           )}
           {activeTab === "settings" && hasAccess("settings") && <AdminSettings onOpenPriceLists={() => handleTabChange("price-lists")} />}
+          {activeTab === "remote-desk" && hasAccess("settings") && <AdminRemoteDesk />}
           {activeTab === "users" && hasAccess("users") && <AdminUsers />}
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
           {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}
