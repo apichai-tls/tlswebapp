@@ -581,9 +581,8 @@ async function performDbFetch(isInitial: boolean): Promise<void> {
         fetch('/api/pois', { headers: getClientAuthHeaders() })
           .then((r) => r.json())
           .then((poiData) => {
-            if (memoryDb) {
-              const parsedPois = JSON.parse(JSON.stringify(poiData), dateReviver);
-              memoryDb.pois = parsedPois;
+            if (memoryDb && Array.isArray(poiData)) {
+              memoryDb.pois = poiData;
               api.notify('pois');
             }
           })
@@ -749,7 +748,7 @@ export function startRealtimeConnection(forceReconnect = false, silentRotate = f
     es.addEventListener('order-update', (evt: MessageEvent) => {
       try {
         const payload = JSON.parse(evt.data);
-        if (!payload || !payload.jobId) return;
+        if (!payload) return;
 
         if (payload.eventId) {
           if (seenSseEventIds.has(payload.eventId)) return;
@@ -768,9 +767,15 @@ export function startRealtimeConnection(forceReconnect = false, silentRotate = f
         }
 
         if (payload.type === 'customer.updated') {
-          api.reconcileDelta().catch(() => {});
+          if (payload.customer && payload.customer.id) {
+            api.applyServerCustomer(payload.customer);
+          } else {
+            api.reconcileDelta().catch(() => {});
+          }
           return;
         }
+
+        if (!payload.jobId) return;
 
         const currentUser = getClientAuthUser();
         const isFromSelf = Boolean(
@@ -1486,6 +1491,42 @@ export const api = {
     return fetchPromise;
   },
   
+  /**
+   * Applies a single authoritative server customer into memoryDb immediately (0ms SSE sync).
+   */
+  applyServerCustomer(rawCustomer: any): Customer | null {
+    if (!rawCustomer || !rawCustomer.id) return null;
+    const db = initDb();
+    const hydrated = hydrateCustomerDatesInPlace({
+      ...rawCustomer,
+      defaultCoords:
+        rawCustomer.defaultCoords ||
+        (rawCustomer.defaultLat != null && rawCustomer.defaultLng != null
+          ? { lat: rawCustomer.defaultLat, lng: rawCustomer.defaultLng }
+          : { lat: 0, lng: 0 }),
+    }) as Customer;
+
+    const existingIdx = db.customers.findIndex((c) => c.id === hydrated.id);
+    if (existingIdx >= 0) {
+      const merged = {
+        ...db.customers[existingIdx],
+        ...hydrated,
+        addresses: hydrated.addresses ?? db.customers[existingIdx].addresses,
+      };
+      const nextCustomers = [...db.customers];
+      nextCustomers[existingIdx] = merged;
+      db.customers = nextCustomers;
+    } else {
+      db.customers = [hydrated, ...db.customers];
+    }
+
+    const rev = hydrated.updatedAt ? new Date(hydrated.updatedAt).getTime() : Date.now();
+    if (rev > lastServerSyncMs) lastServerSyncMs = rev;
+    realtimeState.lastSyncAt = Date.now();
+    api.notify('customers');
+    return hydrated;
+  },
+
   async addCustomer(customer: Omit<Customer, 'id'> & Record<string, any>): Promise<Customer> {
     const db = initDb();
     // Let PostgreSQL generate the UUID; do NOT pass a pre-generated id
@@ -1496,16 +1537,32 @@ export const api = {
       }
     }
     const savedCustomer = (res && typeof res === 'object' && 'customer' in res) ? (res as any).customer : res;
-    const newCustomer: Customer = {
+    const newCustomer: Customer = hydrateCustomerDatesInPlace({
       ...customer,
+      ...savedCustomer,
       id: savedCustomer.id,
       name: savedCustomer.name,
       memberId: savedCustomer.memberId,
       tier: (savedCustomer.tier as any) || customer.tier,
       isCorporate: savedCustomer.isCorporate ?? customer.isCorporate,
       branchId: savedCustomer.branchId ?? customer.branchId,
-    };
-    db.customers = [newCustomer, ...db.customers];
+      createdAt: savedCustomer.createdAt || new Date(),
+      updatedAt: savedCustomer.updatedAt || new Date(),
+      defaultCoords:
+        savedCustomer.defaultCoords ||
+        (savedCustomer.defaultLat != null && savedCustomer.defaultLng != null
+          ? { lat: savedCustomer.defaultLat, lng: savedCustomer.defaultLng }
+          : customer.defaultCoords || { lat: 0, lng: 0 }),
+    }) as Customer;
+    const existingIdx = db.customers.findIndex((c) => c.id === newCustomer.id);
+    if (existingIdx >= 0) {
+      const nextCustomers = [...db.customers];
+      nextCustomers[existingIdx] = { ...nextCustomers[existingIdx], ...newCustomer };
+      db.customers = nextCustomers;
+    } else {
+      db.customers = [newCustomer, ...db.customers];
+    }
+    api.notify('customers');
     return newCustomer;
   },
 

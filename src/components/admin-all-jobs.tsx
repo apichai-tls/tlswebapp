@@ -30,6 +30,11 @@ import { LaundryChecklistDialog, parseJobChecklist, getStageMeta } from "@/compo
 import { ClipboardCheck } from "lucide-react";
 import { sendDeliveryProofViaLineAction, getLineOaContactsAction, linkLineUserToCustomerAction, syncLineOaFollowersAction } from "@/actions/line";
 import type { LineContactRecord } from "@/lib/line";
+
+// Module-level session cache so the 1.8 MB LINE OA followers list is only fetched on demand
+// when an admin actually opens the Delivery Photo -> Send via LINE dialog.
+let cachedLineOaContacts: LineContactRecord[] | null = null;
+let cachedLineTotalFollowersCount = 0;
 import { AdminAllJobsTopUpTab } from "@/components/admin-all-jobs-topup-tab";
 import { getPendingTopUpCountAction } from "@/actions/online-payment";
 import {
@@ -608,14 +613,24 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   );
   const [isSendingLineProof, setIsSendingLineProof] = useState(false);
   const [isSyncingLineFollowers, setIsSyncingLineFollowers] = useState(false);
-  const [lineTotalFollowersCount, setLineTotalFollowersCount] = useState<number>(0);
+  const [lineTotalFollowersCount, setLineTotalFollowersCount] = useState<number>(() => cachedLineTotalFollowersCount);
   const [isCopyingPhoto, setIsCopyingPhoto] = useState(false);
-  const [lineOaContacts, setLineOaContacts] = useState<LineContactRecord[]>([]);
+  const [lineOaContacts, setLineOaContacts] = useState<LineContactRecord[]>(() => cachedLineOaContacts || []);
   const [selectedLineUserId, setSelectedLineUserId] = useState<string>("");
   const [lineContactSearch, setLineContactSearch] = useState<string>("");
 
-  // Load cached @thatlaundryshop LINE OA followers once on mount (instant when opening photo dialog)
+  // Lazy-load @thatlaundryshop LINE OA followers ONLY when the Delivery Photo dialog is opened
+  // (avoids downloading ~1.8 MB on every AdminAllJobs mount).
   useEffect(() => {
+    if (!deliveryPhotoPreviewJobId) return;
+    if (cachedLineOaContacts && cachedLineOaContacts.length > 0 && !isSyncingLineFollowers) {
+      if (lineOaContacts.length === 0) {
+        setLineOaContacts(cachedLineOaContacts);
+        setLineTotalFollowersCount(cachedLineTotalFollowersCount);
+      }
+      return;
+    }
+
     let isCancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -624,8 +639,11 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         const res = await getLineOaContactsAction();
         if (isCancelled) return;
         if (res.success) {
-          setLineOaContacts(res.contacts || []);
+          const contacts = res.contacts || [];
+          cachedLineOaContacts = contacts;
+          setLineOaContacts(contacts);
           if (res.totalFollowersCount) {
+            cachedLineTotalFollowersCount = res.totalFollowersCount;
             setLineTotalFollowersCount(res.totalFollowersCount);
           }
           const stillSyncing = Boolean(res.isAutoSyncing || (res.remainingUnsyncedCount ?? 0) > 0);
@@ -645,7 +663,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       isCancelled = true;
       if (pollTimer) clearTimeout(pollTimer);
     };
-  }, []);
+  }, [deliveryPhotoPreviewJobId]);
 
   useEffect(() => {
     setSelectedLineUserId("");
@@ -653,7 +671,6 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   }, [deliveryPhotoPreviewJobId]);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const refreshBadgeCount = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       getPendingTopUpCountAction()
@@ -665,18 +682,11 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
 
     refreshBadgeCount();
 
-    const unsub = customerStore.subscribe(() => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(refreshBadgeCount, 800);
-    });
-
     const interval = setInterval(() => {
       if (viewMode !== "topup") refreshBadgeCount();
-    }, 30_000);
+    }, 60_000);
 
     return () => {
-      unsub();
-      if (timer) clearTimeout(timer);
       clearInterval(interval);
     };
   }, [viewMode]);

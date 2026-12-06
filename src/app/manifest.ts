@@ -4,7 +4,7 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "TLS Admin — That Laundry Shop",
     short_name: "TLS Admin",
-    description: "Admin Dashboard & Rider Management System for That Laundry Shop",
+    description: "Admin Dashboard & Laundry Management System for That Laundry Shop",
     start_url: "/admin",
     display: "standalone",
     background_color: "#f8fafc",

@@ -1,13 +1,14 @@
 import crypto from 'crypto';
 import { Client } from 'pg';
 import { prisma } from '@/lib/prisma';
-import { dbCache, invalidateDbCache, primeJobCache, primeCustomerCache, getOrFetchJobById } from '@/lib/db-cache';
+import { dbCache, invalidateDbCache, primeJobCache, primeCustomerCache, sanitizeCustomerRecord, getOrFetchJobById } from '@/lib/db-cache';
 
 export interface RealtimeOrderEvent {
   eventId: string;
   type: 'job.created' | 'job.updated' | 'customer.updated' | 'shift.updated' | 'social.updated';
   jobId?: string;
   customerId?: string;
+  customer?: any;
   revision: number; // epoch ms of updatedAt
   updatedAt: string; // ISO string
   branchId?: string | null;
@@ -119,7 +120,11 @@ function recordAndDispatchLocal(event: RealtimeOrderEvent, fromRemoteInstance: b
       }
       getOrFetchJobById(event.jobId, event.revision).catch(() => {});
     } else if (event.type === 'customer.updated') {
-      invalidateDbCache('customers');
+      if (event.customer && event.customer.id) {
+        primeCustomerCache(event.customer);
+      } else {
+        invalidateDbCache('customers');
+      }
     } else {
       dbCache.lastTime = 0;
       dbCache.etag = null;
@@ -339,6 +344,40 @@ function ensureWatermarkLoop() {
         };
         recordAndDispatchLocal(ev, true);
       }
+
+      // 3. Reconcile Customer watermark (catches cross-instance customer creates/edits if PG NOTIFY ever drops)
+      const recentCustomers = await prisma.customer.findMany({
+        where: {
+          updatedAt: { gt: sinceDate },
+        },
+        orderBy: { updatedAt: 'asc' },
+        take: 20,
+        include: {
+          addresses: {
+            orderBy: { isPrimary: 'desc' },
+          },
+        },
+      });
+      for (const cust of recentCustomers) {
+        const rev = cust.updatedAt.getTime();
+        if (rev > bus.lastWatermarkMs) {
+          bus.lastWatermarkMs = rev;
+        }
+        const sanitized = sanitizeCustomerRecord(cust);
+        const custEv: RealtimeOrderEvent = {
+          eventId: `wm-cust-${cust.id}-${rev}`,
+          type: 'customer.updated',
+          customerId: cust.id,
+          customer: sanitized,
+          revision: rev,
+          updatedAt: cust.updatedAt.toISOString(),
+          branchId: cust.branchId,
+          brand: cust.brand,
+          action: 'watermark_sync',
+          instanceId: bus.instanceId,
+        };
+        recordAndDispatchLocal(custEv, true);
+      }
     } catch {
       // Ignore transient query errors
     } finally {
@@ -415,15 +454,21 @@ export async function publishOrderEvent(params: {
     const updatedDate = rawUpdated instanceof Date ? rawUpdated : new Date(rawUpdated);
     const revision = !isNaN(updatedDate.getTime()) ? updatedDate.getTime() : Date.now();
 
+    const sanitizedCustomerForEvent =
+      params.type === 'customer.updated' && params.customer && params.customer.id
+        ? sanitizeCustomerRecord(params.customer)
+        : undefined;
+
     const event: RealtimeOrderEvent = {
       eventId: `${jobId || params.customerId || 'evt'}-${revision}`,
       type: params.type || 'job.updated',
       jobId,
-      customerId: params.customerId || rawJob?.customerId || undefined,
+      customerId: params.customerId || rawJob?.customerId || sanitizedCustomerForEvent?.id || undefined,
+      ...(sanitizedCustomerForEvent ? { customer: sanitizedCustomerForEvent } : {}),
       revision,
       updatedAt: new Date(revision).toISOString(),
-      branchId: params.branchId !== undefined ? params.branchId : rawJob?.branchId ?? null,
-      brand: params.brand !== undefined ? params.brand : rawJob?.brand ?? null,
+      branchId: params.branchId !== undefined ? params.branchId : (rawJob?.branchId ?? sanitizedCustomerForEvent?.branchId ?? null),
+      brand: params.brand !== undefined ? params.brand : (rawJob?.brand ?? sanitizedCustomerForEvent?.brand ?? null),
       status: params.status !== undefined ? params.status : rawJob?.status ?? null,
       subStatus: params.subStatus !== undefined ? params.subStatus : rawJob?.subStatus ?? null,
       isPaid: params.isPaid !== undefined ? params.isPaid : rawJob?.isPaid,

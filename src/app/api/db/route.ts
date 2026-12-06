@@ -252,19 +252,75 @@ export async function GET(request?: NextRequest) {
       const fetchCustomersPromise =
         !forceFresh && dbCache.customers && now - dbCache.lastCustomersTime < CUSTOMERS_TTL_MS
           ? Promise.resolve(dbCache.customers)
-          : prisma.customer
-              .findMany({
-                include: {
-                  addresses: {
-                    orderBy: { isPrimary: 'desc' },
-                  },
+          : Promise.all([
+              prisma.customer.findMany({
+                select: {
+                  id: true,
+                  name: true,
+                  phone: true,
+                  defaultAddress: true,
+                  defaultLat: true,
+                  defaultLng: true,
+                  priceListId: true,
+                  creditBalance: true,
+                  tier: true,
+                  isMember: true,
+                  memberId: true,
+                  isVIP: true,
+                  isCorporate: true,
+                  isWhatsapp: true,
+                  isNew: true,
+                  email: true,
+                  lineId: true,
+                  whatsappId: true,
+                  language: true,
+                  remark: true,
+                  secondaryAddress: true,
+                  dob: true,
+                  taxId: true,
+                  companyName: true,
+                  vatType: true,
+                  corporateCommissionType: true,
+                  corporatePickupCommission: true,
+                  corporateDeliveryCommission: true,
+                  corporateCommissionRatePerKm: true,
+                  createdAt: true,
+                  updatedAt: true,
+                  memberExpiryDate: true,
+                  memberStartDate: true,
+                  branchId: true,
+                  attachments: true,
+                  endDate: true,
+                  roomNo: true,
+                  startDate: true,
+                  brand: true,
+                  gender: true,
+                  nickName: true,
+                  secondaryPhone: true,
+                  isSecondaryWhatsapp: true,
+                  isVerified: true,
+                  verifiedVia: true,
+                  sourceSystem: true,
                 },
-              })
-              .then((res) => {
-                dbCache.customers = res;
-                dbCache.lastCustomersTime = Date.now();
-                return res;
-              });
+              }),
+              prisma.customerAddress.findMany({
+                orderBy: { isPrimary: 'desc' },
+              }),
+            ]).then(([rawCustomers, allAddresses]) => {
+              const addressesByCustomer = new Map<string, typeof allAddresses>();
+              for (const addr of allAddresses) {
+                const list = addressesByCustomer.get(addr.customerId);
+                if (list) list.push(addr);
+                else addressesByCustomer.set(addr.customerId, [addr]);
+              }
+              const res = rawCustomers.map((c) => ({
+                ...c,
+                addresses: addressesByCustomer.get(c.id) || [],
+              }));
+              dbCache.customers = res;
+              dbCache.lastCustomersTime = Date.now();
+              return res;
+            });
 
       const fetchMasterDataPromise =
         !forceFresh && dbCache.masterData && now - dbCache.lastMasterDataTime < MASTER_DATA_TTL_MS

@@ -22,7 +22,7 @@ export const viewport: Viewport = {
 
 export const metadata: Metadata = {
   title: "TLS Admin — That Laundry Shop",
-  description: "Admin Dashboard & Rider Management System for That Laundry Shop",
+  description: "Admin Dashboard & Laundry Management System for That Laundry Shop",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",

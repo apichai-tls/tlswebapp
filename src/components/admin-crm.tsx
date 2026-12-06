@@ -766,64 +766,108 @@ export const AdminCRM = memo(function AdminCRM({
     });
   }, [customers, selectedBrand, selectedBranch]);
 
-  // Network CRM Insights calculations (dynamically reflects selected Brand & Branch)
-  const totalNetworkLTV = useMemo(() => {
-    return filteredForMetrics.reduce((sum, c) => {
+  // Network CRM Insights calculations (single-pass over filteredForMetrics for low CPU/RAM usage)
+  const {
+    totalNetworkLTV,
+    totalCreditBalance,
+    activeCreditBalance,
+    expiredCreditBalance,
+    statsCount,
+  } = useMemo(() => {
+    let ltvSum = 0;
+    let creditSum = 0;
+    let activeCreditSum = 0;
+    let expiredCreditSum = 0;
+    let vip = 0;
+    let member = 0;
+    let corporate = 0;
+    let activeBalance = 0;
+    let expiredBalance = 0;
+    let expiredMembers = 0;
+    let allWalletsCount = 0;
+
+    for (let i = 0; i < filteredForMetrics.length; i++) {
+      const c = filteredForMetrics[i];
       const stats = customerAnalytics[c.id];
-      return sum + (stats ? stats.ltv : 0);
-    }, 0);
+      if (stats) ltvSum += stats.ltv;
+
+      const bal = c.creditBalance || 0;
+      creditSum += bal;
+
+      const expired = isWalletExpired(c);
+      if (expired) {
+        expiredCreditSum += bal;
+        expiredMembers++;
+        if (bal > 0) expiredBalance++;
+      } else {
+        activeCreditSum += bal;
+        if (bal > 0) activeBalance++;
+      }
+      if (bal > 0) allWalletsCount++;
+
+      if (c.isVIP || c.tier === "vip") vip++;
+      if (c.isMember || c.tier === "member") member++;
+      if (c.isCorporate || c.tier === "corporate") corporate++;
+    }
+
+    return {
+      totalNetworkLTV: ltvSum,
+      totalCreditBalance: creditSum,
+      activeCreditBalance: activeCreditSum,
+      expiredCreditBalance: expiredCreditSum,
+      statsCount: {
+        all: filteredForMetrics.length,
+        vip,
+        member,
+        corporate,
+        balance: activeBalance,
+        activeBalance,
+        expiredBalance,
+        expiredMembers,
+        allWalletsCount,
+      },
+    };
   }, [filteredForMetrics, customerAnalytics]);
 
-  const totalCreditBalance = useMemo(() => {
-    return filteredForMetrics.reduce((sum, c) => sum + (c.creditBalance || 0), 0);
-  }, [filteredForMetrics]);
-
-  const activeCreditBalance = useMemo(() => {
-    return filteredForMetrics
-      .filter(c => !isWalletExpired(c))
-      .reduce((sum, c) => sum + (c.creditBalance || 0), 0);
-  }, [filteredForMetrics]);
-
-  const expiredCreditBalance = useMemo(() => {
-    return filteredForMetrics
-      .filter(c => isWalletExpired(c))
-      .reduce((sum, c) => sum + (c.creditBalance || 0), 0);
-  }, [filteredForMetrics]);
-
-  const statsCount = useMemo(() => {
-    return {
-      all: filteredForMetrics.length,
-      vip: filteredForMetrics.filter(c => c.isVIP || c.tier === "vip").length,
-      member: filteredForMetrics.filter(c => c.isMember || c.tier === "member").length,
-      corporate: filteredForMetrics.filter(c => c.isCorporate || c.tier === "corporate").length,
-      balance: filteredForMetrics.filter(c => (c.creditBalance || 0) > 0 && !isWalletExpired(c)).length,
-      activeBalance: filteredForMetrics.filter(c => (c.creditBalance || 0) > 0 && !isWalletExpired(c)).length,
-      expiredBalance: filteredForMetrics.filter(c => (c.creditBalance || 0) > 0 && isWalletExpired(c)).length,
-      expiredMembers: filteredForMetrics.filter(c => isWalletExpired(c)).length,
-      allWalletsCount: filteredForMetrics.filter(c => (c.creditBalance || 0) > 0).length,
-    };
-  }, [filteredForMetrics]);
-
   const brandStats = useMemo(() => {
-    const base = selectedBranch === "all"
-      ? customers
-      : customers.filter(c => {
-          if (selectedBranch === "unassigned") {
-            return !c.branchId || c.branchId.trim() === "";
-          }
-          return c.branchId === selectedBranch;
-        });
-
-    return {
-      all: base.length,
-      tls: base.filter(c => (c.brand || "that_laundry_shop") === "that_laundry_shop").length,
-      noname: base.filter(c => c.brand === "noname_laundry").length
-    };
+    let all = 0;
+    let tls = 0;
+    let noname = 0;
+    for (let i = 0; i < customers.length; i++) {
+      const c = customers[i];
+      if (selectedBranch !== "all") {
+        if (selectedBranch === "unassigned") {
+          if (c.branchId && c.branchId.trim() !== "") continue;
+        } else if (c.branchId !== selectedBranch) {
+          continue;
+        }
+      }
+      all++;
+      const brand = c.brand || "that_laundry_shop";
+      if (brand === "that_laundry_shop") tls++;
+      else if (brand === "noname_laundry") noname++;
+    }
+    return { all, tls, noname };
   }, [customers, selectedBranch]);
 
+  // Lightweight duplicate badge count (runs only for Admin, zero object cloning or sorting)
+  const duplicateGroupCount = useMemo(() => {
+    if (!isAdmin) return 0;
+    const counts = new Map<string, number>();
+    let dupGroups = 0;
+    for (let i = 0; i < customers.length; i++) {
+      const norm = normalizePhone(customers[i].phone);
+      if (!norm || norm.length < 8 || norm === "0000000000") continue;
+      const next = (counts.get(norm) || 0) + 1;
+      counts.set(norm, next);
+      if (next === 2) dupGroups++;
+    }
+    return dupGroups;
+  }, [customers, isAdmin]);
 
-  // Group duplicate customers by normalized phone number (Admin Only)
+  // Group duplicate customers by normalized phone number (Admin Only, lazy-computed only on Duplicates tab)
   const duplicateGroups = useMemo(() => {
+    if (!isAdmin || activeTab !== "duplicates") return [];
     const map = new Map<string, (Customer & { jobsCount: number; ltv: number })[]>();
 
     for (const c of customers) {
@@ -884,7 +928,7 @@ export const AdminCRM = memo(function AdminCRM({
       if (!a.isRapidDuplicate && b.isRapidDuplicate) return 1;
       return b.customers.length - a.customers.length;
     });
-  }, [customers, customerAnalytics]);
+  }, [customers, customerAnalytics, isAdmin, activeTab]);
 
   const deferredSearchTerm = useDeferredValue(searchTerm);
 
@@ -1020,30 +1064,42 @@ export const AdminCRM = memo(function AdminCRM({
     });
   }, [customers, deferredSearchTerm, activeTab, selectedBrand, selectedBranch]);
 
-  // Sort by selected criteria or default (LTV descending, or balance descending for wallet tabs)
+  // Sort by selected criteria or default (LTV descending, or balance descending for wallet tabs),
+  // with createdAt descending as a tie-breaker so newly created customers are never buried.
   const sortedCustomers = useMemo(() => {
+    const getCreatedMs = (c: Customer) => {
+      if (!c.createdAt) return 0;
+      const ms = c.createdAt instanceof Date ? c.createdAt.getTime() : new Date(c.createdAt).getTime();
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+
     return [...filteredCustomers].sort((a, b) => {
       const statsA = customerAnalytics[a.id] || { ltv: 0, jobsCount: 0, lastActiveDate: undefined };
       const statsB = customerAnalytics[b.id] || { ltv: 0, jobsCount: 0, lastActiveDate: undefined };
 
       if (sortBy === "balance") {
-        return (b.creditBalance || 0) - (a.creditBalance || 0);
+        const diff = (b.creditBalance || 0) - (a.creditBalance || 0);
+        return diff !== 0 ? diff : getCreatedMs(b) - getCreatedMs(a);
       }
       if (sortBy === "orders") {
-        return statsB.jobsCount - statsA.jobsCount;
+        const diff = statsB.jobsCount - statsA.jobsCount;
+        return diff !== 0 ? diff : getCreatedMs(b) - getCreatedMs(a);
       }
       if (sortBy === "recent") {
-        const tA = statsA.lastActiveDate ? new Date(statsA.lastActiveDate).getTime() : 0;
-        const tB = statsB.lastActiveDate ? new Date(statsB.lastActiveDate).getTime() : 0;
+        const tA = statsA.lastActiveDate ? new Date(statsA.lastActiveDate).getTime() : getCreatedMs(a);
+        const tB = statsB.lastActiveDate ? new Date(statsB.lastActiveDate).getTime() : getCreatedMs(b);
         return tB - tA;
       }
       if (sortBy === "ltv") {
-        return statsB.ltv - statsA.ltv;
+        const diff = statsB.ltv - statsA.ltv;
+        return diff !== 0 ? diff : getCreatedMs(b) - getCreatedMs(a);
       }
       if (activeTab === "expired_wallets" || activeTab === "balance") {
-        return (b.creditBalance || 0) - (a.creditBalance || 0);
+        const diff = (b.creditBalance || 0) - (a.creditBalance || 0);
+        return diff !== 0 ? diff : getCreatedMs(b) - getCreatedMs(a);
       }
-      return statsB.ltv - statsA.ltv;
+      const diff = statsB.ltv - statsA.ltv;
+      return diff !== 0 ? diff : getCreatedMs(b) - getCreatedMs(a);
     });
   }, [filteredCustomers, customerAnalytics, activeTab, sortBy]);
 
@@ -1957,11 +2013,11 @@ export const AdminCRM = memo(function AdminCRM({
               >
                 <GitMerge size={13} className={activeTab === "duplicates" ? "text-white" : "text-rose-600"} />
                 <span>Duplicates</span>
-                {duplicateGroups.length > 0 && (
+                {duplicateGroupCount > 0 && (
                   <span className={`text-[10px] font-black px-1.5 py-0.1 rounded-full ${
                     activeTab === "duplicates" ? "bg-white text-rose-700" : "bg-rose-500 text-white"
                   }`}>
-                    {duplicateGroups.length}
+                    {duplicateGroupCount}
                   </span>
                 )}
               </button>
