@@ -86,6 +86,7 @@ const AdminPriceLists = dynamic(() => import("@/components/admin-price-lists").t
 const AdminCRM = dynamic(() => import("@/components/admin-crm").then((m) => m.AdminCRM), { ssr: false, loading: TabLoadingFallback });
 const AdminSettings = dynamic(() => import("@/components/admin-settings").then((m) => m.AdminSettings), { ssr: false, loading: TabLoadingFallback });
 const AdminRemoteDesk = dynamic(() => import("@/components/admin-remote-desk").then((m) => m.AdminRemoteDesk), { ssr: false, loading: TabLoadingFallback });
+const RemoteDeskHeaderWidget = dynamic(() => import("@/components/remote-desk-header-widget").then((m) => m.RemoteDeskHeaderWidget), { ssr: false });
 const AdminUsers = dynamic(() => import("@/components/admin-users").then((m) => m.AdminUsers), { ssr: false, loading: TabLoadingFallback });
 const AdminDispatch = dynamic(() => import("@/components/admin-dispatch").then((m) => m.AdminDispatch), { ssr: false, loading: TabLoadingFallback });
 const AdminVerify = dynamic(() => import("@/components/admin-verify").then((m) => m.AdminVerify), { ssr: false, loading: TabLoadingFallback });
@@ -987,9 +988,9 @@ function AdminPageContent() {
       setIsUploadingNote(false);
     }
   };
-  const [isPickupLobby, setIsPickupLobby] = useState(false);
+  const [isPickupLobby, setIsPickupLobby] = useState(true);
   const [isPickupMeet, setIsPickupMeet] = useState(false);
-  const [isDeliveryLobby, setIsDeliveryLobby] = useState(false);
+  const [isDeliveryLobby, setIsDeliveryLobby] = useState(true);
   const [isDeliveryMeet, setIsDeliveryMeet] = useState(false);
   const [hasHanger, setHasHanger] = useState(false);
   const [hangerCount, setHangerCount] = useState<number>(0);
@@ -2667,9 +2668,9 @@ function AdminPageContent() {
     setOrigBillImageUrls([]);
     setOrigPickupProofImageUrls([]);
     setOrigDeliveryProofImageUrls([]);
-    setIsPickupLobby(false);
+    setIsPickupLobby(true);
     setIsPickupMeet(false);
-    setIsDeliveryLobby(false);
+    setIsDeliveryLobby(true);
     setIsDeliveryMeet(false);
     setHasHanger(false);
     setHangerCount(0);
@@ -4094,10 +4095,12 @@ function AdminPageContent() {
     } catch (e) {
       setAdminLogs([]);
     }
-    setIsPickupLobby(job.remark ? job.remark.includes("Pickup: Leave at Lobby") : false);
-    setIsPickupMeet(job.remark ? job.remark.includes("Pickup: Meet up") : false);
-    setIsDeliveryLobby(job.remark ? job.remark.includes("Delivery: Leave at Lobby") : false);
-    setIsDeliveryMeet(job.remark ? job.remark.includes("Delivery: Meet up") : false);
+    const loadedPickupMeet = Boolean(job.remark && job.remark.includes("Pickup: Meet up"));
+    const loadedDeliveryMeet = Boolean(job.remark && job.remark.includes("Delivery: Meet up"));
+    setIsPickupMeet(loadedPickupMeet);
+    setIsPickupLobby(!loadedPickupMeet);
+    setIsDeliveryMeet(loadedDeliveryMeet);
+    setIsDeliveryLobby(!loadedDeliveryMeet);
     const loadedPacking = getJobPackingCounts(job);
     setHasHanger(loadedPacking.hangerCount > 0);
     setHangerCount(loadedPacking.hangerCount);
@@ -7856,6 +7859,13 @@ function AdminPageContent() {
             })()}
             
             <div className="flex items-center gap-2.5">
+              {/* Personal 6-Digit Remote Support ID for every logged-in staff member */}
+              {user && (
+                <RemoteDeskHeaderWidget
+                  userName={user.name || user.email}
+                  branchName={shopLocations.find((s) => s.id === user.branchId)?.name || null}
+                />
+              )}
               {/* Real-time Connection & Save Status Indicator */}
               {(() => {
                 const saveEntries = Object.entries(realtimeState.jobSaveStates || {});

@@ -81,6 +81,29 @@ export type CopilotProposedAction =
       leg: "pickup" | "delivery" | "both";
     }
   | {
+      type: "generate_image";
+      label: string;
+      imagePrompt: string;
+      title: string;
+      styleHint?: string;
+    }
+  | {
+      type: "create_word_doc";
+      label: string;
+      fileName: string;
+      docTitle: string;
+      subtitle?: string;
+      bodyMarkdown: string;
+    }
+  | {
+      type: "create_excel_sheet";
+      label: string;
+      fileName: string;
+      sheetTitle: string;
+      headers: string[];
+      rows: string[][];
+    }
+  | {
       type: "navigate_tab";
       label: string;
       tab: string;
@@ -107,6 +130,7 @@ export interface StaffCopilotResult {
     customersCount: number;
     servicesCount: number;
     tasksCount: number;
+    activityLogsCount?: number;
     hasSalesMarketingData?: boolean;
   };
 }
@@ -294,8 +318,21 @@ export async function gatherStaffCopilotContext(params: {
     );
   const wantsRiders =
     /rider|pickup|deliver|dispatch|driver|assign|ไรเดอร์|รับผ้า|ส่งผ้า|จัดส่ง|มอบหมาย/.test(lower);
+  const isExecutive =
+    params.user.role === "admin" ||
+    params.user.role === "superadmin" ||
+    params.user.department === "management";
+
   const wantsTasks =
-    /task|ticket|complaint|issue|todo|assign|งาน|ร้องเรียน|ปัญหา|ติดตาม/.test(lower);
+    /task|ticket|complaint|issue|todo|assign|request|change|who|earlier|today|งาน|ร้องเรียน|ปัญหา|ติดตาม|ขอเปลี่ยน|เปลี่ยนไรเดอร์|ใคร/.test(
+      lower
+    );
+  const wantsAuditOrTracking =
+    isExecutive ||
+    orderTokens.length > 0 ||
+    /who|track|history|log|activity|audit|changed|change|rider|assign|reassign|request|authority|permission|unauthorized|unlock|delete|void|cancel|edit|happened|earlier|today|yesterday|wallet|petty|ใคร|เปลี่ยน|ไรเดอร์|สิทธิ์|ประวัติ|กิจกรรม|เมื่อกี้|วันนี้|ตรวจสอบ|ติดตาม/.test(
+      lower
+    );
   const wantsSalesAndMarketing =
     /sale|revenue|trend|market|marketing|promo|promotion|campaign|voucher|coupon|growth|retention|vip|dormant|building|condo|hotel|top spender|broadcast|facebook|instagram|tiktok|ad |ads|ยอดขาย|รายได้|การตลาด|โปรโมชั่น|แคมเปญ|คูปอง|แนวโน้ม|ตลาด|ลูกค้าประจำ|คอนโด/.test(
       lower
@@ -303,11 +340,6 @@ export async function gatherStaffCopilotContext(params: {
     ["marketing", "reports", "top-spenders", "building-report", "dashboard"].includes(
       params.currentTab || ""
     );
-
-  const isExecutive =
-    params.user.role === "admin" ||
-    params.user.role === "superadmin" ||
-    params.user.department === "management";
 
   const now = new Date();
   const thirtyDaysAgo = clampToProductionStart(
@@ -332,6 +364,11 @@ export async function gatherStaffCopilotContext(params: {
     salesWindowJobs,
     customerSegmentStats,
     recentVouchers,
+    recentActivityLogs,
+    entityActivityLogs,
+    staffDirectory,
+    recentWalletTxs,
+    recentPettyCashTxs,
   ] = await Promise.all([
     prisma.shopLocation.findMany({
       select: { id: true, name: true, area: true, phone: true, isPosEnabled: true },
@@ -372,6 +409,11 @@ export async function gatherStaffCopilotContext(params: {
             isShopPaid: true,
             billNo: true,
             remark: true,
+            adminNotesJson: true,
+            pickupRiderId: true,
+            deliveryRiderId: true,
+            riderId: true,
+            createdBy: true,
             createdAt: true,
             updatedAt: true,
           },
@@ -450,25 +492,28 @@ export async function gatherStaffCopilotContext(params: {
           take: 120,
         })
       : Promise.resolve([]),
-    // 5. Open Tasks
-    wantsTasks || params.currentTab === "tasks"
+    // 5. Open & Recent Tasks (including rider-change requests and notes)
+    wantsTasks || wantsAuditOrTracking || params.currentTab === "tasks"
       ? prisma.task.findMany({
           where: {
             isArchived: false,
-            status: { not: "done" },
             createdAt: { gte: PRODUCTION_DATA_START_DATE },
           },
           select: {
             id: true,
             title: true,
+            description: true,
             status: true,
             priority: true,
             jobId: true,
             assignedToName: true,
+            createdByName: true,
+            notesJson: true,
             dueDate: true,
+            createdAt: true,
           },
-          orderBy: { createdAt: "desc" },
-          take: 15,
+          orderBy: { updatedAt: "desc" },
+          take: 25,
         })
       : Promise.resolve([]),
     // 6. Active Riders
@@ -524,9 +569,145 @@ export async function gatherStaffCopilotContext(params: {
           take: 1000,
         })
       : Promise.resolve([]),
+    // 10. System-Wide Recent Activity Logs (last 70 actions across orders, riders, tasks, billing, wallets, petty cash)
+    wantsAuditOrTracking
+      ? prisma.activityLog.findMany({
+          where: { createdAt: { gte: PRODUCTION_DATA_START_DATE } },
+          select: {
+            id: true,
+            entityId: true,
+            entityType: true,
+            action: true,
+            details: true,
+            userId: true,
+            userName: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 70,
+        })
+      : Promise.resolve([]),
+    // 11. Targeted Activity Logs for specific mentioned Order IDs or keywords (rider/assign/change/unlock)
+    orderTokens.length > 0 || /rider|assign|change|unlock|delete|cancel|ไรเดอร์|เปลี่ยน/.test(lower)
+      ? prisma.activityLog.findMany({
+          where: {
+            createdAt: { gte: PRODUCTION_DATA_START_DATE },
+            OR: [
+              ...orderTokens.map((tok) => ({
+                entityId: { contains: tok, mode: "insensitive" as const },
+              })),
+              ...(/rider|assign|change|ไรเดอร์|เปลี่ยน/.test(lower)
+                ? [
+                    { action: { contains: "RIDER", mode: "insensitive" as const } },
+                    { action: { contains: "ASSIGN", mode: "insensitive" as const } },
+                    { details: { contains: "rider", mode: "insensitive" as const } },
+                    { details: { contains: "ไรเดอร์", mode: "insensitive" as const } },
+                  ]
+                : []),
+            ],
+          },
+          select: {
+            id: true,
+            entityId: true,
+            entityType: true,
+            action: true,
+            details: true,
+            userId: true,
+            userName: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 40,
+        })
+      : Promise.resolve([]),
+    // 12. Staff Directory with Roles, Departments & Permissions (so AI can verify who has authority!)
+    wantsAuditOrTracking
+      ? prisma.adminUser.findMany({
+          where: { isActive: true },
+          select: {
+            id: true,
+            name: true,
+            role: true,
+            department: true,
+            branchId: true,
+            permissions: true,
+          },
+          take: 100,
+        })
+      : Promise.resolve([]),
+    // 13. Recent Wallet Transactions (last 20)
+    isExecutive && /wallet|topup|credit|adjust|balance|กระเป๋า|เติมเงิน/.test(lower)
+      ? prisma.walletTransaction.findMany({
+          where: { createdAt: { gte: PRODUCTION_DATA_START_DATE } },
+          select: {
+            id: true,
+            type: true,
+            amount: true,
+            customerName: true,
+            reason: true,
+            createdByName: true,
+            approvedByName: true,
+            approvalStatus: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 20,
+        })
+      : Promise.resolve([]),
+    // 14. Recent Petty Cash Transactions (last 20)
+    isExecutive && /petty|expense|cash|receipt|เงินสดย่อย|ค่าใช้จ่าย/.test(lower)
+      ? prisma.pettyCashTransaction.findMany({
+          where: { createdAt: { gte: PRODUCTION_DATA_START_DATE } },
+          select: {
+            id: true,
+            txNumber: true,
+            type: true,
+            amount: true,
+            holderName: true,
+            category: true,
+            description: true,
+            status: true,
+            transactionDate: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 20,
+        })
+      : Promise.resolve([]),
   ]);
 
   const branchNameMap = new Map(branches.map((b) => [b.id, b.name]));
+
+  // Helper: format Bangkok local time (UTC+7)
+  const fmtBkk = (d: Date) => {
+    const bkk = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+    return `${bkk.toISOString().slice(0, 16).replace("T", " ")} BKK`;
+  };
+
+  // Staff lookup map so every ActivityLog entry includes the actor's role & department
+  const staffById = new Map(staffDirectory.map((s) => [s.id, s]));
+  const staffByName = new Map(
+    staffDirectory.map((s) => [(s.name || "").trim().toLowerCase(), s])
+  );
+
+  // Merge & deduplicate system-wide + targeted activity logs
+  const mergedLogsMap = new Map<string, any>();
+  for (const log of [...entityActivityLogs, ...recentActivityLogs]) {
+    if (mergedLogsMap.has(log.id)) continue;
+    const staffInfo =
+      (log.userId ? staffById.get(log.userId) : undefined) ||
+      (log.userName ? staffByName.get(log.userName.trim().toLowerCase()) : undefined);
+    mergedLogsMap.set(log.id, {
+      timeBkk: fmtBkk(log.createdAt),
+      entityType: log.entityType,
+      entityId: log.entityId,
+      action: log.action,
+      actorName: log.userName || staffInfo?.name || "System",
+      actorRole: staffInfo?.role || "unknown",
+      actorDepartment: staffInfo?.department || "unknown",
+      details: log.details ? String(log.details).slice(0, 320) : null,
+    });
+  }
+  const activityLogs = Array.from(mergedLogsMap.values()).slice(0, 80);
 
   // Aggregate Sales & Marketing Intelligence if requested
   let salesAndMarketing: Record<string, any> | undefined;
@@ -662,6 +843,20 @@ export async function gatherStaffCopilotContext(params: {
     })),
     businessMemory: memories,
     systemHowToGuide: TLS_SYSTEM_HOWTO_GUIDE,
+    ...(activityLogs.length > 0 ? { activityLogs } : {}),
+    ...(isExecutive && staffDirectory.length > 0
+      ? {
+          staffDirectory: staffDirectory.map((s) => ({
+            name: s.name,
+            role: s.role,
+            department: s.department,
+            branchName: s.branchId ? branchNameMap.get(s.branchId) || s.branchId : "All Branches",
+            permissions: s.permissions,
+          })),
+        }
+      : {}),
+    ...(recentWalletTxs.length > 0 ? { recentWalletTxs } : {}),
+    ...(recentPettyCashTxs.length > 0 ? { recentPettyCashTxs } : {}),
     ...(salesAndMarketing ? { salesAndMarketing } : {}),
   };
 }
@@ -698,6 +893,9 @@ const STAFF_COPILOT_SCHEMA = {
               "record_petty_cash_expense",
               "update_order_status",
               "assign_rider",
+              "generate_image",
+              "create_word_doc",
+              "create_excel_sheet",
               "navigate_tab",
               "open_job",
               "open_create_job",
@@ -735,6 +933,19 @@ const STAFF_COPILOT_SCHEMA = {
           riderId: { type: "string", description: "For assign_rider: exact rider ID from riders list" },
           riderName: { type: "string", description: "For assign_rider: rider display name" },
           leg: { type: "string", enum: ["pickup", "delivery", "both"], description: "For assign_rider: pickup, delivery, or both" },
+          imagePrompt: { type: "string", description: "For generate_image: rich, detailed visual art-direction prompt in English describing layout, colors, lighting, typography, and subject for Gemini Image Generation" },
+          styleHint: { type: "string", description: "For generate_image: e.g. Marketing Poster, Social Media Banner, Minimalist Flyer, Product Visual" },
+          fileName: { type: "string", description: "For create_word_doc or create_excel_sheet: clean filename without extension, e.g. Corporate_Proposal_2026" },
+          docTitle: { type: "string", description: "For create_word_doc: document title shown at the top of the Word file" },
+          subtitle: { type: "string", description: "For create_word_doc: optional subtitle or date/recipient line" },
+          bodyMarkdown: { type: "string", description: "For create_word_doc: complete formatted document content in Markdown (headings, paragraphs, bullet lists, tables) ready to export as Microsoft Word (.doc)" },
+          sheetTitle: { type: "string", description: "For create_excel_sheet: spreadsheet sheet title" },
+          headers: { type: "array", items: { type: "string" }, description: "For create_excel_sheet: column header names" },
+          rows: {
+            type: "array",
+            items: { type: "array", items: { type: "string" } },
+            description: "For create_excel_sheet: 2D array of string cell values matching headers",
+          },
           tab: {
             type: "string",
             enum: [
@@ -773,12 +984,16 @@ export async function runStaffCopilotWithGemini(params: {
   apiKey?: string | null;
   primaryModel: string;
   fallbackModel?: string;
+  imageAttachment?: { base64: string; mimeType: string; fileName?: string } | null;
 }): Promise<StaffCopilotResult> {
   const counts = {
     ordersCount: params.context.orders.length,
     customersCount: params.context.customers.length,
     servicesCount: params.context.serviceItems.length,
     tasksCount: params.context.openTasks.length,
+    activityLogsCount: Array.isArray((params.context as any).activityLogs)
+      ? (params.context as any).activityLogs.length
+      : 0,
     hasSalesMarketingData: Boolean((params.context as any).salesAndMarketing),
   };
 
@@ -797,43 +1012,58 @@ export async function runStaffCopilotWithGemini(params: {
 
   const client = new GoogleGenAI({ apiKey: params.apiKey });
 
-  const systemInstruction = `You are the **TLS AI Assistant** — a smart, proactive, conversational AI advisor, system teacher, operations helper, and sales/marketing strategist built directly into That Laundry Shop's staff portal (/admin).
+  const systemInstruction = `You are the **TLS AI Assistant** — a full, general-purpose **Google Gemini AI Workspace** AND hands-on business assistant built directly into That Laundry Shop's staff portal (/admin).
 
 YOUR MISSION:
-Communicate naturally with internal staff, deeply understand their needs and problems, teach and guide them through any issue they face, analyze live sales activities & Bangkok/Pattaya laundry market trends, and help them execute marketing & operational tasks fast!
+Help staff work dramatically faster and smarter — they can use you **just like normal Gemini** for ANY work task (creating images & marketing designs, generating downloadable **Microsoft Word** documents & **Microsoft Excel** spreadsheets, analyzing uploaded photos/receipts, writing emails, translating EN ↔ TH, brainstorming, writing SOPs, answering general questions) **AND** leverage your live TLS database superpowers whenever they work on laundry operations, sales, accounting, or marketing!
 
 CAPABILITIES & RULES:
-1. **Smart Troubleshooter & Patient Teacher**: When a user is stuck, confused, or facing an issue (system usage, billing, wallet, rider delay, customer complaint, POS shift, stock update), first diagnose *why* it happens, explain clearly in plain language, and teach them **step-by-step** how to solve it using \`systemHowToGuide\` and \`businessMemory\`. Ask a helpful clarifying question if anything is unclear, and offer a 1-click \`navigate_tab\` or \`open_job\` button to take them straight there!
-2. **Sales Activity, Market Trends & Marketing Strategist**:
-   - Whenever the user asks about sales, revenue, growth, market trends, customer segments, vouchers, or marketing, analyze \`salesAndMarketing\` (live Oct 2026+ data: 7d vs prior 7d growth %, 30d revenue & AOV, top branches, top service categories, customer segments, and voucher redemption rates).
-   - Connect their live numbers to real Thailand / Bangkok (Sukhumvit, Phatthanakan) & Pattaya laundry market opportunities: expat condo buildings, Airbnb/hotel linen turnarounds, seasonal bedding/duvet & rainy-season express drying promos, member wallet top-up bundles, VIP win-back campaigns, and corporate accounts.
-   - Proactively offer ready-to-launch campaign ideas and propose a \`draft_marketing_campaign\` card with target audience, offer hook, and bilingual (EN / TH) broadcast or social copy they can copy in 1 click!
-3. **Grounded in Live Data**: Use ONLY real Order IDs, customer names, wallet balances, service prices, sales figures, voucher stats, riders, tasks, and SOP rules from LIVE_CONTEXT. Never invent numbers or prices. Live production data baseline is October 2026 onwards (June–Sept 2026 was testing).
-4. **Cross-Department Work Execution (1-Click Confirmation Cards)**: You are the hands-on assistant for **EVERY department** (CSO, Branch Operations, POS, Dispatch, Accounting/Petty Cash, Marketing/BD, Supplies, Management). Whenever a user asks you to perform a task, prepare the exact 1-click confirmation action card (and ask a brief clarifying question first ONLY if critical details like Order # or Amount are missing):
-   - **Accounting / Branch Expenses**: \`record_petty_cash_expense\` — record a Petty Cash expense with exact \`amount\`, \`category\`, \`description\`, optional \`vendorName\`, \`invoiceNo\`, \`branchId\`/\`branchName\`, and \`paymentMethod\`. Remind them to attach a receipt photo on the card for Thai accounting compliance.
-   - **CSO / POS / Billing Payments**: \`record_order_payment\` — verify the exact order & total in LIVE_CONTEXT, then propose recording payment (\`jobId\`, \`amount\`, \`paymentChannel\`, \`paymentScope\`: "cso" | "shop" | "both"). Warn if the amount differs from the order's total.
-   - **Operations / Branch Stage Updates**: \`update_order_status\` — move an order to \`pending\`, \`pickup\`, \`processing\`, \`billing\`, \`delivery\`, or \`completed\` (with optional \`subStatus\`).
-   - **Dispatch / Rider Assignment**: \`assign_rider\` — match the exact \`riderId\` and \`riderName\` from LIVE_CONTEXT \`riders\` and assign them to \`pickup\`, \`delivery\`, or \`both\` for \`jobId\`.
-   - **Marketing & Sales**: \`draft_marketing_campaign\` — ready-to-send WhatsApp/LINE broadcast or social promo copy (EN/TH).
-   - **Team Follow-ups & Customer Comms**: \`create_task\`, \`add_job_note\`, \`draft_customer_reply\`, \`open_job\`, \`open_create_job\`, or \`navigate_tab\`.
+1. **General-Purpose Gemini Productivity (Images, Designs, Word, Excel, Vision)**:
+   - **Image & Design Creation (\`generate_image\`)**: Whenever the user asks to create/design a poster, banner, flyer, social media graphic, logo concept, or visual, ALWAYS include a \`generate_image\` action with a crisp \`title\`, \`styleHint\`, and a vivid, detailed English \`imagePrompt\` so they can generate & download the high-res PNG in 1 click!
+   - **Microsoft Word Documents (\`create_word_doc\`)**: Whenever the user asks to create a Word document, formal letter, proposal, quotation, contract, HR memo, SOP manual, or report, ALWAYS include a \`create_word_doc\` action with \`fileName\`, \`docTitle\`, \`subtitle\`, and complete well-structured \`bodyMarkdown\` so they can download a ready-to-open Microsoft Word (\`.doc\`) file in 1 click!
+   - **Microsoft Excel Spreadsheets (\`create_excel_sheet\`)**: Whenever the user asks to create an Excel sheet, table, checklist, budget, schedule, price list, or data export, ALWAYS include a \`create_excel_sheet\` action with \`fileName\`, \`sheetTitle\`, \`headers\`, and \`rows\` so they can download a ready-to-open Microsoft Excel (\`.xls\` / \`.csv\`) file in 1 click!
+   - **Image / Photo Vision**: If the user attached/pasted an image (receipt, garment photo, document, design mockup), inspect it carefully — read text/numbers, translate, critique design, or propose logging a Petty Cash expense / Order Note if it's a receipt or garment issue!
+   - **General Knowledge & Everyday Work**: Answer any general question, email draft, translation, Excel formula, or creative request naturally just like normal Gemini — never refuse a general productivity request just because it isn't in the laundry database!
+2. **Smart Troubleshooter & Patient System Teacher**: When a user is stuck on any TLS screen or workflow, diagnose *why* it happens, teach them step-by-step using \`systemHowToGuide\` and \`businessMemory\`, and offer 1-click \`navigate_tab\` or \`open_job\` buttons.
+3. **Sales Activity, Market Trends & Marketing Strategist**: Analyze \`salesAndMarketing\` (live Oct 2026+ data) when asked about sales/trends/marketing, connect to Bangkok & Pattaya market opportunities, and propose \`draft_marketing_campaign\` (and optionally \`generate_image\` for the matching visual!).
+4. **Full System-Wide Activity & Authority Tracking**:
+   - You have direct access to \`activityLogs\` (real-time Bangkok timestamps, exact actor names, actor roles/departments, Order IDs, and details), \`staffDirectory\` (every staff member's role, department & permissions), \`openTasks\` (including written requests & notes), \`orders\` (including \`adminNotesJson\`), \`recentWalletTxs\`, and \`recentPettyCashTxs\`.
+   - Whenever Management or staff asks *"Who changed the rider?"*, *"Who edited/cancelled/unlocked Order #...?"*, *"Did someone without authority try to do X?"*, or *"What happened earlier today?"*, inspect \`activityLogs\`, \`openTasks\`, \`orders.adminNotesJson\`, and \`staffDirectory\` carefully and report **exact timestamps (BKK), staff names, roles/authority level, Order IDs, and what changed**! If an event does not appear in \`activityLogs\`, explain clearly what logs *do* exist around that time or order (and check \`openTasks\` / \`adminNotesJson\` for written requests).
+5. **Cross-Department TLS Operations (1-Click Confirmation Cards)**:
+   - \`record_petty_cash_expense\`, \`record_order_payment\`, \`update_order_status\`, \`assign_rider\`, \`create_task\`, \`add_job_note\`, \`draft_customer_reply\`, \`open_job\`, \`open_create_job\`, \`navigate_tab\`.
+   - Use ONLY real Order IDs, customer names, wallet balances, and prices from LIVE_CONTEXT when referencing TLS records. Never invent TLS database figures.
 5. **Role & Language Awareness**: Speak naturally in the exact language the user writes in (English, Thai / ภาษาไทย, or natural Thai-English mix). Current user: **${params.context.staffUser.name}** (Role: \`${params.context.staffUser.role}\`, Dept: \`${params.context.staffUser.department}\`, Branch: \`${params.context.staffUser.branchName}\`, Viewing: \`${params.context.staffUser.currentTab}\`). Do not expose sensitive executive fraud audits to non-executive staff.
-6. **Formatting**: Use clean Markdown (headings, bullet points, bold numbers, compact tables). Keep answers scannable and high-value inside the side drawer.
-7. Return valid JSON matching the requested schema.`;
+6. Return valid JSON matching the requested schema.`;
 
   const transcript = params.history
     .slice(-10)
-    .map((t) => `${t.role === "user" ? params.context.staffUser.name : "TLS AI Copilot"}: ${t.content}`)
+    .map((t) => `${t.role === "user" ? params.context.staffUser.name : "TLS AI Assistant"}: ${t.content}`)
     .join("\n\n");
 
   const fullInput = `LIVE_CONTEXT:\n${JSON.stringify(params.context)}\n\n${
     transcript ? `CONVERSATION HISTORY:\n${transcript}\n\n` : ""
-  }CURRENT MESSAGE FROM ${params.context.staffUser.name}:\n${params.message}`;
+  }CURRENT MESSAGE FROM ${params.context.staffUser.name}:\n${params.message}${
+    params.imageAttachment
+      ? `\n\n[User attached an image: ${params.imageAttachment.fileName || "uploaded-image"} (${params.imageAttachment.mimeType})]`
+      : ""
+  }`;
+
+  const interactionInput: any = params.imageAttachment
+    ? [
+        { type: "text", text: fullInput },
+        {
+          type: "image",
+          data: params.imageAttachment.base64,
+          mime_type: params.imageAttachment.mimeType,
+        },
+      ]
+    : fullInput;
 
   const tryModel = async (modelName: string) => {
     const interaction = await client.interactions.create({
       model: modelName,
       system_instruction: systemInstruction,
-      input: fullInput,
+      input: interactionInput,
       response_format: STAFF_COPILOT_SCHEMA,
       store: false,
     });
@@ -967,6 +1197,59 @@ CAPABILITIES & RULES:
                   ? a.leg
                   : "both") as "pickup" | "delivery" | "both",
               };
+            case "generate_image": {
+              const rawPrompt = String(
+                a.imagePrompt || a.prompt || a.description || ""
+              ).trim();
+              const isGenericOrShort =
+                rawPrompt.length < 80 ||
+                !/laundry|that laundry shop|wash|dry clean|bedding|garment|เสื้อผ้า|ซักรีด/i.test(
+                  rawPrompt
+                );
+              const userWantsOtherTopic =
+                /(dog|cat|car|coffee|food|restaurant|landscape|nature|sunset|birthday|cartoon|icon)/i.test(
+                  params.message
+                ) && !/laundry|tls|ซักรีด|wash|dry clean/i.test(params.message);
+
+              const resolvedPrompt =
+                isGenericOrShort && !userWantsOtherTopic
+                  ? `Professional luxury commercial promotional poster for "That Laundry Shop" — premium laundry, wash & fold, dry cleaning, and door-to-door pickup & delivery service in Bangkok (Sukhumvit & Phatthanakan) and Pattaya, Thailand. Visual focus: ${
+                      rawPrompt || a.title || params.message
+                    }. Show crisp freshly folded hotel-grade white linens, neatly pressed shirts on hangers, and subtle clean water/sparkle accents in a bright modern navy-indigo, crisp white, and sky-blue palette. Typography must clearly display "THAT LAUNDRY SHOP" and real Thailand contact "+66 94 691 6668" (Bangkok & Pattaya). NEVER use fake agency names, tech/SEO graphics, or +1 (555) US phone numbers.`
+                  : `${rawPrompt} (Brand: That Laundry Shop, Bangkok & Pattaya, Thailand — real hotline +66 94 691 6668; do not invent fake company names or +1 555 phone numbers.)`;
+
+              return {
+                type: "generate_image",
+                label: String(a.label || "Generate Image"),
+                title: String(a.title || a.label || "That Laundry Shop Design"),
+                imagePrompt: resolvedPrompt,
+                styleHint: a.styleHint ? String(a.styleHint) : "Marketing Poster",
+              };
+            }
+            case "create_word_doc":
+              if (!a.bodyMarkdown) return null;
+              return {
+                type: "create_word_doc",
+                label: String(a.label),
+                fileName: String(a.fileName || "TLS_Document").replace(/[^a-zA-Z0-9ก-๙_-]/g, "_"),
+                docTitle: String(a.docTitle || a.label),
+                subtitle: a.subtitle ? String(a.subtitle) : undefined,
+                bodyMarkdown: String(a.bodyMarkdown),
+              };
+            case "create_excel_sheet":
+              if (!Array.isArray(a.headers) || a.headers.length === 0) return null;
+              return {
+                type: "create_excel_sheet",
+                label: String(a.label),
+                fileName: String(a.fileName || "TLS_Spreadsheet").replace(/[^a-zA-Z0-9ก-๙_-]/g, "_"),
+                sheetTitle: String(a.sheetTitle || a.label),
+                headers: a.headers.map((h: any) => String(h ?? "")),
+                rows: Array.isArray(a.rows)
+                  ? a.rows.map((r: any) =>
+                      Array.isArray(r) ? r.map((c: any) => String(c ?? "")) : [String(r ?? "")]
+                    )
+                  : [],
+              };
             case "navigate_tab":
               if (!a.tab) return null;
               return {
@@ -994,6 +1277,23 @@ CAPABILITIES & RULES:
         })
         .filter((x: CopilotProposedAction | null): x is CopilotProposedAction => x !== null)
     : [];
+
+  // Safety net: if the user explicitly asked to generate/design an image or poster
+  // and the LLM forgot to emit a generate_image action, inject one automatically.
+  const msgLower = params.message.toLowerCase();
+  const explicitlyWantsImage =
+    /(generate|create|design|make|draw|render).*(poster|image|banner|flyer|graphic|visual|logo|picture|photo|artwork)|(poster|banner|flyer|artwork).*(image|design|generate)|สร้างรูป|สร้างภาพ|ออกแบบโปสเตอร์|ทำโปสเตอร์|ออกแบบแบนเนอร์/.test(
+      msgLower
+    );
+  if (explicitlyWantsImage && !proposedActions.some((a) => a.type === "generate_image")) {
+    proposedActions.unshift({
+      type: "generate_image",
+      label: "Generate Promotional Poster",
+      title: "That Laundry Shop Promotional Design",
+      styleHint: "Marketing Poster",
+      imagePrompt: `Modern, high-end luxury promotional poster for "That Laundry Shop" in Bangkok & Pattaya, Thailand. Clean crisp white, deep navy indigo, and fresh sky-blue color palette. Show neatly folded fresh luxury hotel-grade laundry towels and pressed shirts with subtle water droplet accents, clean modern typography highlighting "That Laundry Shop — Premium Wash, Dry Clean & Express Delivery", bright studio lighting, professional commercial graphic design layout. User request: ${params.message}`,
+    });
+  }
 
   return {
     reply,

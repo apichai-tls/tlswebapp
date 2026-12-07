@@ -502,38 +502,22 @@ export function isDeliveryTaskLaundryReady(task: any): boolean {
 
 /**
  * Extracts handover mode (`"lobby"` vs `"meetup"`) for Pickup or Delivery leg.
- * Defaults to `"meetup"` unless Lobby/Juristic drop-off is explicitly indicated for that leg,
- * ensuring we never assume early unattended handover unless permitted.
+ * Defaults to `"lobby"` unless Meet up is explicitly selected for that leg,
+ * so orders without an explicit selection follow Lobby by default and switch to Meet up
+ * only when the user selects Meet up on the order.
  */
 export function extractTaskHandoverMode(task: any): HandoverMode {
   const legType: "pickup" | "delivery" =
     (task?.legType || task?.type) === "delivery" ? "delivery" : "pickup";
   const job = task?.job || task;
   const remark = String(job?.remark || task?.remark || "");
-  const loc = String(
-    legType === "delivery"
-      ? job?.dropoffLocation || task?.targetLocation || ""
-      : job?.pickupLocation || task?.targetLocation || ""
-  );
 
   if (legType === "delivery") {
     if (/delivery:\s*meet\s*up/i.test(remark)) return "meetup";
-    if (
-      /delivery:\s*leave\s*at\s*lobby/i.test(remark) ||
-      /ฝากนิติ|ส่งนิติ|ส่งห้องนิติ|วางที่\s*lobby|ฝากไว้ที่\s*lobby/i.test(`${remark} ${loc}`)
-    ) {
-      return "lobby";
-    }
-    return "meetup";
+    return "lobby";
   } else {
     if (/pickup:\s*meet\s*up/i.test(remark)) return "meetup";
-    if (
-      /pickup:\s*leave\s*at\s*lobby/i.test(remark) ||
-      /รับที่นิติ|รับห้องนิติ|รับที่\s*lobby/i.test(`${remark} ${loc}`)
-    ) {
-      return "lobby";
-    }
-    return "meetup";
+    return "lobby";
   }
 }
 

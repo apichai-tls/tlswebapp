@@ -149,13 +149,25 @@ export interface SocialChannelLiveStatus {
   lastCheckedAt: string;
 }
 
+export type QuickReplyCategory =
+  | 'greeting'
+  | 'pickup'
+  | 'ready'
+  | 'delivery'
+  | 'payment'
+  | 'followup'
+  | 'custom';
+
 export interface QuickReplyTemplate {
   id: string;
+  shortcut?: string; // WhatsApp-style /shortcut without leading slash, e.g. "welcome", "pickup", "bill"
   title: string;
   titleTh: string;
-  category: 'greeting' | 'pickup' | 'ready' | 'delivery' | 'payment' | 'followup';
+  category: QuickReplyCategory;
   textEn: string;
   textTh: string;
+  updatedAt?: string;
+  createdByName?: string;
 }
 
 export const SOCIAL_CHANNEL_META: Record<
@@ -267,6 +279,7 @@ export const COUNTRY_CODES_LIST = [
 export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   {
     id: 'tpl_greeting',
+    shortcut: 'welcome',
     title: 'Welcome Greeting',
     titleTh: 'ทักทายลูกค้า',
     category: 'greeting',
@@ -277,6 +290,7 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   },
   {
     id: 'tpl_pickup',
+    shortcut: 'pickup',
     title: 'Pickup Scheduled',
     titleTh: 'นัดรับผ้า',
     category: 'pickup',
@@ -287,6 +301,7 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   },
   {
     id: 'tpl_ready',
+    shortcut: 'ready',
     title: 'Laundry Ready',
     titleTh: 'ซักเสร็จพร้อมส่ง',
     category: 'ready',
@@ -297,6 +312,7 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   },
   {
     id: 'tpl_delivery',
+    shortcut: 'delivery',
     title: 'Rider Out for Delivery',
     titleTh: 'กำลังจัดส่งผ้า',
     category: 'delivery',
@@ -307,6 +323,7 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   },
   {
     id: 'tpl_payment',
+    shortcut: 'bill',
     title: 'Bill & Payment Reminder',
     titleTh: 'แจ้งยอดชำระเงิน',
     category: 'payment',
@@ -317,6 +334,7 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
   },
   {
     id: 'tpl_stain_check',
+    shortcut: 'stain',
     title: 'Special Garment / Stain Care',
     titleTh: 'แจ้งตรวจสอบคราบ/เนื้อผ้า',
     category: 'followup',
@@ -326,3 +344,101 @@ export const DEFAULT_QUICK_TEMPLATES: QuickReplyTemplate[] = [
       '🔍 สวัสดีค่ะคุณ {name} ช่างซักได้ตรวจสอบเนื้อผ้าและพบคราบฝังแน่น/ผ้าชนิดพิเศษ คุณลูกค้าต้องการให้ทางร้านดูแลด้วยโปรแกรมขจัดคราบพิเศษหรือซักแห้งไหมคะ?',
   },
 ];
+
+export type SocialAiReplyMode = 'draft_only' | 'auto_reply' | 'after_hours_only';
+
+export type SocialConversationAiMode = 'inherit' | 'on' | 'paused';
+
+export interface SocialAiReplyConfig {
+  enabled: boolean;
+  mode: SocialAiReplyMode;
+  channels: Record<SocialChannel, boolean>;
+  afterHoursSchedule: {
+    timezone: string;
+    openTime: string; // HH:mm (24h), e.g. "09:00"
+    closeTime: string; // HH:mm (24h), e.g. "20:00"
+    activeDays: number[]; // 0=Sun .. 6=Sat (business open days)
+  };
+  senderDisplayName: string;
+  brandPersona: string;
+  handoffKeywords: string[];
+  sendHandoffHoldingMessage: boolean;
+  pauseOnStaffReplyMinutes: number;
+  skipGroupChats: boolean;
+  maxAutoRepliesPerHourPerChat: number;
+  minConfidenceToAutoSend: number;
+}
+
+export interface SocialConversationAiOverride {
+  mode: SocialConversationAiMode;
+  handoffReason?: string;
+  handoffAt?: string;
+  updatedAt: string;
+  updatedByName?: string;
+}
+
+export interface SocialAiDraftResult {
+  replyText: string;
+  detectedLanguage: string;
+  confidence: number;
+  needsHumanHandoff: boolean;
+  handoffReason?: string;
+  suggestedAction?: string;
+  modelUsed: string;
+  contextUsed: {
+    memoriesCount: number;
+    recentMessagesCount: number;
+    hasCustomerProfile: boolean;
+    activeJobsCount: number;
+  };
+}
+
+export const DEFAULT_SOCIAL_AI_REPLY_CONFIG: SocialAiReplyConfig = {
+  enabled: false,
+  mode: 'draft_only',
+  channels: {
+    whatsapp: true,
+    line: true,
+    email: false,
+    facebook: true,
+    instagram: true,
+    telegram: true,
+    wechat: false,
+  },
+  afterHoursSchedule: {
+    timezone: 'Asia/Bangkok',
+    openTime: '09:00',
+    closeTime: '20:00',
+    activeDays: [0, 1, 2, 3, 4, 5, 6],
+  },
+  senderDisplayName: 'AI Assistant',
+  brandPersona:
+    'Warm, polite, concise concierge for That Laundry Shop & Noname Laundry in Bangkok. Always match the customer language (polite Thai with ค่ะ/นะคะ or natural friendly English). Never invent prices, promo codes, or delivery times not confirmed in the provided business knowledge or order data.',
+  handoffKeywords: [
+    'refund',
+    'complaint',
+    'damaged',
+    'ruined',
+    'missing',
+    'lost',
+    'cancel order',
+    'manager',
+    'speak to human',
+    'talk to staff',
+    'คืนเงิน',
+    'ร้องเรียน',
+    'เสียหาย',
+    'ผ้าขาด',
+    'ผ้าหาย',
+    'หาย',
+    'ยกเลิกออเดอร์',
+    'ผู้จัดการ',
+    'คุยกับพนักงาน',
+    'ติดต่อเจ้าหน้าที่',
+  ],
+  sendHandoffHoldingMessage: true,
+  pauseOnStaffReplyMinutes: 30,
+  skipGroupChats: true,
+  maxAutoRepliesPerHourPerChat: 8,
+  minConfidenceToAutoSend: 0.7,
+};

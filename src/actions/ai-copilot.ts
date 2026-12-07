@@ -1,6 +1,24 @@
 "use server";
 
+import fs from "fs";
+import path from "path";
+import { GoogleGenAI } from "@google/genai";
 import { prisma } from "@/lib/prisma";
+
+let cachedCompanyLogoBase64: string | null = null;
+function loadCompanyLogoBase64(): string | null {
+  if (cachedCompanyLogoBase64 !== null) return cachedCompanyLogoBase64;
+  try {
+    const logoPath = path.join(process.cwd(), "public", "logo.png");
+    if (fs.existsSync(logoPath)) {
+      cachedCompanyLogoBase64 = fs.readFileSync(logoPath).toString("base64");
+      return cachedCompanyLogoBase64;
+    }
+  } catch (err) {
+    console.warn("[AI Image Gen] Could not load public/logo.png:", err);
+  }
+  return null;
+}
 import { assertServerActionAuthorized } from "@/lib/server-auth";
 import { createPettyCashTransactionAction } from "@/actions/db";
 import {
@@ -18,6 +36,7 @@ export async function askStaffCopilotAction(params: {
   message: string;
   history: CopilotTurn[];
   currentTab?: string;
+  imageAttachment?: { base64: string; mimeType: string; fileName?: string } | null;
 }): Promise<{
   success: boolean;
   data?: StaffCopilotResult;
@@ -30,13 +49,13 @@ export async function askStaffCopilotAction(params: {
     });
 
     const cleanMessage = (params.message || "").trim();
-    if (!cleanMessage) {
-      return { success: false, error: "Please enter a message." };
+    if (!cleanMessage && !params.imageAttachment) {
+      return { success: false, error: "Please enter a message or attach an image." };
     }
 
     const [context, routing, resolvedKey] = await Promise.all([
       gatherStaffCopilotContext({
-        message: cleanMessage,
+        message: cleanMessage || "Please analyze this uploaded image.",
         history: Array.isArray(params.history) ? params.history.slice(-10) : [],
         user: {
           id: actor.id,
@@ -53,12 +72,13 @@ export async function askStaffCopilotAction(params: {
     ]);
 
     const result = await runStaffCopilotWithGemini({
-      message: cleanMessage,
+      message: cleanMessage || "Please analyze this uploaded image.",
       history: Array.isArray(params.history) ? params.history.slice(-10) : [],
       context,
       apiKey: resolvedKey.apiKey,
       primaryModel: routing.chat || "gemini-4-hydrogen",
       fallbackModel: routing.fallback || "gemini-2.5-flash",
+      imageAttachment: params.imageAttachment || null,
     });
 
     return { success: true, data: result };
@@ -66,7 +86,147 @@ export async function askStaffCopilotAction(params: {
     console.error("askStaffCopilotAction failed:", error);
     return {
       success: false,
-      error: error?.message || "AI Copilot could not process your request.",
+      error: error?.message || "AI Assistant could not process your request.",
+    };
+  }
+}
+
+export async function executeCopilotGenerateImageAction(params: {
+  prompt: string;
+}): Promise<{
+  success: boolean;
+  data?: { dataUrl: string; mimeType: string; modelUsed: string };
+  error?: string;
+}> {
+  try {
+    await assertServerActionAuthorized({
+      requireWrite: false,
+      forbidRoles: ["rider"],
+    });
+
+    const cleanPrompt = (params.prompt || "").trim();
+    if (!cleanPrompt) {
+      return { success: false, error: "Image prompt is required." };
+    }
+
+    const resolvedKey = await loadResolvedGeminiApiKey();
+    if (!resolvedKey.apiKey) {
+      return {
+        success: false,
+        error: "Gemini API key is not configured. Add it in AI Brain → Models.",
+      };
+    }
+
+    const client = new GoogleGenAI({ apiKey: resolvedKey.apiKey });
+    const companyLogoBase64 = loadCompanyLogoBase64();
+    const finalPrompt = companyLogoBase64
+      ? `MANDATORY COMPANY LOGO RULE: Use ONLY the EXACT provided official "That Laundry Shop" company logo image cleanly and prominently in the header/corner of this design. Do NOT invent, alter, redraw, or substitute any other company logo or emblem.\n\nDESIGN BRIEF:\n${cleanPrompt}`
+      : cleanPrompt;
+
+    const candidateModels = ["gemini-3.1-flash-image", "gemini-2.5-flash-image"];
+    let lastError: string = "Image generation failed";
+
+    for (const modelName of candidateModels) {
+      // Path A: Interactions API (modern) with official company logo reference
+      try {
+        const interactionInput: any = companyLogoBase64
+          ? [
+              { type: "text", text: finalPrompt },
+              { type: "image", data: companyLogoBase64, mime_type: "image/png" },
+            ]
+          : finalPrompt;
+
+        const interaction: any = await client.interactions.create({
+          model: modelName,
+          response_modalities: ["image"],
+          input: interactionInput,
+          store: false,
+        });
+
+        const outputs: any[] = [];
+        if (Array.isArray(interaction?.outputs)) {
+          outputs.push(...interaction.outputs);
+        }
+        if (Array.isArray(interaction?.steps)) {
+          for (const st of interaction.steps) {
+            if (Array.isArray(st?.content)) outputs.push(...st.content);
+          }
+        }
+
+        const imgPart = outputs.find(
+          (item) => item && item.type === "image" && typeof item.data === "string" && item.data.length > 50
+        );
+        if (imgPart) {
+          const mime = imgPart.mime_type || imgPart.mimeType || "image/png";
+          return {
+            success: true,
+            data: {
+              dataUrl: `data:${mime};base64,${imgPart.data}`,
+              mimeType: mime,
+              modelUsed: modelName,
+            },
+          };
+        }
+      } catch (err: any) {
+        lastError = err?.message || String(err);
+        console.warn(`[AI Image Gen · interactions] Model "${modelName}" failed:`, lastError);
+      }
+
+      // Path B: generateContent with responseModalities: ['IMAGE', 'TEXT'] + official company logo
+      try {
+        const partsInput: any[] = [{ text: finalPrompt }];
+        if (companyLogoBase64) {
+          partsInput.push({
+            inlineData: {
+              mimeType: "image/png",
+              data: companyLogoBase64,
+            },
+          });
+        }
+
+        const gcRes: any = await client.models.generateContent({
+          model: modelName,
+          config: {
+            responseModalities: ["IMAGE", "TEXT"],
+          },
+          contents: [
+            {
+              role: "user",
+              parts: partsInput,
+            },
+          ],
+        });
+
+        const parts: any[] = gcRes?.candidates?.[0]?.content?.parts || [];
+        const inlinePart = parts.find(
+          (p) => p?.inlineData?.data && typeof p.inlineData.data === "string" && p.inlineData.data.length > 50
+        );
+        if (inlinePart) {
+          const mime = inlinePart.inlineData.mimeType || "image/png";
+          return {
+            success: true,
+            data: {
+              dataUrl: `data:${mime};base64,${inlinePart.inlineData.data}`,
+              mimeType: mime,
+              modelUsed: modelName,
+            },
+          };
+        }
+      } catch (err: any) {
+        lastError = err?.message || String(err);
+        console.warn(`[AI Image Gen · generateContent] Model "${modelName}" failed:`, lastError);
+      }
+    }
+
+    return {
+      success: false,
+      error: `Could not generate image (${lastError}).`,
+    };
+  } catch (error: any) {
+    console.error("executeCopilotGenerateImageAction failed:", error);
+    return {
+      success: false,
+      error: error?.message || "Image generation failed.",
     };
   }
 }

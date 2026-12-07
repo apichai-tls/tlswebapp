@@ -108,7 +108,7 @@ export async function POST(request: Request) {
       chatMessages: [],
       createdAt: nowIso,
       updatedAt: nowIso,
-      expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+      expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
     };
 
     await saveRemoteSession(session);
@@ -168,7 +168,7 @@ export async function POST(request: Request) {
       quality: "medium",
       createdAt: nowIso,
       updatedAt: nowIso,
-      expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+      expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
     };
 
     device.activeSessionCode = code;

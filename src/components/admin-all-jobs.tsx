@@ -47,6 +47,7 @@ import {
   getThirdPartySummaryText,
   formatRiderOrVendorName,
 } from "@/lib/third-party-vendor";
+import { extractTaskHandoverMode } from "@/lib/route-optimizer";
 
 export type KanbanColumnId = "tba" | "pending" | "pickup" | "billing" | "process" | "delivery" | "completed" | "cancel" | "return" | "topup";
 
@@ -4210,6 +4211,25 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                 {!job.pickupRiderId && !job.deliveryRiderId && !job.riderId && (
                                   <span className="text-[11px] text-slate-400 italic">Unassigned</span>
                                 )}
+                                {!((job.type as string) === "in_store" || (job.source === "pos" && (job.type as string) !== "delivery" && (job.type as string) !== "full_service")) && (
+                                  (() => {
+                                    const activeLeg: "pickup" | "delivery" =
+                                      ["tba", "pending", "pickup"].includes(job.status) ? "pickup" : "delivery";
+                                    const mode = extractTaskHandoverMode({ job, legType: activeLeg });
+                                    return (
+                                      <span
+                                        className={`inline-flex w-fit items-center text-[9px] font-bold px-1.5 py-0.2 rounded border ${
+                                          mode === "meetup"
+                                            ? "bg-rose-50 text-rose-700 border-rose-200"
+                                            : "bg-slate-50 text-slate-600 border-slate-200"
+                                        }`}
+                                        title={`${activeLeg === "pickup" ? "Pickup" : "Delivery"} handover: ${mode === "meetup" ? "Meet up" : "Lobby"}`}
+                                      >
+                                        {mode === "meetup" ? "Meet up" : "Lobby"}
+                                      </span>
+                                    );
+                                  })()
+                                )}
                               </div>
                               <div className="text-[10px] font-medium">
                                 {durationMin !== null ? (
@@ -5185,6 +5205,23 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                 {!job.pickupRiderId && !job.deliveryRiderId && job.riderId && (
                                   <span className="text-[9px] font-bold text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-md border border-slate-200 flex items-center gap-1" title="Rider Assigned"><Truck size={9} /> {(() => { const r = riders.find(r => r.id === job.riderId); return r?.nickname || r?.name || job.riderId; })()}</span>
                                 )}
+                                {!((job.type as string) === "in_store" || (job.source === "pos" && (job.type as string) !== "delivery" && (job.type as string) !== "full_service")) && (() => {
+                                  const activeLeg: "pickup" | "delivery" =
+                                    ["tba", "pending", "pickup"].includes(status) ? "pickup" : "delivery";
+                                  const mode = extractTaskHandoverMode({ job, legType: activeLeg });
+                                  return (
+                                    <span
+                                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border flex items-center gap-0.5 ${
+                                        mode === "meetup"
+                                          ? "bg-rose-50 text-rose-700 border-rose-200"
+                                          : "bg-slate-50 text-slate-600 border-slate-200"
+                                      }`}
+                                      title={`${activeLeg === "pickup" ? "Pickup" : "Delivery"} handover: ${mode === "meetup" ? "Meet up" : "Lobby"}`}
+                                    >
+                                      {mode === "meetup" ? "Meet up" : "Lobby"}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                               <div className="flex items-center gap-1.5 shrink-0">
                                  {durationMin !== null ? (

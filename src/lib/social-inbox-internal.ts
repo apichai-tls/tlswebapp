@@ -2208,6 +2208,19 @@ export async function recordInboundSocialMessageInternal(input: {
       void processPendingSocialMediaJobs().catch(() => {});
     }
 
+    // Fire-and-forget AI Auto-Reply hook for live inbound customer messages (never blocks webhook)
+    if (!input.isHistorySync) {
+      void import('@/lib/ai-brain/social-responder')
+        .then(({ maybeAutoReplyToInboundMessage }) =>
+          maybeAutoReplyToInboundMessage({
+            conversation: committed.conversation,
+            message: committed.message,
+            isHistorySync: input.isHistorySync,
+          })
+        )
+        .catch(() => {});
+    }
+
     return {
       success: true,
       conversation: committed.conversation,

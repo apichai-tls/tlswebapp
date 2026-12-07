@@ -25,6 +25,12 @@ import {
   Receipt,
   Truck,
   RefreshCw,
+  ImagePlus,
+  Download,
+  FileText,
+  FileSpreadsheet,
+  Printer,
+  Palette,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -37,6 +43,7 @@ import {
   executeCopilotRecordPettyCashAction,
   executeCopilotUpdateOrderStatusAction,
   executeCopilotAssignRiderAction,
+  executeCopilotGenerateImageAction,
 } from "@/actions/ai-copilot";
 import type { CopilotProposedAction } from "@/lib/ai-brain/staff-copilot";
 
@@ -45,6 +52,7 @@ interface CopilotMessage {
   role: "user" | "assistant";
   content: string;
   model?: string;
+  attachedImagePreview?: string;
   suggestedFollowUps?: string[];
   proposedActions?: CopilotProposedAction[];
   lookedUpEntities?: {
@@ -52,8 +60,169 @@ interface CopilotMessage {
     customersCount: number;
     servicesCount: number;
     tasksCount: number;
+    activityLogsCount?: number;
     hasSalesMarketingData?: boolean;
   };
+}
+
+function escapeHtmlSafe(str: string): string {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function markdownToSimpleHtml(md: string): string {
+  const lines = (md || "").replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inList = false;
+
+  const fmtInline = (t: string) =>
+    escapeHtmlSafe(t)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/`([^`]+)`/g, "<code style='background:#f1f5f9;padding:1px 4px;border-radius:3px;'>$1</code>");
+
+  for (const line of lines) {
+    const tr = line.trim();
+    if (!tr) {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      continue;
+    }
+    if (/^#{1,3}\s+/.test(tr)) {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      const lvl = tr.startsWith("### ") ? 3 : tr.startsWith("## ") ? 2 : 1;
+      const txt = tr.replace(/^#{1,3}\s+/, "");
+      out.push(
+        `<h${lvl + 1} style="color:#1e293b;margin:14px 0 6px 0;${
+          lvl === 1 ? "border-bottom:1px solid #cbd5e1;padding-bottom:4px;" : ""
+        }">${fmtInline(txt)}</h${lvl + 1}>`
+      );
+      continue;
+    }
+    if (/^(\*|-|•)\s+/.test(tr)) {
+      if (!inList) {
+        out.push("<ul style='margin:6px 0 10px 20px;padding:0;'>");
+        inList = true;
+      }
+      out.push(`<li style="margin:3px 0;">${fmtInline(tr.replace(/^(\*|-|•)\s+/, ""))}</li>`);
+      continue;
+    }
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+    out.push(`<p style="margin:6px 0;line-height:1.6;">${fmtInline(tr)}</p>`);
+  }
+  if (inList) out.push("</ul>");
+  return out.join("\n");
+}
+
+function downloadMicrosoftWordDoc(action: {
+  fileName: string;
+  docTitle: string;
+  subtitle?: string;
+  bodyMarkdown: string;
+}) {
+  const bodyHtml = markdownToSimpleHtml(action.bodyMarkdown);
+  const logoUrl = typeof window !== "undefined" ? `${window.location.origin}/logo.png` : "/logo.png";
+  const wordHtml = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtmlSafe(action.docTitle)}</title>
+  <style>
+    body { font-family: "Calibri", "Sarabun", "Segoe UI", sans-serif; color: #0f172a; font-size: 11pt; line-height: 1.6; margin: 28px; }
+    .header { display: flex; align-items: center; gap: 14px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 18px; }
+    .brand { font-size: 9pt; color: #4f46e5; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; }
+    h1 { font-size: 18pt; color: #0f172a; margin: 4px 0 4px 0; }
+    .sub { font-size: 10pt; color: #64748b; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <img src="${logoUrl}" alt="That Laundry Shop" height="56" style="height:56px;width:auto;" />
+    <div>
+      <div class="brand">That Laundry Shop · Official Document</div>
+      <h1>${escapeHtmlSafe(action.docTitle)}</h1>
+      <div class="sub">${escapeHtmlSafe(action.subtitle || "Prepared via TLS AI Assistant")}</div>
+    </div>
+  </div>
+  ${bodyHtml}
+</body>
+</html>`;
+  const blob = new Blob(["\uFEFF" + wordHtml], { type: "application/msword;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${action.fileName || "TLS_Document"}.doc`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function printWordDocAsPdf(action: {
+  docTitle: string;
+  subtitle?: string;
+  bodyMarkdown: string;
+}) {
+  const win = window.open("", "_blank", "width=900,height=750");
+  if (!win) return;
+  const bodyHtml = markdownToSimpleHtml(action.bodyMarkdown);
+  const logoUrl = `${window.location.origin}/logo.png`;
+  win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8" /><title>${escapeHtmlSafe(
+    action.docTitle
+  )}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#0f172a;padding:32px;max-width:800px;margin:0 auto;font-size:13px;line-height:1.65;}.hdr{display:flex;align-items:center;gap:14px;border-bottom:2px solid #e2e8f0;padding-bottom:12px;margin-bottom:18px;}h1{font-size:22px;margin:0 0 2px;}.sub{color:#64748b;font-size:12px;}</style></head><body><div class="hdr"><img src="${logoUrl}" alt="That Laundry Shop" style="height:56px;width:auto;" /><div><div style="font-size:10px;font-weight:700;color:#4f46e5;text-transform:uppercase;letter-spacing:1px;">That Laundry Shop</div><h1>${escapeHtmlSafe(
+    action.docTitle
+  )}</h1><div class="sub">${escapeHtmlSafe(action.subtitle || new Date().toLocaleDateString())}</div></div></div>${bodyHtml}</body></html>`);
+  win.document.close();
+  win.focus();
+  setTimeout(() => win.print(), 250);
+}
+
+function downloadMicrosoftExcel(
+  action: { fileName: string; sheetTitle: string; headers: string[]; rows: string[][] },
+  format: "xls" | "csv"
+) {
+  if (format === "csv") {
+    const esc = (v: string) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const lines = [
+      action.headers.map(esc).join(","),
+      ...action.rows.map((r) => r.map(esc).join(",")),
+    ];
+    const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${action.fileName || "TLS_Sheet"}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return;
+  }
+
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+<head><meta charset="utf-8" /><style>table{border-collapse:collapse;font-family:Calibri,Sarabun,sans-serif;font-size:11pt;}th{background:#1e293b;color:#ffffff;font-weight:bold;border:1px solid #cbd5e1;padding:6px 10px;}td{border:1px solid #cbd5e1;padding:5px 10px;}</style></head>
+<body>
+  <h3>${escapeHtmlSafe(action.sheetTitle)}</h3>
+  <table>
+    <thead><tr>${action.headers.map((h) => `<th>${escapeHtmlSafe(h)}</th>`).join("")}</tr></thead>
+    <tbody>${action.rows
+      .map((r) => `<tr>${r.map((c) => `<td>${escapeHtmlSafe(c)}</td>`).join("")}</tr>`)
+      .join("")}</tbody>
+  </table>
+</body></html>`;
+  const blob = new Blob(["\uFEFF" + html], { type: "application/vnd.ms-excel;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${action.fileName || "TLS_Sheet"}.xls`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 interface AdminAiCopilotProps {
@@ -134,10 +303,10 @@ function getStarterPrompts(activeTab: string): string[] {
       ];
     default:
       return [
-        "Record a payment for an order or log a petty cash expense",
-        "What orders are stuck, unpaid, or need a rider assigned right now?",
-        "Analyze our recent sales trends, top services, and suggest a marketing campaign",
-        "Guide me step-by-step on how to use this screen and solve common issues",
+        "Design & generate a promotional poster image for That Laundry Shop",
+        "Create a Microsoft Word corporate quotation letter or SOP document",
+        "Create a Microsoft Excel checklist or pricing sheet to download",
+        "Record a payment / petty cash expense or check stuck orders",
       ];
   }
 }
@@ -155,15 +324,25 @@ export function AdminAiCopilot({
   const [loading, setLoading] = useState(false);
   const [executingKey, setExecutingKey] = useState<string | null>(null);
   const [executedKeys, setExecutedKeys] = useState<Record<string, string>>({});
+  const [generatedImages, setGeneratedImages] = useState<
+    Record<string, { dataUrl: string; modelUsed: string }>
+  >({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [attachedImage, setAttachedImage] = useState<{
+    base64: string;
+    mimeType: string;
+    previewUrl: string;
+    fileName: string;
+  } | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const staffName = currentUser?.name || currentUser?.email?.split("@")[0] || "there";
 
   const makeWelcomeMessage = (): CopilotMessage => ({
     id: "welcome",
     role: "assistant",
-    content: `Hi **${staffName}**! 👋 I'm your **TLS AI Assistant** — your hands-on work assistant across every department.\n\nJust tell me what you need done:\n- **Accounting & Payments** — record order payments & log petty cash expenses\n- **Operations & Dispatch** — move order stages, assign riders, add order notes & create tasks\n- **CSO, Sales & Marketing** — look up orders/customers/prices, draft EN/TH replies, analyze sales trends & build promo campaigns\n- **System Coach** — step-by-step guidance whenever you're stuck\n\n*Chat with me naturally in English or ภาษาไทย!*`,
-    suggestedFollowUps: getStarterPrompts(activeTab).slice(0, 3),
+    content: `Hi **${staffName}**! 👋 I'm your **TLS AI Assistant** — your all-in-one **Google Gemini Workspace** inside That Laundry Shop.\n\nUse me just like normal Gemini + your live business assistant:\n- **Images & Designs** — generate marketing posters, banners & visuals (download PNG) or paste/upload any photo for AI to analyze\n- **Microsoft Word & Excel** — create formatted **Word (.doc)** letters/SOPs/proposals & **Excel (.xls/.csv)** spreadsheets in 1 click\n- **Daily TLS Work** — record payments & petty cash, assign riders, move orders, create tasks, analyze sales trends & guide you step-by-step\n\n*Ask anything in English or ภาษาไทย — or paste a screenshot/receipt!*`,
+    suggestedFollowUps: getStarterPrompts(activeTab).slice(0, 4),
   });
 
   const [messages, setMessages] = useState<CopilotMessage[]>(() => [makeWelcomeMessage()]);
@@ -181,19 +360,47 @@ export function AdminAiCopilot({
 
   if (!currentUser || (currentUser.role || "").trim().toLowerCase() === "rider") return null;
 
+  const handleImageFile = (file: File | null | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Please select an image file (PNG, JPG, WebP)");
+      return;
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      toast.error("Image must be under 6 MB");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const commaIdx = dataUrl.indexOf(",");
+      if (commaIdx === -1) return;
+      setAttachedImage({
+        base64: dataUrl.slice(commaIdx + 1),
+        mimeType: file.type || "image/png",
+        previewUrl: dataUrl,
+        fileName: file.name || "pasted-image.png",
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSend = async (customText?: string) => {
     const text = (customText ?? input).trim();
-    if (!text || loading) return;
+    const pendingImg = customText ? null : attachedImage;
+    if ((!text && !pendingImg) || loading) return;
 
     const userMsg: CopilotMessage = {
       id: `u-${Date.now()}`,
       role: "user",
-      content: text,
+      content: text || "Please analyze this image.",
+      attachedImagePreview: pendingImg?.previewUrl,
     };
 
     const nextMessages = [...messages, userMsg];
     setMessages(nextMessages);
     setInput("");
+    setAttachedImage(null);
     if (textareaRef.current) {
       textareaRef.current.style.height = "60px";
     }
@@ -206,14 +413,22 @@ export function AdminAiCopilot({
         .map((m) => ({ role: m.role, content: m.content }));
 
       const res = await askStaffCopilotAction({
-        message: text,
+        message: text || "Please analyze this image.",
         history: history.slice(0, -1),
         currentTab: activeTab,
+        imageAttachment: pendingImg
+          ? {
+              base64: pendingImg.base64,
+              mimeType: pendingImg.mimeType,
+              fileName: pendingImg.fileName,
+            }
+          : null,
       });
 
       if (res.success && res.data) {
+        const aiMsgId = `a-${Date.now()}`;
         const aiMsg: CopilotMessage = {
-          id: `a-${Date.now()}`,
+          id: aiMsgId,
           role: "assistant",
           content: res.data.reply,
           model: res.data.modelUsed,
@@ -222,6 +437,41 @@ export function AdminAiCopilot({
           lookedUpEntities: res.data.lookedUpEntities,
         };
         setMessages((prev) => [...prev, aiMsg]);
+
+        // Auto-generate any proposed image immediately so the user sees the poster without an extra click
+        const imgIdx = (res.data.proposedActions || []).findIndex(
+          (a) => a.type === "generate_image"
+        );
+        if (imgIdx !== -1) {
+          const imgAct = res.data.proposedActions[imgIdx];
+          if (imgAct.type === "generate_image") {
+            const autoKey = `${aiMsgId}-act-${imgIdx}`;
+            setExecutingKey(autoKey);
+            executeCopilotGenerateImageAction({ prompt: imgAct.imagePrompt })
+              .then((imgRes) => {
+                if (imgRes.success && imgRes.data) {
+                  setGeneratedImages((prev) => ({
+                    ...prev,
+                    [autoKey]: {
+                      dataUrl: imgRes.data!.dataUrl,
+                      modelUsed: imgRes.data!.modelUsed,
+                    },
+                  }));
+                  setTimeout(() => {
+                    scrollRef.current?.scrollTo({
+                      top: scrollRef.current.scrollHeight,
+                      behavior: "smooth",
+                    });
+                  }, 150);
+                } else {
+                  toast.error(imgRes.error || "Could not auto-generate image");
+                }
+              })
+              .finally(() => {
+                setExecutingKey((cur) => (cur === autoKey ? null : cur));
+              });
+          }
+        }
       } else {
         toast.error(res.error || "AI Copilot could not respond");
       }
@@ -415,6 +665,30 @@ export function AdminAiCopilot({
       } finally {
         setExecutingKey(null);
       }
+      return;
+    }
+
+    if (action.type === "generate_image") {
+      setExecutingKey(actionKey);
+      try {
+        const res = await executeCopilotGenerateImageAction({
+          prompt: action.imagePrompt,
+        });
+        if (res.success && res.data) {
+          setGeneratedImages((prev) => ({
+            ...prev,
+            [actionKey]: {
+              dataUrl: res.data!.dataUrl,
+              modelUsed: res.data!.modelUsed,
+            },
+          }));
+          toast.success(`Image generated via ${res.data.modelUsed}!`);
+        } else {
+          toast.error(res.error || "Image generation failed");
+        }
+      } finally {
+        setExecutingKey(null);
+      }
     }
   };
 
@@ -442,7 +716,7 @@ export function AdminAiCopilot({
       {/* Slide-Over Conversational AI Copilot Drawer */}
       {open && (
         <div
-          className={`fixed top-0 right-0 bottom-0 z-50 flex flex-col bg-white border-l border-slate-200 shadow-2xl transition-all duration-200 w-full ${
+          className={`fixed top-0 right-0 bottom-0 z-[120] flex flex-col bg-white border-l border-slate-200 shadow-2xl transition-all duration-200 w-full ${
             expanded ? "sm:w-[680px]" : "sm:w-[460px]"
           }`}
         >
@@ -509,8 +783,12 @@ export function AdminAiCopilot({
                   msg.lookedUpEntities.customersCount > 0 ||
                   msg.lookedUpEntities.servicesCount > 0 ||
                   msg.lookedUpEntities.tasksCount > 0 ||
+                  (msg.lookedUpEntities.activityLogsCount ?? 0) > 0 ||
                   msg.lookedUpEntities.hasSalesMarketingData)
                   ? [
+                      (msg.lookedUpEntities.activityLogsCount ?? 0) > 0
+                        ? `${msg.lookedUpEntities.activityLogsCount} activity logs`
+                        : null,
                       msg.lookedUpEntities.hasSalesMarketingData ? "sales & marketing trends" : null,
                       msg.lookedUpEntities.ordersCount > 0
                         ? `${msg.lookedUpEntities.ordersCount} orders`
@@ -546,7 +824,16 @@ export function AdminAiCopilot({
                       }`}
                     >
                       {isUser ? (
-                        <div>{msg.content}</div>
+                        <div className="space-y-2">
+                          {msg.attachedImagePreview && (
+                            <img
+                              src={msg.attachedImagePreview}
+                              alt="Uploaded attachment"
+                              className="max-h-44 rounded-xl border border-white/20 object-contain bg-black/20"
+                            />
+                          )}
+                          <div>{msg.content}</div>
+                        </div>
                       ) : (
                         <>
                           {lookupSummary && (
@@ -979,6 +1266,207 @@ export function AdminAiCopilot({
                                   );
                                 }
 
+                                if (act.type === "generate_image") {
+                                  const genImg = generatedImages[actionKey];
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-fuchsia-200 bg-fuchsia-50/40 p-3 space-y-2.5"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-fuchsia-800 flex items-center gap-1">
+                                          <Palette size={12} />
+                                          AI Image &amp; Design Studio
+                                        </span>
+                                        {act.styleHint && (
+                                          <span className="px-2 py-0.5 rounded-md bg-white border border-fuchsia-200 text-fuchsia-700 text-[9.5px] font-bold">
+                                            {act.styleHint}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-xs font-black text-slate-900">
+                                        {act.title}
+                                      </div>
+                                      {genImg ? (
+                                        <div className="space-y-2">
+                                          <div className="rounded-xl overflow-hidden border border-fuchsia-200 bg-white shadow-xs">
+                                            <img
+                                              src={genImg.dataUrl}
+                                              alt={act.title}
+                                              className="w-full h-auto max-h-80 object-contain bg-slate-50"
+                                            />
+                                          </div>
+                                          <div className="flex items-center gap-1.5">
+                                            <a
+                                              href={genImg.dataUrl}
+                                              download={`${act.title.replace(/[^a-zA-Z0-9ก-๙_-]/g, "_")}.png`}
+                                              className="flex-1 h-8 inline-flex items-center justify-center gap-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-700 text-white text-[11px] font-bold transition-colors"
+                                            >
+                                              <Download size={12} /> Download PNG
+                                            </a>
+                                            <Button
+                                              type="button"
+                                              size="sm"
+                                              variant="outline"
+                                              disabled={isBusy}
+                                              onClick={() => handleExecuteAction(actionKey, act)}
+                                              className="h-8 px-2.5 rounded-lg text-[11px] font-bold cursor-pointer"
+                                            >
+                                              {isBusy ? <Loader2 size={12} className="animate-spin" /> : "Regenerate"}
+                                            </Button>
+                                          </div>
+                                        </div>
+                                      ) : isBusy ? (
+                                        <div className="rounded-xl border border-fuchsia-200 bg-white p-6 flex flex-col items-center justify-center gap-2 text-center">
+                                          <Loader2 size={24} className="animate-spin text-fuchsia-600" />
+                                          <div className="text-xs font-black text-fuchsia-900">
+                                            Rendering your poster image with Gemini...
+                                          </div>
+                                          <p className="text-[10.5px] text-slate-500">
+                                            This usually takes 5–10 seconds.
+                                          </p>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <p className="text-[11px] text-slate-600 bg-white/80 border border-fuchsia-100 rounded-lg p-2 leading-relaxed">
+                                            {act.imagePrompt}
+                                          </p>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            disabled={isBusy}
+                                            onClick={() => handleExecuteAction(actionKey, act)}
+                                            className="w-full h-8 bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-700 hover:to-indigo-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                          >
+                                            <Sparkles size={12} />
+                                            <span>Generate Image ({act.label})</span>
+                                          </Button>
+                                        </>
+                                      )}
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "create_word_doc") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-blue-800 flex items-center gap-1">
+                                          <FileText size={12} />
+                                          Microsoft Word Document
+                                        </span>
+                                        <span className="font-mono text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-white border border-blue-200 text-blue-700">
+                                          {act.fileName}.doc
+                                        </span>
+                                      </div>
+                                      <div className="text-xs font-black text-slate-900">
+                                        {act.docTitle}
+                                      </div>
+                                      {act.subtitle && (
+                                        <div className="text-[10.5px] text-slate-500">
+                                          {act.subtitle}
+                                        </div>
+                                      )}
+                                      <div className="flex items-center gap-1.5 pt-0.5">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          onClick={() => {
+                                            downloadMicrosoftWordDoc(act);
+                                            toast.success(`Downloaded ${act.fileName}.doc for Microsoft Word!`);
+                                          }}
+                                          className="flex-1 h-8 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          <Download size={12} /> Download Word (.doc)
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => printWordDocAsPdf(act)}
+                                          className="h-8 px-2.5 rounded-lg text-[11px] font-bold gap-1 cursor-pointer"
+                                        >
+                                          <Printer size={11} /> PDF
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
+                                if (act.type === "create_excel_sheet") {
+                                  return (
+                                    <div
+                                      key={actionKey}
+                                      className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-black uppercase text-emerald-800 flex items-center gap-1">
+                                          <FileSpreadsheet size={12} />
+                                          Microsoft Excel Spreadsheet
+                                        </span>
+                                        <span className="font-mono text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-700">
+                                          {act.rows.length} rows · {act.headers.length} cols
+                                        </span>
+                                      </div>
+                                      <div className="text-xs font-black text-slate-900">
+                                        {act.sheetTitle}
+                                      </div>
+                                      <div className="overflow-x-auto rounded-lg border border-emerald-200/80 bg-white max-h-36">
+                                        <table className="w-full text-left border-collapse text-[10.5px]">
+                                          <thead>
+                                            <tr className="bg-slate-100 border-b border-slate-200">
+                                              {act.headers.slice(0, 5).map((h, i) => (
+                                                <th key={i} className="px-2 py-1 font-bold text-slate-700 whitespace-nowrap">
+                                                  {h}
+                                                </th>
+                                              ))}
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-100">
+                                            {act.rows.slice(0, 4).map((r, ri) => (
+                                              <tr key={ri}>
+                                                {r.slice(0, 5).map((cell, ci) => (
+                                                  <td key={ci} className="px-2 py-1 text-slate-600 truncate max-w-[110px]">
+                                                    {cell}
+                                                  </td>
+                                                ))}
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                      <div className="flex items-center gap-1.5">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          onClick={() => {
+                                            downloadMicrosoftExcel(act, "xls");
+                                            toast.success(`Downloaded ${act.fileName}.xls for Microsoft Excel!`);
+                                          }}
+                                          className="flex-1 h-8 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold gap-1.5 cursor-pointer"
+                                        >
+                                          <Download size={12} /> Download Excel (.xls)
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => {
+                                            downloadMicrosoftExcel(act, "csv");
+                                            toast.success(`Downloaded ${act.fileName}.csv!`);
+                                          }}
+                                          className="h-8 px-2.5 rounded-lg text-[11px] font-bold cursor-pointer"
+                                        >
+                                          CSV
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
                                 if (act.type === "open_job") {
                                   return (
                                     <Button
@@ -1095,8 +1583,18 @@ export function AdminAiCopilot({
             )}
           </div>
 
-          {/* Multi-Line Auto-Growing Composer */}
+          {/* Multi-Line Auto-Growing Composer with Image Upload & Ctrl+V Paste */}
           <div className="p-3 border-t border-slate-200 bg-white shrink-0">
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                handleImageFile(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1104,11 +1602,46 @@ export function AdminAiCopilot({
               }}
               className="rounded-2xl border border-slate-200 bg-slate-50/70 focus-within:bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-100 transition-all p-2 space-y-1.5"
             >
+              {attachedImage && (
+                <div className="flex items-center gap-2 px-1.5 pt-1">
+                  <div className="relative inline-flex items-center gap-2 bg-indigo-50 border border-indigo-200 rounded-xl p-1.5 pr-7">
+                    <img
+                      src={attachedImage.previewUrl}
+                      alt="Attachment preview"
+                      className="w-10 h-10 rounded-lg object-cover border border-indigo-200"
+                    />
+                    <span className="text-[11px] font-bold text-indigo-900 max-w-[180px] truncate">
+                      {attachedImage.fileName}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAttachedImage(null)}
+                      className="absolute top-1 right-1 p-0.5 rounded-full bg-white text-slate-500 hover:text-rose-600 cursor-pointer"
+                      title="Remove image"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 rows={2}
                 value={input}
                 disabled={loading}
+                onPaste={(e) => {
+                  const items = e.clipboardData?.items;
+                  if (!items) return;
+                  for (const item of Array.from(items)) {
+                    if (item.type.startsWith("image/")) {
+                      e.preventDefault();
+                      handleImageFile(item.getAsFile());
+                      toast.success("Image pasted — ask Gemini anything about it!");
+                      break;
+                    }
+                  }
+                }}
                 onChange={(e) => {
                   setInput(e.target.value);
                   const el = e.target;
@@ -1118,22 +1651,34 @@ export function AdminAiCopilot({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    if (input.trim() && !loading) {
+                    if ((input.trim() || attachedImage) && !loading) {
                       handleSend();
                     }
                   }
                 }}
-                placeholder="Ask anything or describe the task you need help with (EN / ภาษาไทย)..."
+                placeholder="Ask Gemini anything — create images, Word/Excel docs, paste receipts, or manage TLS tasks (EN / ภาษาไทย)..."
                 className="w-full min-h-[60px] max-h-[150px] resize-none bg-transparent px-1.5 py-1 text-[12.5px] leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none"
               />
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
-                <span className="text-[10px] text-slate-400 pl-1">
-                  Enter to send · Shift+Enter new line
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => imageInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer"
+                    title="Upload photo, receipt, or design reference (or Ctrl+V paste)"
+                  >
+                    <ImagePlus size={14} />
+                    <span>Photo</span>
+                  </button>
+                  <span className="hidden sm:inline text-[10px] text-slate-400">
+                    · Enter to send · Ctrl+V paste image
+                  </span>
+                </div>
                 <Button
                   type="submit"
                   size="sm"
-                  disabled={loading || !input.trim()}
+                  disabled={loading || (!input.trim() && !attachedImage)}
                   className="h-8 px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold gap-1.5 cursor-pointer"
                 >
                   {loading ? <Loader2 size={13} className="animate-spin" /> : <Send size={12} />}

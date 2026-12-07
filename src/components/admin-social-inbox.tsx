@@ -41,7 +41,11 @@ import {
   RotateCcw,
   UserPlus,
   Type,
+  Bot,
+  ShieldAlert,
 } from 'lucide-react';
+import { SocialAiReplyModal } from '@/components/social-ai-reply-modal';
+import { SocialQuickRepliesModal } from '@/components/social-quick-replies-modal';
 import AdminFeeCalculator, { type CalculatorOrderPayload } from '@/components/admin-fee-calculator';
 import { AdminCustomerDialog } from '@/components/admin-customer-dialog';
 import { LocationInput } from '@/components/location-input';
@@ -70,7 +74,22 @@ import {
   COUNTRY_CODES_LIST,
   DEFAULT_QUICK_TEMPLATES,
   QuickReplyTemplate,
+  DEFAULT_SOCIAL_AI_REPLY_CONFIG,
+  SocialAiDraftResult,
+  SocialAiReplyConfig,
+  SocialConversationAiMode,
+  SocialConversationAiOverride,
 } from '@/types/social-inbox';
+import {
+  getSocialAiReplyStateAction,
+  saveSocialAiReplyConfigAction,
+  setConversationAiModeAction,
+  generateSocialAiDraftAction,
+} from '@/actions/social-ai-reply';
+import {
+  getQuickReplyTemplatesAction,
+  saveQuickReplyTemplatesAction,
+} from '@/actions/social-quick-replies';
 import {
   formatPhoneForWhatsApp,
   buildWhatsAppUrl,
@@ -416,6 +435,9 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const [replyingTo, setReplyingTo] = useState<SocialMessageReplyRef | null>(null);
   const [showTemplatesBar, setShowTemplatesBar] = useState(true);
   const [templateLang, setTemplateLang] = useState<'en' | 'th' | 'both'>('en');
+  const [quickTemplates, setQuickTemplates] = useState<QuickReplyTemplate[]>(DEFAULT_QUICK_TEMPLATES);
+  const [isQuickRepliesModalOpen, setIsQuickRepliesModalOpen] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [openWaWebOnSend, setOpenWaWebOnSend] = useState(false);
   const [sendingMsg, setSendingMsg] = useState(false);
   const sendingMsgRef = useRef(false);
@@ -465,6 +487,164 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   // Modal 4: Channel Settings & Webhook Configuration
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+
+  // AI Customer Responder (Draft + Auto-Reply + Smart Handoff)
+  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
+  const [aiConfig, setAiConfig] = useState<SocialAiReplyConfig>(DEFAULT_SOCIAL_AI_REPLY_CONFIG);
+  const [aiOverrides, setAiOverrides] = useState<Record<string, SocialConversationAiOverride>>({});
+  const [aiGeminiConfigured, setAiGeminiConfigured] = useState(true);
+  const [aiIsAfterHoursNow, setAiIsAfterHoursNow] = useState(false);
+  const [generatingAiDraft, setGeneratingAiDraft] = useState(false);
+  const [lastAiDraftMeta, setLastAiDraftMeta] = useState<SocialAiDraftResult | null>(null);
+  const [updatingConvAiMode, setUpdatingConvAiMode] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getSocialAiReplyStateAction().then((res) => {
+      if (!active || !res.success) return;
+      if (res.config) setAiConfig(res.config);
+      if (res.overrides) setAiOverrides(res.overrides);
+      if (typeof res.geminiConfigured === 'boolean') setAiGeminiConfigured(res.geminiConfigured);
+      if (typeof res.isAfterHoursNow === 'boolean') setAiIsAfterHoursNow(res.isAfterHoursNow);
+    });
+    void getQuickReplyTemplatesAction().then((res) => {
+      if (!active) return;
+      if (res.templates && res.templates.length > 0) {
+        setQuickTemplates(res.templates);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveQuickTemplates = async (next: QuickReplyTemplate[]): Promise<boolean> => {
+    const res = await saveQuickReplyTemplatesAction(next);
+    if (res.success && res.templates) {
+      setQuickTemplates(res.templates);
+      toast.success('Quick replies saved to system');
+      return true;
+    }
+    toast.error(res.error || 'Failed to save quick replies');
+    return false;
+  };
+
+  // WhatsApp-style /shortcut quick reply lookup when typing "/" at start of composer
+  const slashQuery = useMemo(() => {
+    if (!composerText.startsWith('/')) return null;
+    if (/[\s\n]/.test(composerText)) return null;
+    return composerText.slice(1).toLowerCase();
+  }, [composerText]);
+
+  const slashMatches = useMemo(() => {
+    if (slashQuery === null) return [];
+    return quickTemplates
+      .filter((t) => {
+        if (!slashQuery) return true;
+        return (
+          (t.shortcut || '').toLowerCase().includes(slashQuery) ||
+          t.title.toLowerCase().includes(slashQuery) ||
+          (t.titleTh || '').toLowerCase().includes(slashQuery)
+        );
+      })
+      .slice(0, 8);
+  }, [slashQuery, quickTemplates]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashQuery]);
+
+  useEffect(() => {
+    setLastAiDraftMeta(null);
+  }, [selectedConvId]);
+
+  const handleSaveAiConfig = async (next: SocialAiReplyConfig) => {
+    const res = await saveSocialAiReplyConfigAction(next);
+    if (res.success && res.config) {
+      setAiConfig(res.config);
+      if (typeof res.isAfterHoursNow === 'boolean') setAiIsAfterHoursNow(res.isAfterHoursNow);
+      toast.success(
+        res.config.mode === 'draft_only'
+          ? 'AI Reply set to Draft Only mode'
+          : res.config.mode === 'after_hours_only'
+          ? 'AI After-Hours Auto-Reply saved'
+          : 'AI Full Auto-Reply enabled'
+      );
+    } else {
+      toast.error(res.error || 'Failed to save AI settings');
+    }
+  };
+
+  const handleUpdateConvAiMode = async (
+    conversationId: string,
+    mode: SocialConversationAiMode,
+    clearHandoff = false
+  ) => {
+    setUpdatingConvAiMode(true);
+    try {
+      const res = await setConversationAiModeAction({ conversationId, mode, clearHandoff });
+      if (res.success && res.overrides) {
+        setAiOverrides(res.overrides);
+        if (clearHandoff) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === conversationId
+                ? { ...c, tags: (c.tags || []).filter((t) => t !== 'ai_handoff') }
+                : c
+            )
+          );
+        }
+        toast.success(
+          clearHandoff
+            ? mode === 'paused'
+              ? 'Handoff acknowledged — AI stays paused for this chat'
+              : 'Handoff cleared — AI resumed for this chat'
+            : mode === 'on'
+            ? 'AI Auto-Reply forced ON for this chat'
+            : mode === 'paused'
+            ? 'AI Auto-Reply PAUSED for this chat'
+            : 'Chat reset to global AI Auto-Reply setting'
+        );
+      } else {
+        toast.error(res.error || 'Failed to update AI mode');
+      }
+    } finally {
+      setUpdatingConvAiMode(false);
+    }
+  };
+
+  const handleGenerateAiDraft = async (tone: 'friendly' | 'concise' | 'formal' = 'friendly') => {
+    if (!activeConversation) return;
+    setGeneratingAiDraft(true);
+    try {
+      const res = await generateSocialAiDraftAction({
+        conversationId: activeConversation.id,
+        tone,
+      });
+      if (res.success && res.draft) {
+        setComposerText(res.draft.replyText);
+        setLastAiDraftMeta(res.draft);
+        setTimeout(() => {
+          composerTextareaRef.current?.focus();
+        }, 30);
+        if (res.draft.needsHumanHandoff) {
+          toast.warning(
+            `AI Draft ready (review carefully — ${res.draft.handoffReason || 'needs human review'})`
+          );
+        } else {
+          toast.success(
+            `AI Draft ready (${res.draft.detectedLanguage.toUpperCase()} • ${Math.round(
+              res.draft.confidence * 100
+            )}% confidence)`
+          );
+        }
+      } else {
+        toast.error(res.error || 'Could not generate AI draft');
+      }
+    } finally {
+      setGeneratingAiDraft(false);
+    }
+  };
   const [testingGmail, setTestingGmail] = useState(false);
   const [syncingGmail, setSyncingGmail] = useState(false);
   const [waQrState, setWaQrState] = useState<WhatsAppQrState | null>(null);
@@ -1768,6 +1948,23 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                     👁️ {conv.lastReadByName.replace(/\s*\(WhatsApp.*\)$/i, '')}
                   </span>
                 )}
+                {(Boolean(aiOverrides[conv.id]?.handoffReason) ||
+                  conv.tags?.includes('ai_handoff')) && (
+                  <span
+                    className="text-[9px] font-black px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300/80 shrink-0"
+                    title={aiOverrides[conv.id]?.handoffReason || 'AI Smart Handoff — needs staff attention'}
+                  >
+                    ⚠️ Handoff
+                  </span>
+                )}
+                {aiOverrides[conv.id]?.mode === 'on' && !aiOverrides[conv.id]?.handoffReason && (
+                  <span
+                    className="text-[9px] font-black px-1.5 py-0.2 rounded bg-violet-100 text-violet-700 border border-violet-200 shrink-0"
+                    title="AI Auto-Reply forced ON for this chat"
+                  >
+                    ✨ AI
+                  </span>
+                )}
                 {conv.unreadCount > 0 && (
                   <span className="ml-auto px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px] font-black shadow-2xs">
                     {conv.unreadCount}
@@ -1779,7 +1976,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         </div>
       );
     });
-  }, [visibleConversations, selectedConvId, fontScale, getDisplayPhone, handleSelectConversation, prefetchConversationMessages, messageSearchHits, deferredSearchQuery, customerIndex]);
+  }, [visibleConversations, selectedConvId, fontScale, getDisplayPhone, handleSelectConversation, prefetchConversationMessages, messageSearchHits, deferredSearchQuery, customerIndex, aiOverrides]);
 
   // Linked CRM Customer & Jobs for the Right Panel — O(1) instant lookup
   const linkedCustomer = useMemo(() => {
@@ -2384,7 +2581,13 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
             {/* Sender Header (only shown on first bubble of a consecutive group) */}
             {!isGroupedWithPrev && (
               <div className="flex items-center gap-1.5 mb-1 px-1">
-                <span className={`${fontScale.msgMeta} font-bold text-slate-600`}>
+                <span className={`${fontScale.msgMeta} font-bold text-slate-600 inline-flex items-center gap-1`}>
+                  {isOutbound && msg.senderRole === 'ai' && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded-full bg-violet-100 text-violet-700 border border-violet-200 text-[9px] font-black">
+                      <Sparkles size={9} />
+                      AI
+                    </span>
+                  )}
                   {isOutbound
                     ? msg.senderName || 'That Laundry Shop'
                     : linkedCustomer?.name &&
@@ -3420,6 +3623,31 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <Button
               size="sm"
+              variant="outline"
+              onClick={() => setIsAiSettingsOpen(true)}
+              className={`h-8 px-2.5 font-bold text-xs rounded-xl gap-1.5 cursor-pointer border transition-colors ${
+                aiConfig.enabled && aiConfig.mode === 'auto_reply'
+                  ? 'bg-violet-600 hover:bg-violet-700 text-white border-violet-600 shadow-2xs'
+                  : aiConfig.enabled && aiConfig.mode === 'after_hours_only'
+                  ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-300'
+                  : 'bg-violet-50/70 hover:bg-violet-100 text-violet-800 border-violet-200'
+              }`}
+              title="Configure AI Customer Responder (Draft, Full Auto-Reply, After-Hours, Smart Handoff)"
+            >
+              <Sparkles size={12} />
+              <span className="hidden sm:inline">
+                {aiConfig.enabled && aiConfig.mode === 'auto_reply'
+                  ? 'AI Auto: ON'
+                  : aiConfig.enabled && aiConfig.mode === 'after_hours_only'
+                  ? aiIsAfterHoursNow
+                    ? 'AI After-Hrs: ON'
+                    : 'AI: After-Hrs'
+                  : 'AI Reply'}
+              </span>
+            </Button>
+
+            <Button
+              size="sm"
               onClick={() => setIsNewWhatsAppOpen(true)}
               className="h-8 px-3 bg-[#25D366] hover:bg-[#1ebe5d] text-slate-950 font-black text-xs rounded-xl shadow-2xs gap-1.5 cursor-pointer"
             >
@@ -4145,6 +4373,37 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={updatingConvAiMode}
+                    onClick={() => {
+                      const cur = aiOverrides[activeConversation.id]?.mode || 'inherit';
+                      const next: SocialConversationAiMode =
+                        cur === 'inherit' ? 'on' : cur === 'on' ? 'paused' : 'inherit';
+                      handleUpdateConvAiMode(activeConversation.id, next);
+                    }}
+                    className={`h-7.5 px-2 text-[11px] font-bold rounded-lg gap-1 cursor-pointer whitespace-nowrap ${
+                      aiOverrides[activeConversation.id]?.mode === 'on'
+                        ? 'bg-violet-600 text-white border-violet-600 hover:bg-violet-700'
+                        : aiOverrides[activeConversation.id]?.mode === 'paused'
+                        ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                        : 'border-violet-200 bg-violet-50/60 text-violet-700 hover:bg-violet-100'
+                    }`}
+                    title="Click to cycle per-chat AI Auto-Reply: Default → Force ON → Paused"
+                  >
+                    <Bot size={12} />
+                    <span className="hidden xl:inline">
+                      {aiOverrides[activeConversation.id]?.mode === 'on'
+                        ? 'AI: ON'
+                        : aiOverrides[activeConversation.id]?.mode === 'paused'
+                        ? 'AI: Paused'
+                        : aiConfig.enabled && aiConfig.mode !== 'draft_only'
+                        ? 'AI: Auto'
+                        : 'AI: Draft'}
+                    </span>
+                  </Button>
+
+                  <Button
+                    size="sm"
+                    variant="outline"
                     onClick={handleSimulateInboundReply}
                     className="h-7.5 px-2 text-[11px] font-bold border-slate-200 text-slate-600 hover:bg-slate-100 rounded-lg gap-1 cursor-pointer whitespace-nowrap"
                     title="Simulate incoming customer message"
@@ -4262,17 +4521,33 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                   </span>
 
                   <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 flex-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                    {DEFAULT_QUICK_TEMPLATES.map((tpl) => (
+                    {quickTemplates.map((tpl) => (
                       <button
                         key={tpl.id}
                         type="button"
                         onClick={() => handleApplyTemplate(tpl)}
-                        className="px-2.5 py-1 rounded-full bg-white hover:bg-emerald-50 hover:text-emerald-800 border border-slate-200/90 hover:border-emerald-300 text-[10px] font-bold text-slate-700 shrink-0 transition-all cursor-pointer shadow-2xs whitespace-nowrap"
+                        className="px-2.5 py-1 rounded-full bg-white hover:bg-emerald-50 hover:text-emerald-800 border border-slate-200/90 hover:border-emerald-300 text-[10px] font-bold text-slate-700 shrink-0 transition-all cursor-pointer shadow-2xs whitespace-nowrap inline-flex items-center gap-1"
+                        title={tpl.shortcut ? `Type /${tpl.shortcut} or click to insert` : tpl.title}
                       >
-                        {tpl.title}
+                        {tpl.shortcut && (
+                          <span className="font-mono text-[9px] text-emerald-600 font-black">
+                            /{tpl.shortcut}
+                          </span>
+                        )}
+                        <span>{tpl.title}</span>
                       </button>
                     ))}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsQuickRepliesModalOpen(true)}
+                    className="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                    title="Create, edit, or delete saved Quick Replies (WhatsApp /shortcut templates)"
+                  >
+                    <Plus size={11} />
+                    <span className="hidden sm:inline">Manage</span>
+                  </button>
 
                   <div className="flex items-center gap-0.5 bg-slate-200/70 p-0.5 rounded-lg shrink-0">
                     {(['en', 'th', 'both'] as const).map((lng) => (
@@ -4485,12 +4760,196 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 )}
 
                 <div className="rounded-2xl border border-slate-200/95 bg-slate-50/75 focus-within:bg-white focus-within:border-emerald-500/80 focus-within:ring-3 focus-within:ring-emerald-500/12 shadow-2xs transition-all overflow-hidden">
+                  {/* Smart Handoff Alert Banner (when AI paused and requested staff attention) */}
+                  {(Boolean(aiOverrides[activeConversation.id]?.handoffReason) ||
+                    activeConversation.tags?.includes('ai_handoff')) && (
+                    <div className="mb-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ShieldAlert size={15} className="text-amber-600 shrink-0" />
+                        <div className="min-w-0">
+                          <span className="font-black">AI Smart Handoff: </span>
+                          <span className="text-amber-900">
+                            {aiOverrides[activeConversation.id]?.handoffReason ||
+                              'AI paused and flagged this thread for human staff review.'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={updatingConvAiMode}
+                          onClick={() =>
+                            handleUpdateConvAiMode(activeConversation.id, 'paused', true)
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Take Over (Clear Alert)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingConvAiMode}
+                          onClick={() =>
+                            handleUpdateConvAiMode(activeConversation.id, 'inherit', true)
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold cursor-pointer"
+                        >
+                          Resume AI
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* AI Draft Feedback Strip */}
+                  {lastAiDraftMeta && (
+                    <div className="mb-1.5 px-3 py-1.5 rounded-xl bg-violet-50/90 border border-violet-200/90 text-[11px] text-violet-950 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <span className="inline-flex items-center gap-1 font-black text-violet-700">
+                          <Sparkles size={11} />
+                          AI Draft
+                        </span>
+                        <span className="px-1.5 py-0.2 rounded bg-white border border-violet-200 font-bold text-[10px] uppercase">
+                          {lastAiDraftMeta.detectedLanguage}
+                        </span>
+                        <span className="text-violet-700 font-semibold">
+                          {Math.round(lastAiDraftMeta.confidence * 100)}% conf
+                        </span>
+                        {lastAiDraftMeta.contextUsed.activeJobsCount > 0 && (
+                          <span className="text-emerald-700 font-semibold">
+                            • {lastAiDraftMeta.contextUsed.activeJobsCount} active order(s)
+                          </span>
+                        )}
+                        {lastAiDraftMeta.suggestedAction && (
+                          <span className="text-slate-600 truncate">
+                            • 💡 {lastAiDraftMeta.suggestedAction}
+                          </span>
+                        )}
+                        {lastAiDraftMeta.needsHumanHandoff && (
+                          <span className="text-amber-700 font-bold">
+                            • ⚠️ {lastAiDraftMeta.handoffReason || 'Review before sending'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={generatingAiDraft}
+                          onClick={() => handleGenerateAiDraft('concise')}
+                          className="px-2 py-0.5 rounded-md bg-white hover:bg-violet-100 border border-violet-200 text-[10px] font-bold text-violet-700 cursor-pointer"
+                        >
+                          Shorter
+                        </button>
+                        <button
+                          type="button"
+                          disabled={generatingAiDraft}
+                          onClick={() => handleGenerateAiDraft('formal')}
+                          className="px-2 py-0.5 rounded-md bg-white hover:bg-violet-100 border border-violet-200 text-[10px] font-bold text-violet-700 cursor-pointer"
+                        >
+                          Formal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLastAiDraftMeta(null)}
+                          className="p-0.5 text-violet-400 hover:text-violet-700 cursor-pointer"
+                          title="Dismiss AI Draft info"
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* WhatsApp-Style /shortcut Quick Reply Autocomplete Popup */}
+                  {slashQuery !== null && (
+                    <div className="mb-1.5 rounded-xl bg-white border border-emerald-200 shadow-lg overflow-hidden">
+                      <div className="px-3 py-1.5 bg-emerald-50/90 border-b border-emerald-100 flex items-center justify-between text-[10px]">
+                        <span className="font-black text-emerald-800 flex items-center gap-1">
+                          <Zap size={11} />
+                          Quick Replies {slashQuery ? `(matching "/${slashQuery}")` : '(type shortcut or pick below)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsQuickRepliesModalOpen(true)}
+                          className="font-bold text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          + Create / Manage
+                        </button>
+                      </div>
+                      {slashMatches.length === 0 ? (
+                        <div className="px-3 py-2.5 text-[11px] text-slate-500 flex items-center justify-between">
+                          <span>No quick reply matches &quot;/{slashQuery}&quot;.</span>
+                          <button
+                            type="button"
+                            onClick={() => setIsQuickRepliesModalOpen(true)}
+                            className="text-emerald-700 font-bold hover:underline cursor-pointer"
+                          >
+                            Create new →
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+                          {slashMatches.map((tpl, idx) => (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleApplyTemplate(tpl);
+                              }}
+                              className={`w-full px-3 py-2 text-left transition-colors cursor-pointer flex items-start gap-2.5 ${
+                                idx === slashActiveIndex
+                                  ? 'bg-emerald-50'
+                                  : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <span className="font-mono text-[11px] font-black px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                                /{tpl.shortcut || tpl.title.toLowerCase().replace(/\s+/g, '')}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-bold text-slate-900 truncate">
+                                  {tpl.title}
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate">
+                                  {templateLang === 'th' ? tpl.textTh : tpl.textEn}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <textarea
                     ref={composerTextareaRef}
                     value={composerText}
                     onChange={(e) => setComposerText(e.target.value)}
                     onPaste={handleComposerPaste}
                     onKeyDown={(e) => {
+                      if (slashMatches.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setSlashActiveIndex((prev) => (prev + 1) % slashMatches.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setSlashActiveIndex((prev) =>
+                            prev === 0 ? slashMatches.length - 1 : prev - 1
+                          );
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === 'Tab') {
+                          e.preventDefault();
+                          const picked = slashMatches[slashActiveIndex] || slashMatches[0];
+                          if (picked) handleApplyTemplate(picked);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setComposerText('');
+                          return;
+                        }
+                      }
                       if (activeConversation.channel === 'email') {
                         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                           e.preventDefault();
@@ -4528,6 +4987,22 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                   <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-100/75 border-t border-slate-200/80">
                     {/* Left: Attachment / Emoji Tools + Compact Channel Sync Status */}
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={generatingAiDraft}
+                        onClick={() => handleGenerateAiDraft('friendly')}
+                        className="h-7.5 px-2.5 rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white text-[11px] font-bold gap-1.5 shrink-0 cursor-pointer shadow-2xs"
+                        title="Generate context-aware AI reply draft using chat history, AI Brain knowledge, and customer orders"
+                      >
+                        {generatingAiDraft ? (
+                          <RefreshCw size={12} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        <span>{generatingAiDraft ? 'Drafting...' : 'AI Draft'}</span>
+                      </Button>
+
                       <Button
                         type="button"
                         size="sm"
@@ -5642,7 +6117,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 <span className="text-[10px] text-slate-400">Click a template to autofill</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {DEFAULT_QUICK_TEMPLATES.map((tpl) => (
+                {quickTemplates.map((tpl) => (
                   <button
                     key={tpl.id}
                     type="button"
@@ -5652,6 +6127,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                     }}
                     className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 border border-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer"
                   >
+                    {tpl.shortcut ? `/${tpl.shortcut} · ` : ''}
                     {tpl.title}
                   </button>
                 ))}
@@ -6739,6 +7215,23 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           )}
         </DialogContent>
       </Dialog>
+
+      <SocialAiReplyModal
+        open={isAiSettingsOpen}
+        onClose={() => setIsAiSettingsOpen(false)}
+        config={aiConfig}
+        geminiConfigured={aiGeminiConfigured}
+        isAfterHoursNow={aiIsAfterHoursNow}
+        onSave={handleSaveAiConfig}
+      />
+
+      <SocialQuickRepliesModal
+        open={isQuickRepliesModalOpen}
+        onClose={() => setIsQuickRepliesModalOpen(false)}
+        templates={quickTemplates}
+        onSaveTemplates={handleSaveQuickTemplates}
+        onInsertTemplate={activeConversation ? handleApplyTemplate : undefined}
+      />
     </div>
   );
 }, (prevProps, nextProps) => {
