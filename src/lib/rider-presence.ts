@@ -4,6 +4,7 @@ import { invalidateDbCache } from '@/lib/db-cache';
 const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DAILY_RESET_SETTING_KEY = 'rider_daily_reset_date';
 const GPS_SETTING_PREFIX = 'rider_gps_at:';
+const FORCE_OFFLINE_SETTING_PREFIX = 'rider_force_offline_at:';
 
 let lastVerifiedBangkokDate: string | null = null;
 let inFlightResetPromise: Promise<boolean> | null = null;
@@ -330,5 +331,57 @@ export async function getRiderGpsTimestampsMap(): Promise<Map<string, string>> {
   } catch (err) {
     console.error('[RiderPresence] Failed to load GPS timestamps:', err);
     return gpsTimestampsCache || new Map<string, string>();
+  }
+}
+
+/**
+ * Marks a rider as force-offline by an admin/manager so background GPS/heartbeat pings
+ * do not automatically flip them back to online until they or an admin explicitly set online.
+ */
+export async function markRiderForceOffline(
+  riderId: string,
+  now: Date = new Date()
+): Promise<string> {
+  const iso = now.toISOString();
+  const key = `${FORCE_OFFLINE_SETTING_PREFIX}${riderId}`;
+  try {
+    await prisma.setting.upsert({
+      where: { key },
+      create: { key, value: iso },
+      update: { value: iso },
+    });
+  } catch (err) {
+    console.error(`[RiderPresence] Failed to mark force-offline for ${riderId}:`, err);
+  }
+  return iso;
+}
+
+/**
+ * Clears the force-offline marker once the rider or an admin sets the rider back to online/busy.
+ */
+export async function clearRiderForceOffline(riderId: string): Promise<void> {
+  const key = `${FORCE_OFFLINE_SETTING_PREFIX}${riderId}`;
+  try {
+    await prisma.setting.deleteMany({
+      where: { key },
+    });
+  } catch (err) {
+    console.error(`[RiderPresence] Failed to clear force-offline for ${riderId}:`, err);
+  }
+}
+
+/**
+ * Checks whether a rider has an active admin/manager force-offline marker.
+ */
+export async function isRiderForceOffline(riderId: string): Promise<boolean> {
+  const key = `${FORCE_OFFLINE_SETTING_PREFIX}${riderId}`;
+  try {
+    const row = await prisma.setting.findUnique({
+      where: { key },
+    });
+    return Boolean(row?.value);
+  } catch (err) {
+    console.error(`[RiderPresence] Failed to check force-offline for ${riderId}:`, err);
+    return false;
   }
 }

@@ -1158,7 +1158,7 @@ export default function RiderPage() {
       return;
     }
     if (!intendedStatusRef.current) return;
-    if (activeRider.status === "offline" && Date.now() - intendedStatusSetAtRef.current > 15000) {
+    if (activeRider.status === "offline" && Date.now() - intendedStatusSetAtRef.current > 3000) {
       // Server or admin marked rider offline (e.g., idle timeout) — accept offline state
       intendedStatusRef.current = null;
       return;
@@ -1237,6 +1237,13 @@ export default function RiderPage() {
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
+          if (data?.status === 'offline' || data?.forcedOffline) {
+            intendedStatusRef.current = null;
+            isRiderOfflineRef.current = true;
+            activeRiderIdRef.current = undefined;
+            riderStore.updateRiderLocal(currentRiderId, { status: 'offline' });
+            return;
+          }
           if (data?.status && !isRiderOfflineRef.current) {
             riderStore.updateRiderLocal(currentRiderId, {
               status: data.status,
@@ -1303,12 +1310,22 @@ export default function RiderPage() {
   function handleGoOnline() {
     if (activeRider) {
       const todayBkk = getBangkokDateString();
-      intendedStatusRef.current = "online"; // ✅ lock intended status
+      const setAt = Date.now();
+      intendedStatusRef.current = "online"; // ✅ lock intended status briefly until server commit finishes
       intendedStatusDateRef.current = todayBkk;
-      intendedStatusSetAtRef.current = Date.now();
+      intendedStatusSetAtRef.current = setAt;
       isRiderOfflineRef.current = false;
       activeRiderIdRef.current = activeRider.id;
-      riderStore.updateRider(activeRider.id, { status: "online" });
+      riderStore
+        .updateRider(activeRider.id, { status: "online" })
+        .catch(() => {})
+        .finally(() => {
+          setTimeout(() => {
+            if (intendedStatusSetAtRef.current === setAt) {
+              intendedStatusRef.current = null;
+            }
+          }, 2500);
+        });
       sessionStorage.setItem("riderWelcomed", "true");
       sessionStorage.setItem("riderWelcomedDate", todayBkk);
       setShowOnlinePopup(false);
@@ -1372,6 +1389,16 @@ export default function RiderPage() {
       const nowIso = new Date(nowMs).toISOString();
       riderStore.updateRiderLocal(riderId, { currentLocation: { lat, lng }, gpsUpdatedAt: nowIso });
 
+      const applyLocationPatchResponse = (data: any) => {
+        if (!data) return;
+        if (data.status === 'offline' || data.forcedOffline) {
+          intendedStatusRef.current = null;
+          isRiderOfflineRef.current = true;
+          activeRiderIdRef.current = undefined;
+          riderStore.updateRiderLocal(riderId, { status: 'offline' });
+        }
+      };
+
       if (isNative) {
         try {
           const { CapacitorHttp } = await import('@capacitor/core');
@@ -1383,20 +1410,28 @@ export default function RiderPage() {
           if (res.status >= 400) {
             throw new Error(`HTTP ${res.status}`);
           }
+          const parsedRes = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+          applyLocationPatchResponse(parsedRes);
         } catch (err) {
           console.error('[BackgroundGPS] Native PATCH error, falling back to fetch:', err);
           fetch('/api/rider-location', {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
             body: JSON.stringify({ riderId, lat, lng }),
-          }).catch(e => console.error('[BackgroundGPS] Fetch fallback error:', e));
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then(applyLocationPatchResponse)
+            .catch(e => console.error('[BackgroundGPS] Fetch fallback error:', e));
         }
       } else {
         fetch('/api/rider-location', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
           body: JSON.stringify({ riderId, lat, lng }),
-        }).catch(err => console.error('[GPS] Failed to persist location:', err));
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then(applyLocationPatchResponse)
+          .catch(err => console.error('[GPS] Failed to persist location:', err));
       }
     };
 
@@ -2368,7 +2403,7 @@ export default function RiderPage() {
       icon: <CheckCircle2 size={18} className="text-emerald-500" />,
     });
     setExpandedMap(null);
-    if (activeRider) {
+    if (activeRider && activeRider.status !== "offline") {
        riderStore.updateRider(activeRider.id, { status: "busy" });
     }
   }
@@ -2586,8 +2621,8 @@ export default function RiderPage() {
       clearCapturedPhotosForKey(taskId);
 
       toast.success("Job marked as completed! 🎉");
-      // Return to online status if no other active jobs
-      if (activeRider && myJobs.filter((t) => !t.isCompleted && t.taskId !== taskId).length === 0) {
+      // Return to online status if not already offline and no other active jobs
+      if (activeRider && activeRider.status !== "offline" && myJobs.filter((t) => !t.isCompleted && t.taskId !== taskId).length === 0) {
         riderStore.updateRider(activeRider.id, { status: "online" });
       }
       return true;
@@ -2699,7 +2734,7 @@ export default function RiderPage() {
         });
       }
 
-      if (activeRider) {
+      if (activeRider && activeRider.status !== "offline") {
         riderStore.updateRider(activeRider.id, { status: "busy" });
       }
 
@@ -2811,7 +2846,7 @@ export default function RiderPage() {
       setCancelReason("");
       setSelectedJob(null);
 
-      if (activeRider && myJobs.filter((t) => !t.isCompleted && t.taskId !== jobToCancel.taskId).length === 0) {
+      if (activeRider && activeRider.status !== "offline" && myJobs.filter((t) => !t.isCompleted && t.taskId !== jobToCancel.taskId).length === 0) {
         riderStore.updateRider(activeRider.id, { status: "online" });
       }
     } catch (err: any) {
@@ -2950,9 +2985,21 @@ export default function RiderPage() {
       return;
     }
     const newStatus = activeRider.status === "online" ? "offline" : "online";
-    intendedStatusRef.current = newStatus; // ✅ lock intended status so refreshDb can't overwrite it
-    intendedStatusSetAtRef.current = Date.now();
-    riderStore.updateRider(activeRider.id, { status: newStatus });
+    const setAt = Date.now();
+    intendedStatusRef.current = newStatus === "online" ? newStatus : null; // ✅ lock intended status briefly until server commit finishes
+    intendedStatusSetAtRef.current = setAt;
+    riderStore
+      .updateRider(activeRider.id, { status: newStatus })
+      .catch(() => {})
+      .finally(() => {
+        if (newStatus === "online") {
+          setTimeout(() => {
+            if (intendedStatusSetAtRef.current === setAt) {
+              intendedStatusRef.current = null;
+            }
+          }, 2500);
+        }
+      });
     if (newStatus === "online") {
       const todayBkk = getBangkokDateString();
       intendedStatusDateRef.current = todayBkk;

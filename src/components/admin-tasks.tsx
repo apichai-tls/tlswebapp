@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   ClipboardCheck, Plus, LayoutGrid, List, X, Calendar,
@@ -1791,14 +1791,43 @@ export function TaskFormModal({
     return found ? found.name : (DEPARTMENT_CONFIG[deptKey]?.label || deptKey);
   };
 
-  // Auto-resize description textarea based on content
-  useEffect(() => {
-    if (descriptionTextareaRef.current) {
-      descriptionTextareaRef.current.style.height = "auto";
-      const scrollH = descriptionTextareaRef.current.scrollHeight;
-      descriptionTextareaRef.current.style.height = `${Math.max(64, Math.min(220, scrollH))}px`;
+  const syncDescriptionHeight = useCallback(() => {
+    const el = descriptionTextareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const scrollH = el.scrollHeight;
+    if (scrollH > 0) {
+      el.style.height = `${Math.max(64, scrollH + 2)}px`;
     }
-  }, [description, open]);
+  }, []);
+
+  // Auto-resize description textarea based on content and dialog mount/width changes
+  useEffect(() => {
+    if (!open) return;
+    syncDescriptionHeight();
+    const rafId = requestAnimationFrame(syncDescriptionHeight);
+    const timerId = window.setTimeout(syncDescriptionHeight, 60);
+
+    const el = descriptionTextareaRef.current;
+    let observer: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== "undefined") {
+      let lastWidth = el.clientWidth;
+      observer = new ResizeObserver((entries) => {
+        const nextWidth = entries[0]?.contentRect?.width ?? el.clientWidth;
+        if (Math.abs(nextWidth - lastWidth) >= 1) {
+          lastWidth = nextWidth;
+          syncDescriptionHeight();
+        }
+      });
+      observer.observe(el);
+    }
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(timerId);
+      observer?.disconnect();
+    };
+  }, [description, open, initialTask?.id, syncDescriptionHeight]);
 
   const currentUserId = currentUser?.id ?? "unknown";
   const currentUserName = currentUser?.name ?? currentUser?.email ?? "User";
@@ -2845,11 +2874,7 @@ export function TaskFormModal({
                   value={description}
                   onChange={(e) => {
                     setDescription(e.target.value.slice(0, 2000));
-                    if (descriptionTextareaRef.current) {
-                      descriptionTextareaRef.current.style.height = "auto";
-                      const scrollH = descriptionTextareaRef.current.scrollHeight;
-                      descriptionTextareaRef.current.style.height = `${Math.max(54, Math.min(130, scrollH))}px`;
-                    }
+                    syncDescriptionHeight();
                   }}
                   maxLength={2000}
                   disabled={!canEditTaskDetails}
@@ -2858,7 +2883,7 @@ export function TaskFormModal({
                     "Describe the issue, accounting details, customer complaint, or exact instructions..."
                   }
                   rows={2}
-                  className={`w-full text-xs border rounded-lg px-2.5 py-1.5 resize-y transition-[border-color,box-shadow] ${
+                  className={`w-full text-xs border rounded-lg px-2.5 py-1.5 overflow-hidden resize-none transition-[border-color,box-shadow] ${
                     !canEditTaskDetails
                       ? "bg-slate-100 text-slate-600 cursor-not-allowed border-slate-200"
                       : "border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-100 focus:border-indigo-300"

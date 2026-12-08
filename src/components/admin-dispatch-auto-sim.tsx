@@ -17,7 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
-import { Job, jobStore, LatLng, Rider, settingsStore, ShopLocation } from "@/lib/store";
+import { Job, jobStore, LatLng, Rider, riderStore, settingsStore, ShopLocation } from "@/lib/store";
 import { calculateRiderCommission } from "@/lib/utils";
 import { useCustomers } from "@/lib/use-customers";
 import {
@@ -335,6 +335,11 @@ export function AdminDispatchAutoSim({
   const [viewLiveDateKey, setViewLiveDateKey] = useState<string>(todayKey);
   const isLiveArchiveMode = viewLiveDateKey !== todayKey;
   const dbStateKey = `${viewLiveDateKey}_LIVE_SHADOW`;
+  const roleLower = (user?.role || "").toLowerCase();
+  const canForceRiderOnlineStatus =
+    !isLiveArchiveMode &&
+    !isRiderRole &&
+    (["admin", "superadmin", "manager"].includes(roleLower) || canManageAutoAssign);
 
   const [simState, setSimState] = useState<PersistedSimState>({
     dateKey: todayKey,
@@ -362,6 +367,8 @@ export function AdminDispatchAutoSim({
   const dragFromRiderIdRef = useRef<string | undefined>(undefined);
   const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
   const [syncingTaskIds, setSyncingTaskIds] = useState<Set<string>>(new Set());
+  const [togglingRiderIds, setTogglingRiderIds] = useState<Set<string>>(new Set());
+  const togglingRiderIdsRef = useRef<Set<string>>(new Set());
   const inFlightRealSyncRef = useRef<Map<string, { riderId: string; ts: number }>>(new Map());
 
   const getRealRiderIdForLeg = (job: Job, legType: "pickup" | "delivery"): string => {
@@ -1207,18 +1214,243 @@ export function AdminDispatchAutoSim({
     return ["online", "busy"].includes((rider.status || "").toLowerCase());
   };
 
-  const toggleSimRiderOnline = (rider: Rider) => {
-    setSimState((prev) => {
-      const currentOverrides = prev.riderOnlineOverrides || {};
-      const nextVal = !isSimRiderOnline(rider, currentOverrides);
-      return {
-        ...prev,
-        riderOnlineOverrides: {
-          ...currentOverrides,
-          [rider.id]: nextVal,
-        },
-      };
-    });
+  const hasUploadedProof = (val?: string | null): boolean => {
+    if (!val) return false;
+    const trimmed = String(val).trim();
+    if (!trimmed || trimmed === "[]" || trimmed === "null") return false;
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Array.isArray(parsed) && parsed.length > 0;
+      } catch {}
+    }
+    return true;
+  };
+
+  const isTaskUnstartedForForceOffline = (task: SimTaskItem, realJob?: Job): boolean => {
+    if (task.isCompleted) return false;
+    if (!realJob) return true;
+    const status = String(realJob.status || "").toLowerCase();
+    const subStatus = String(realJob.subStatus || "").toLowerCase();
+    let parsedNotes: any = null;
+    if (realJob.adminNotesJson) {
+      try {
+        parsedNotes = JSON.parse(realJob.adminNotesJson);
+      } catch {}
+    }
+    if (task.legType === "pickup") {
+      if (["picked_up", "billing", "active", "ready_to_wash", "washed", "delivery", "completed", "cancel"].includes(status)) {
+        return false;
+      }
+      if (
+        subStatus === "in_transit" ||
+        realJob.legs?.pickupOutbound?.status === "in_transit" ||
+        realJob.legs?.pickupOutbound?.status === "completed" ||
+        realJob.legs?.pickupInbound?.status === "in_transit" ||
+        realJob.legs?.pickupInbound?.status === "completed" ||
+        hasUploadedProof(realJob.pickupProofImageUrl) ||
+        hasUploadedProof(realJob.bagImageUrl)
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (["completed", "cancel"].includes(status)) {
+      return false;
+    }
+    if (
+      subStatus === "in_transit" ||
+      realJob.legs?.deliveryOutbound?.status === "in_transit" ||
+      realJob.legs?.deliveryOutbound?.status === "completed" ||
+      hasUploadedProof(realJob.deliveryProofImageUrl) ||
+      parsedNotes?.deliveryLoadedOnVehicleAt ||
+      (Array.isArray(parsedNotes?.deliveryLoadedImageUrls) && parsedNotes.deliveryLoadedImageUrls.length > 0)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const toggleSimRiderOnline = async (rider: Rider) => {
+    if (!canForceRiderOnlineStatus || togglingRiderIdsRef.current.has(rider.id)) return;
+
+    const curState = simStateRef.current;
+    const currentOverrides = curState.riderOnlineOverrides || {};
+    const currentlyOnline = isSimRiderOnline(rider, currentOverrides);
+    const riderLabel = rider.nickname || rider.name;
+
+    if (currentlyOnline) {
+      const compMap = curState.completedTaskTimes || {};
+      const realJobById = new Map<string, Job>();
+      for (const j of mergedLiveJobs) realJobById.set(j.id, j);
+
+      const unstartedTasks = curState.simTasks
+        .filter((s) => curState.assignments?.[s.taskId]?.simRiderId === rider.id)
+        .map((s) => hydrateSimTask(s, compMap[s.taskId]))
+        .filter((t) => isTaskUnstartedForForceOffline(t, realJobById.get(t.job.id)));
+
+      const confirmMsg =
+        unstartedTasks.length > 0
+          ? `ยืนยันตัด ${riderLabel} เป็น Offline ทั้งระบบ?\n• Rider จะถูกเปลี่ยนสถานะเป็น Offline ในแอป Rider ด้วย\n• งานที่ยังไม่เริ่มของ ${riderLabel} จำนวน ${unstartedTasks.length} งาน จะถูกดีดกลับเข้า Unassigned ทันที (งานที่เริ่ม/ขึ้นรถแล้วจะยังอยู่กับ Rider)`
+          : `ยืนยันตัด ${riderLabel} เป็น Offline ทั้งระบบ? (สถานะในแอป Rider จะเป็น Offline ด้วย)`;
+
+      if (!window.confirm(confirmMsg)) return;
+
+      togglingRiderIdsRef.current.add(rider.id);
+      setTogglingRiderIds(new Set(togglingRiderIdsRef.current));
+      try {
+        // Protect tasks from client sync re-attachment during async DB updates
+        const nowTs = Date.now();
+        for (const t of unstartedTasks) {
+          inFlightRealSyncRef.current.set(t.taskId, { riderId: "", ts: nowTs });
+        }
+
+        try {
+          await riderStore.updateRider(rider.id, { status: "offline" });
+        } catch (err) {
+          for (const t of unstartedTasks) {
+            inFlightRealSyncRef.current.delete(t.taskId);
+          }
+          console.error("[AutoAssignLive] Failed to force rider offline:", err);
+          toast.error(`ไม่สามารถเปลี่ยนสถานะ ${riderLabel} เป็น Offline ได้`);
+          return;
+        }
+
+        const tasksNeedingRealUnassign = unstartedTasks.filter((t) => {
+          const rj = realJobById.get(t.job.id);
+          return Boolean(
+            (rj && getRealRiderIdForLeg(rj, t.legType) === rider.id) ||
+              curState.assignments?.[t.taskId]?.syncedToRealJob
+          );
+        });
+
+        const failedTaskIds = new Set<string>();
+        if (tasksNeedingRealUnassign.length > 0) {
+          const results = await Promise.all(
+            tasksNeedingRealUnassign.map(async (t) => {
+              const ok = await syncRealJobRiderAssignment(
+                { taskId: t.taskId, jobId: t.job.id, legType: t.legType, scheduledAt: t.scheduledAt },
+                ""
+              );
+              return { taskId: t.taskId, ok };
+            })
+          );
+          for (const r of results) {
+            if (!r.ok) {
+              failedTaskIds.add(r.taskId);
+              inFlightRealSyncRef.current.delete(r.taskId);
+            }
+          }
+        }
+
+        const bouncedTasks = unstartedTasks.filter((t) => !failedTaskIds.has(t.taskId));
+
+        const latestState = simStateRef.current;
+        const nextOverrides = { ...(latestState.riderOnlineOverrides || {}) };
+        delete nextOverrides[rider.id];
+        const nextAssignments: Record<string, SimAssignmentRecord> = { ...(latestState.assignments || {}) };
+        const nextManualUnassigned: Record<string, boolean> = { ...(latestState.manualUnassignedTaskIds || {}) };
+        for (const t of bouncedTasks) {
+          delete nextAssignments[t.taskId];
+          delete nextManualUnassigned[t.taskId];
+        }
+
+        const nextState: PersistedSimState = {
+          ...latestState,
+          dateKey: todayKey,
+          assignments: nextAssignments,
+          riderOnlineOverrides: nextOverrides,
+          manualUnassignedTaskIds: nextManualUnassigned,
+          updatedAt: new Date().toISOString(),
+        };
+        simStateRef.current = nextState;
+        setSimState(nextState);
+
+        if (isDbLoaded) {
+          try {
+            const serialized = JSON.stringify(nextState);
+            setSyncStatus("saving");
+            const saveRes = await saveDispatchAutoSimStateAction(dbStateKey, serialized);
+            if (saveRes.success) {
+              lastSavedJsonRef.current = serialized;
+              setSyncStatus("synced");
+            } else {
+              setSyncStatus("error");
+            }
+          } catch {
+            setSyncStatus("error");
+          }
+        }
+
+        if (failedTaskIds.size > 0) {
+          toast.warning(
+            `ตัด ${riderLabel} เป็น Offline แล้ว แต่มี ${failedTaskIds.size} งานที่ปลด Rider จริงไม่สำเร็จ (คงไว้กับ Rider)`
+          );
+        } else {
+          toast.success(
+            bouncedTasks.length > 0
+              ? `ตัด ${riderLabel} เป็น Offline ทั้งระบบแล้ว และดีด ${bouncedTasks.length} งานที่ยังไม่เริ่มกลับเข้า Unassigned`
+              : `ตัด ${riderLabel} เป็น Offline ทั้งระบบแล้ว`
+          );
+        }
+
+        if (bouncedTasks.length > 0) {
+          void requestServerAutoAssign(true);
+        }
+      } finally {
+        togglingRiderIdsRef.current.delete(rider.id);
+        setTogglingRiderIds(new Set(togglingRiderIdsRef.current));
+      }
+      return;
+    }
+
+    // Setting rider ONLINE system-wide
+    togglingRiderIdsRef.current.add(rider.id);
+    setTogglingRiderIds(new Set(togglingRiderIdsRef.current));
+    try {
+      const latestState = simStateRef.current;
+      if (latestState.riderOnlineOverrides?.[rider.id] !== undefined) {
+        const nextOverrides = { ...(latestState.riderOnlineOverrides || {}) };
+        delete nextOverrides[rider.id];
+        const nextState: PersistedSimState = {
+          ...latestState,
+          dateKey: todayKey,
+          riderOnlineOverrides: nextOverrides,
+          updatedAt: new Date().toISOString(),
+        };
+        simStateRef.current = nextState;
+        setSimState(nextState);
+
+        if (isDbLoaded) {
+          try {
+            const serialized = JSON.stringify(nextState);
+            setSyncStatus("saving");
+            const saveRes = await saveDispatchAutoSimStateAction(dbStateKey, serialized);
+            if (saveRes.success) {
+              lastSavedJsonRef.current = serialized;
+              setSyncStatus("synced");
+            } else {
+              setSyncStatus("error");
+            }
+          } catch {
+            setSyncStatus("error");
+          }
+        }
+      }
+
+      try {
+        await riderStore.updateRider(rider.id, { status: "online" });
+      } catch (err) {
+        console.error("[AutoAssignLive] Failed to set rider online:", err);
+        toast.error(`ไม่สามารถเปลี่ยนสถานะ ${riderLabel} เป็น Online ได้`);
+        return;
+      }
+
+      toast.success(`ตั้ง ${riderLabel} เป็น Online ทั้งระบบแล้ว`);
+    } finally {
+      togglingRiderIdsRef.current.delete(rider.id);
+      setTogglingRiderIds(new Set(togglingRiderIdsRef.current));
+    }
   };
 
   const computeSimTaskCommission = (s: SerializedSimTask, hydrated: SimTaskItem): number => {
@@ -1259,6 +1491,40 @@ export function AdminDispatchAutoSim({
         .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime()),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [simState.simTasks, completedTaskTimes, shopLocations, customers, mergedLiveJobs, systemSettings]
+  );
+
+  const isTaskInEffectiveArea = (task: SimTaskItem): boolean => {
+    if (!isAreaRestricted && (!effectiveArea || effectiveArea === "ALL")) return true;
+    const rawBranchId = String(task.laundryBranchId || task.job.branchId || "").trim();
+    const jobBranchId = String(task.job.branchId || "").trim();
+    if (isAreaRestricted && allowedBranchIds && allowedBranchIds.size > 0) {
+      return Boolean(
+        (rawBranchId && allowedBranchIds.has(rawBranchId)) ||
+        (jobBranchId && allowedBranchIds.has(jobBranchId))
+      );
+    }
+    const targetArea = String(effectiveArea || "").trim().toUpperCase();
+    if (!targetArea || targetArea === "ALL") return true;
+    const shop =
+      shopLocations.find((s) => s.id === rawBranchId) ||
+      shopLocations.find((s) => s.id === jobBranchId);
+    if (shop?.area) {
+      return String(shop.area).trim().toUpperCase() === targetArea;
+    }
+    const label = `${task.laundryBranchLabel || ""} ${rawBranchId}`.toLowerCase();
+    if (targetArea === "PTY") {
+      return rawBranchId === "SHOP-MOLCJ2X8" || label.includes("pty") || label.includes("pattaya");
+    }
+    if (targetArea === "BKK") {
+      return !(rawBranchId === "SHOP-MOLCJ2X8" || label.includes("pty") || label.includes("pattaya"));
+    }
+    return true;
+  };
+
+  const visibleHydratedTasks = useMemo(
+    () => hydratedTasks.filter(isTaskInEffectiveArea),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hydratedTasks, effectiveArea, isAreaRestricted, allowedBranchIds, shopLocations]
   );
 
   const isSimTaskRunnable = (t: SimTaskItem): boolean =>
@@ -2252,33 +2518,33 @@ export function AdminDispatchAutoSim({
     });
 
     const activeBoardDateKey = isLiveArchiveMode ? viewLiveDateKey : todayKey;
-    const unassigned = hydratedTasks.filter(
+    const unassigned = visibleHydratedTasks.filter(
       (t) =>
         !assignments[t.taskId] &&
         !t.isCompleted &&
         getBangkokDateKey(t.scheduledAt) === activeBoardDateKey
     );
-    const assignedCount = hydratedTasks.length - unassigned.length;
-    const pickupTotal = hydratedTasks.filter((t) => t.legType === "pickup").length;
-    const deliveryTotal = hydratedTasks.filter((t) => t.legType === "delivery").length;
+    const assignedCount = visibleHydratedTasks.length - unassigned.length;
+    const pickupTotal = visibleHydratedTasks.filter((t) => t.legType === "pickup").length;
+    const deliveryTotal = visibleHydratedTasks.filter((t) => t.legType === "delivery").length;
 
     return {
       simRiderColumns: cols,
       unassignedTasks: unassigned,
       kpis: {
-        totalSimulatedJobs: hydratedTasks.length,
+        totalSimulatedJobs: visibleHydratedTasks.length,
         assignedCount,
         unassignedCount: unassigned.length,
         pickupTotal,
         deliveryTotal,
       },
     };
-  }, [riders, hydratedTasks, assignments, riderOnlineOverrides, riderBranchOverrides, riderLastLocations, simClockHour, shopLocations, getRiderOriginCoords, settings.respectStrictTimeWindows, settings.ignoreNonMeetupTimeWindows, settings.ignoreBranchRouting, isLiveArchiveMode, viewLiveDateKey, todayKey]);
+  }, [riders, hydratedTasks, visibleHydratedTasks, assignments, riderOnlineOverrides, riderBranchOverrides, riderLastLocations, simClockHour, shopLocations, getRiderOriginCoords, settings.respectStrictTimeWindows, settings.ignoreNonMeetupTimeWindows, settings.ignoreBranchRouting, isLiveArchiveMode, viewLiveDateKey, todayKey, effectiveArea, isAreaRestricted, allowedBranchIds]);
 
 
   const buildExportRows = () => {
     const activeDate = viewLiveDateKey;
-    return hydratedTasks.map((t) => {
+    return visibleHydratedTasks.map((t) => {
       const assignRec = assignments[t.taskId];
       const meta = realMetaByJobId[t.job.id];
       const createdIso =
@@ -2391,7 +2657,7 @@ export function AdminDispatchAutoSim({
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
-    const doneCount = hydratedTasks.filter((t) => t.isCompleted).length;
+    const doneCount = visibleHydratedTasks.filter((t) => t.isCompleted).length;
     const totalKm = simRiderColumns.reduce((s, c) => s + (c.totalDistanceKm || 0), 0);
 
     const riderSummaryRows = simRiderColumns
@@ -2575,7 +2841,7 @@ export function AdminDispatchAutoSim({
                 size="sm"
                 variant="outline"
                 onClick={handleExportLiveCsv}
-                disabled={hydratedTasks.length === 0}
+                disabled={visibleHydratedTasks.length === 0}
                 className="h-8 text-xs font-bold gap-1.5 rounded-xl border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
               >
                 <Download size={13} />
@@ -2586,7 +2852,7 @@ export function AdminDispatchAutoSim({
                 type="button"
                 size="sm"
                 onClick={handleExportLivePdf}
-                disabled={hydratedTasks.length === 0}
+                disabled={visibleHydratedTasks.length === 0}
                 className="h-8 text-xs font-bold gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer shadow-xs"
               >
                 <Printer size={13} />
@@ -2824,7 +3090,7 @@ export function AdminDispatchAutoSim({
               {unassignedTasks.length === 0 ? (
                 <div className="text-center py-10 px-4 text-xs text-slate-400 font-medium">
                   <CheckCircle2 size={24} className="mx-auto mb-2 text-emerald-400" />
-                  {hydratedTasks.length === 0
+                  {visibleHydratedTasks.length === 0
                     ? "No jobs for selected date (ยังไม่มีคิวงานในวันที่เลือก)"
                     : "All unassigned jobs dispatched (จ่ายงานออกจากคิวครบแล้ว)"}
                 </div>
@@ -3110,15 +3376,26 @@ export function AdminDispatchAutoSim({
                           </span>
                           <button
                             type="button"
+                            disabled={!canForceRiderOnlineStatus || togglingRiderIds.has(col.rider.id)}
                             onClick={() => toggleSimRiderOnline(col.rider)}
-                            className={`px-1.5 py-0.5 rounded-full text-[9px] font-black border cursor-pointer transition-colors shrink-0 ${
+                            className={`px-1.5 py-0.5 rounded-full text-[9px] font-black border transition-colors shrink-0 ${
+                              canForceRiderOnlineStatus && !togglingRiderIds.has(col.rider.id)
+                                ? "cursor-pointer"
+                                : "cursor-default opacity-80"
+                            } ${
                               isSimOnline
                                 ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
                                 : "bg-slate-100 text-slate-500 border-slate-300 hover:bg-slate-200"
                             }`}
-                            title="Toggle Online / Offline in Auto-Assign Live (สลับสถานะออนไลน์)"
+                            title={
+                              canForceRiderOnlineStatus
+                                ? isSimOnline
+                                  ? "คลิกเพื่อ Force Offline ทั้งระบบ (+ ดีดงานที่ยังไม่เริ่มกลับ Unassigned)"
+                                  : "คลิกเพื่อตั้ง Online ทั้งระบบ"
+                                : "สถานะออนไลน์ของ Rider (อ่านอย่างเดียว)"
+                            }
                           >
-                            {isSimOnline ? "● ONLINE" : "○ OFFLINE"}
+                            {togglingRiderIds.has(col.rider.id) ? "..." : isSimOnline ? "● ONLINE" : "○ OFFLINE"}
                           </button>
                         </div>
                         <p className="text-[10px] text-slate-500 truncate">

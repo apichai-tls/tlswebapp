@@ -10,7 +10,7 @@ import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode
 import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCustomerFromCache, patchSettingsInCache, primeJobCache } from '@/lib/db-cache';
 import { publishOrderEvent } from '@/lib/realtime-bus';
 import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
-import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
+import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp, markRiderForceOffline, clearRiderForceOffline } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
 import { isThirdPartyRiderId, getThirdPartyDisplayName, parseJobThirdPartyInfo } from '@/lib/third-party-vendor';
 
 function schedulePostCommitTask(task: () => Promise<void>) {
@@ -4741,6 +4741,11 @@ export async function updateRiderAction(id: string, updates: any) {
   if (data.isActive === false) data.status = 'offline';
   const updatedRider = await prisma.rider.update({ where: { id }, data });
   let gpsUpdatedAt: string | undefined;
+  if (data.status === 'offline' && (authUser.role || '').toLowerCase() !== 'rider') {
+    await markRiderForceOffline(id);
+  } else if (data.status === 'online' || data.status === 'busy') {
+    await clearRiderForceOffline(id);
+  }
   if (hasGpsUpdate || data.status === 'online' || data.status === 'busy') {
     gpsUpdatedAt = await recordRiderGpsTimestamp(id);
   }

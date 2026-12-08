@@ -6,6 +6,7 @@ import {
   ensureDailyRiderOfflineReset,
   getRiderGpsTimestampsMap,
   recordRiderGpsTimestamp,
+  isRiderForceOffline,
 } from '@/lib/rider-presence';
 
 let riderLocationCache: { data: any[]; cachedAt: number } | null = null;
@@ -50,6 +51,15 @@ export async function PATCH(req: NextRequest) {
     }
     if (existingRider.isActive === false) {
       return NextResponse.json({ error: 'Forbidden: Rider account is inactive' }, { status: 403 });
+    }
+
+    const forcedOffline = existingRider.status === 'offline' ? await isRiderForceOffline(riderId) : false;
+    if (forcedOffline) {
+      return NextResponse.json({
+        ok: true,
+        status: 'offline',
+        forcedOffline: true,
+      });
     }
 
     const hasCoords = typeof lat === 'number' && typeof lng === 'number';

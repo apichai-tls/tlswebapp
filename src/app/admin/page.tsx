@@ -67,7 +67,6 @@ import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { AdminLiveMap } from "@/components/map-loader";
 import { FitScreenToggle } from "@/components/fit-screen-toggle";
 import { NotificationBell } from "@/components/notification-bell";
-import { RiderCancelAlertModal } from "@/components/rider-cancel-alert-modal";
 import { JobCustomerChatPanel } from "@/components/job-customer-chat-panel";
 import type { SplitPaymentLine } from "@/components/split-payment-dialog";
 import type { CalculatorOrderPayload } from "@/components/admin-fee-calculator";
@@ -14727,9 +14726,6 @@ function AdminPageContent() {
           )}
         </DialogContent>
       </Dialog>
-
-      {/* Real-time Rider Cancellation Alert Popup */}
-      <RiderCancelAlertModal onOpenJobDetail={(job) => handleEditFullJob(job)} />
 
       {/* Silent Background Auto-Receipt Worker */}
       <AutoReceiptWorker />
