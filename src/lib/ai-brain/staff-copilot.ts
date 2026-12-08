@@ -1094,7 +1094,23 @@ CAPABILITIES & RULES:
     };
   }
 
-  const parsed = JSON.parse(raw.text);
+  const cleanedJson = raw.text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  let parsed: any;
+  try {
+    parsed = JSON.parse(cleanedJson);
+  } catch {
+    const start = cleanedJson.indexOf("{");
+    const end = cleanedJson.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      parsed = JSON.parse(cleanedJson.slice(start, end + 1));
+    } else {
+      throw new Error("AI Assistant returned invalid JSON format.");
+    }
+  }
   const reply = String(parsed.reply || "").trim() || "How can I help you with your task today?";
   const suggestedFollowUps = Array.isArray(parsed.suggestedFollowUps)
     ? parsed.suggestedFollowUps.map((s: any) => String(s)).filter(Boolean).slice(0, 3)

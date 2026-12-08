@@ -163,7 +163,7 @@ function downloadMicrosoftWordDoc(action: {
   a.href = url;
   a.download = `${action.fileName || "TLS_Document"}.doc`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function printWordDocAsPdf(action: {
@@ -172,7 +172,10 @@ function printWordDocAsPdf(action: {
   bodyMarkdown: string;
 }) {
   const win = window.open("", "_blank", "width=900,height=750");
-  if (!win) return;
+  if (!win) {
+    toast.error("Popup blocked — please allow popups to print PDF");
+    return;
+  }
   const bodyHtml = markdownToSimpleHtml(action.bodyMarkdown);
   const logoUrl = `${window.location.origin}/logo.png`;
   win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8" /><title>${escapeHtmlSafe(
@@ -201,7 +204,7 @@ function downloadMicrosoftExcel(
     a.href = url;
     a.download = `${action.fileName || "TLS_Sheet"}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     return;
   }
 
@@ -222,7 +225,7 @@ function downloadMicrosoftExcel(
   a.href = url;
   a.download = `${action.fileName || "TLS_Sheet"}.xls`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 interface AdminAiCopilotProps {

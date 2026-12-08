@@ -16,7 +16,26 @@ import {
   upsertSocialConversationRow,
 } from '@/lib/social-inbox-internal';
 import { dispatchOutboundSocialMessageInternal } from '@/lib/social-dispatch';
+import { isLiveMessagingDisabled } from '@/lib/messaging-env-guard';
 import { loadModelRoutingConfig, loadResolvedGeminiApiKey } from './model-routing';
+
+function parseAiJsonObject(raw: string): any {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error('AI response is not valid JSON');
+  }
+}
 
 const AI_REPLY_CONFIG_KEY = 'social_ai_reply_config_v1';
 const AI_CONV_OVERRIDES_KEY = 'social_ai_conv_overrides_v1';
@@ -160,56 +179,73 @@ export async function setSocialConversationAiOverride(params: {
   clearHandoff?: boolean;
   updatedByName?: string;
 }): Promise<Record<string, SocialConversationAiOverride>> {
-  const map = await loadSocialConversationAiOverrides();
-  const prev = map[params.conversationId];
-  const nextEntry: SocialConversationAiOverride = {
-    mode: params.mode,
-    handoffReason: params.clearHandoff
-      ? undefined
-      : params.handoffReason !== undefined
-      ? params.handoffReason
-      : prev?.handoffReason,
-    handoffAt: params.clearHandoff
-      ? undefined
-      : params.handoffAt !== undefined
-      ? params.handoffAt
-      : prev?.handoffAt,
-    updatedAt: new Date().toISOString(),
-    updatedByName: params.updatedByName,
-  };
-
-  if (nextEntry.mode === 'inherit' && !nextEntry.handoffReason) {
-    delete map[params.conversationId];
-  } else {
-    map[params.conversationId] = nextEntry;
-  }
-
-  // Keep map tidy (cap at 1000 most recent overrides)
-  const keys = Object.keys(map);
-  if (keys.length > 1000) {
-    const sorted = keys.sort(
-      (a, b) =>
-        new Date(map[b]?.updatedAt || 0).getTime() -
-        new Date(map[a]?.updatedAt || 0).getTime()
-    );
-    for (const oldKey of sorted.slice(1000)) {
-      delete map[oldKey];
+  const map = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${AI_CONV_OVERRIDES_KEY}))`;
+    const row = await tx.setting.findUnique({
+      where: { key: AI_CONV_OVERRIDES_KEY },
+      select: { value: true },
+    });
+    let currentMap: Record<string, SocialConversationAiOverride> = {};
+    if (row?.value) {
+      try {
+        const parsed = JSON.parse(row.value);
+        if (parsed && typeof parsed === 'object') currentMap = parsed;
+      } catch {}
     }
-  }
 
-  await prisma.setting.upsert({
-    where: { key: AI_CONV_OVERRIDES_KEY },
-    create: { key: AI_CONV_OVERRIDES_KEY, value: JSON.stringify(map) },
-    update: { value: JSON.stringify(map) },
+    const prev = currentMap[params.conversationId];
+    const nextEntry: SocialConversationAiOverride = {
+      mode: params.mode,
+      handoffReason: params.clearHandoff
+        ? undefined
+        : params.handoffReason !== undefined
+        ? params.handoffReason
+        : prev?.handoffReason,
+      handoffAt: params.clearHandoff
+        ? undefined
+        : params.handoffAt !== undefined
+        ? params.handoffAt
+        : prev?.handoffAt,
+      updatedAt: new Date().toISOString(),
+      updatedByName: params.updatedByName,
+    };
+
+    if (nextEntry.mode === 'inherit' && !nextEntry.handoffReason) {
+      delete currentMap[params.conversationId];
+    } else {
+      currentMap[params.conversationId] = nextEntry;
+    }
+
+    // Keep map tidy (cap at 1000 most recent overrides)
+    const keys = Object.keys(currentMap);
+    if (keys.length > 1000) {
+      const sorted = keys.sort(
+        (a, b) =>
+          new Date(currentMap[b]?.updatedAt || 0).getTime() -
+          new Date(currentMap[a]?.updatedAt || 0).getTime()
+      );
+      for (const oldKey of sorted.slice(1000)) {
+        delete currentMap[oldKey];
+      }
+    }
+
+    await tx.setting.upsert({
+      where: { key: AI_CONV_OVERRIDES_KEY },
+      create: { key: AI_CONV_OVERRIDES_KEY, value: JSON.stringify(currentMap) },
+      update: { value: JSON.stringify(currentMap) },
+    });
+
+    return currentMap;
   });
 
   // Sync the `ai_handoff` tag on the conversation row for instant visibility in inbox lists
+  const persistedEntry = map[params.conversationId];
   try {
     const conv = await findSocialConversationById(params.conversationId);
     if (conv) {
       const existingTags = Array.isArray(conv.tags) ? conv.tags : [];
       const hasTag = existingTags.includes(AI_HANDOFF_TAG);
-      const shouldHaveTag = Boolean(nextEntry.handoffReason);
+      const shouldHaveTag = Boolean(persistedEntry?.handoffReason);
       if (hasTag !== shouldHaveTag) {
         const nextTags = shouldHaveTag
           ? [...existingTags, AI_HANDOFF_TAG]
@@ -276,10 +312,18 @@ export function isCurrentlyAfterHours(
     const openMinutes = (openH || 0) * 60 + (openM || 0);
     const closeMinutes = (closeH || 0) * 60 + (closeM || 0);
 
+    if (closeMinutes === openMinutes) {
+      return false; // 24-hour open schedule
+    }
+    if (closeMinutes === 0) {
+      // Closing at 00:00 (midnight)
+      return nowMinutes < openMinutes;
+    }
     if (closeMinutes > openMinutes) {
       return nowMinutes < openMinutes || nowMinutes >= closeMinutes;
     }
-    return false;
+    // Overnight schedule (e.g. open 18:00, close 02:00) -> closed between closeMinutes and openMinutes
+    return nowMinutes >= closeMinutes && nowMinutes < openMinutes;
   } catch {
     return false;
   }
@@ -645,7 +689,7 @@ Generate the best next reply to the customer.`;
       return { success: false, error: 'AI returned an empty response.' };
     }
 
-    const parsed = JSON.parse(rawResult.text);
+    const parsed = parseAiJsonObject(rawResult.text);
     const latestInbound = [...sortedMsgs].reverse().find((m) => m.direction === 'inbound');
     const keywordHit = latestInbound
       ? detectKeywordHandoff(latestInbound.text, config.handoffKeywords)
@@ -697,6 +741,7 @@ export async function maybeAutoReplyToInboundMessage(params: {
   const { conversation, message, isHistorySync } = params;
 
   try {
+    if (isLiveMessagingDisabled()) return;
     if (isHistorySync) return;
     if (message.direction !== 'inbound') return;
 
@@ -720,13 +765,21 @@ export async function maybeAutoReplyToInboundMessage(params: {
     // If explicitly paused (e.g. staff paused or previous smart handoff), do not auto-reply
     if (convOverride?.mode === 'paused') return;
 
-    // Skip LINE group chats if configured
-    if (
-      config.skipGroupChats &&
-      conversation.channel === 'line' &&
-      /^[CR][0-9a-f]{32}$/i.test(conversation.externalContactId || '')
-    ) {
-      return;
+    // Skip LINE and WhatsApp group chats if configured
+    if (config.skipGroupChats) {
+      if (
+        conversation.channel === 'line' &&
+        /^[CR][0-9a-f]{32}$/i.test(conversation.externalContactId || '')
+      ) {
+        return;
+      }
+      if (
+        conversation.channel === 'whatsapp' &&
+        (/@g\.us$/i.test(conversation.externalContactId || '') ||
+          (Array.isArray(conversation.tags) && conversation.tags.includes('WhatsApp Group')))
+      ) {
+        return;
+      }
     }
 
     // Determine if auto-reply is active for this conversation
@@ -746,6 +799,16 @@ export async function maybeAutoReplyToInboundMessage(params: {
     // Check recent thread activity: staff cooldown + hourly AI rate limit
     const recentMsgs = await queryConversationMessages(conversation.id, 25);
     const nowMs = Date.now();
+    const inboundTsMs = new Date(message.createdAt).getTime();
+
+    // Cross-instance DB dedup: skip if an AI reply already exists at/after this inbound message or within the last 15s
+    const alreadyRepliedByAi = recentMsgs.some((m) => {
+      if (m.direction !== 'outbound' || m.senderRole !== 'ai') return false;
+      const mTs = new Date(m.createdAt).getTime();
+      if (Number.isFinite(inboundTsMs) && mTs >= inboundTsMs) return true;
+      return nowMs - mTs < 15_000;
+    });
+    if (alreadyRepliedByAi) return;
 
     if (config.pauseOnStaffReplyMinutes > 0) {
       const cooldownMs = config.pauseOnStaffReplyMinutes * 60 * 1000;

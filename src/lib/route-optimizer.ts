@@ -514,9 +514,15 @@ export function extractTaskHandoverMode(task: any): HandoverMode {
 
   if (legType === "delivery") {
     if (/delivery:\s*meet\s*up/i.test(remark)) return "meetup";
+    if (!/delivery:\s*leave\s*at\s*lobby/i.test(remark) && /delivery:.*meet\s*in\s*person|ส่งกับตัว/i.test(remark)) {
+      return "meetup";
+    }
     return "lobby";
   } else {
     if (/pickup:\s*meet\s*up/i.test(remark)) return "meetup";
+    if (!/pickup:\s*leave\s*at\s*lobby/i.test(remark) && /pickup(\s*method)?[:\s]*meet\s*in\s*person|พบลูกค้า|รับกับตัว/i.test(remark)) {
+      return "meetup";
+    }
     return "lobby";
   }
 }

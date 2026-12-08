@@ -41,6 +41,7 @@ import { checkWiseJobPaymentStatusAction } from "@/actions/wise";
 import { AutoReceiptWorker } from "@/components/auto-receipt-worker";
 import { AutoRecurringWorker } from "@/components/auto-recurring-worker";
 import { enqueueBackgroundCapture } from "@/lib/background-capture-queue";
+import { extractTaskHandoverMode } from "@/lib/route-optimizer";
 import {
   isItemMatchingCategory,
   getCategoryLabel,
@@ -4095,8 +4096,8 @@ function AdminPageContent() {
     } catch (e) {
       setAdminLogs([]);
     }
-    const loadedPickupMeet = Boolean(job.remark && job.remark.includes("Pickup: Meet up"));
-    const loadedDeliveryMeet = Boolean(job.remark && job.remark.includes("Delivery: Meet up"));
+    const loadedPickupMeet = extractTaskHandoverMode({ job, legType: "pickup" }) === "meetup";
+    const loadedDeliveryMeet = extractTaskHandoverMode({ job, legType: "delivery" }) === "meetup";
     setIsPickupMeet(loadedPickupMeet);
     setIsPickupLobby(!loadedPickupMeet);
     setIsDeliveryMeet(loadedDeliveryMeet);

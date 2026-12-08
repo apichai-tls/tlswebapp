@@ -66,13 +66,16 @@ export function SocialQuickRepliesModal({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    setList(templates);
+  }, [templates]);
+
+  useEffect(() => {
     if (open) {
-      setList(templates);
       setSearch('');
       setEditing(null);
       setIsNew(false);
     }
-  }, [open, templates]);
+  }, [open]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

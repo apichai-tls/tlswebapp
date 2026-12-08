@@ -56,6 +56,8 @@ export function RemoteDeskHeaderWidget({
   const answerSetRef = useRef(false);
   const addedViewerIceCountRef = useRef(0);
   const mountedRef = useRef(true);
+  const isCreatingRef = useRef(false);
+  const isApprovingRef = useRef(false);
 
   const cleanupMedia = useCallback(() => {
     if (pcRef.current) {
@@ -73,6 +75,8 @@ export function RemoteDeskHeaderWidget({
   }, []);
 
   const createFreshCode = useCallback(async (silent = true) => {
+    if (isCreatingRef.current) return;
+    isCreatingRef.current = true;
     setIsCreating(true);
     try {
       const res = await fetch("/api/remote-desk/sessions", {
@@ -103,6 +107,7 @@ export function RemoteDeskHeaderWidget({
     } catch {
       // ignore transient startup network errors
     } finally {
+      isCreatingRef.current = false;
       if (mountedRef.current) setIsCreating(false);
     }
   }, [userName, branchName]);
@@ -174,6 +179,7 @@ export function RemoteDeskHeaderWidget({
       return;
     }
 
+    isApprovingRef.current = true;
     setIsApproving(true);
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -238,6 +244,7 @@ export function RemoteDeskHeaderWidget({
         toast.info("Screen share cancelled");
       }
     } finally {
+      isApprovingRef.current = false;
       setIsApproving(false);
     }
   };
@@ -261,11 +268,19 @@ export function RemoteDeskHeaderWidget({
     let cancelled = false;
 
     const poll = async () => {
-      if (cancelled || document.visibilityState === "hidden") return;
+      if (cancelled || document.visibilityState === "hidden" || isApprovingRef.current) return;
       try {
         const res = await fetch(`/api/remote-desk/sessions?code=${encodeURIComponent(code)}`, {
           cache: "no-store",
         });
+        if (res.status === 404) {
+          if (status === "connected") {
+            toast.info("Admin disconnected from remote session");
+          }
+          cleanupMedia();
+          await createFreshCode(true);
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
         if (cancelled) return;
@@ -302,7 +317,7 @@ export function RemoteDeskHeaderWidget({
       } catch {}
     };
 
-    const intervalMs = status === "waiting" ? 4500 : 1200;
+    const intervalMs = status === "waiting" ? 15000 : 1500;
     const timer = setInterval(poll, intervalMs);
     return () => {
       cancelled = true;
@@ -349,10 +364,37 @@ export function RemoteDeskHeaderWidget({
         </span>
         <button
           type="button"
-          onClick={() => {
+          onClick={async () => {
             if (!code) return;
-            navigator.clipboard.writeText(code);
-            toast.success(`Remote Code ${formattedCode} copied`);
+            try {
+              if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(code);
+              } else {
+                const ta = document.createElement("textarea");
+                ta.value = code;
+                ta.style.position = "fixed";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                document.body.removeChild(ta);
+              }
+              toast.success(`Remote Code ${formattedCode} copied`);
+            } catch {
+              try {
+                const ta = document.createElement("textarea");
+                ta.value = code;
+                ta.style.position = "fixed";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                document.body.removeChild(ta);
+                toast.success(`Remote Code ${formattedCode} copied`);
+              } catch {
+                toast.error(`Remote Code: ${formattedCode}`);
+              }
+            }
           }}
           className="font-mono font-black tracking-wider text-xs text-indigo-950 hover:text-indigo-600 flex items-center gap-1 cursor-pointer"
         >

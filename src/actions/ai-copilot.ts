@@ -123,7 +123,7 @@ export async function executeCopilotGenerateImageAction(params: {
       ? `MANDATORY COMPANY LOGO RULE: Use ONLY the EXACT provided official "That Laundry Shop" company logo image cleanly and prominently in the header/corner of this design. Do NOT invent, alter, redraw, or substitute any other company logo or emblem.\n\nDESIGN BRIEF:\n${cleanPrompt}`
       : cleanPrompt;
 
-    const candidateModels = ["gemini-3.1-flash-image", "gemini-2.5-flash-image"];
+    const candidateModels = ["gemini-2.5-flash-image", "gemini-3.1-flash-image"];
     let lastError: string = "Image generation failed";
 
     for (const modelName of candidateModels) {

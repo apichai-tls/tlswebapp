@@ -1,6 +1,6 @@
 'use server';
 
-import { assertServerActionAuthorized } from '@/lib/server-auth';
+import { assertServerActionAuthorized, isAdminOrSuperadmin } from '@/lib/server-auth';
 import {
   SocialAiDraftResult,
   SocialAiReplyConfig,
@@ -53,7 +53,16 @@ export async function saveSocialAiReplyConfigAction(
   error?: string;
 }> {
   try {
-    await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
+    const authUser = await assertServerActionAuthorized({
+      requireWrite: true,
+      forbidRoles: ['rider'],
+    });
+    if (!isAdminOrSuperadmin(authUser) && !(authUser.permissions || []).includes('settings')) {
+      return {
+        success: false,
+        error: 'Forbidden: Only Admin or staff with Settings permission can modify global AI Auto-Reply settings.',
+      };
+    }
     const config = await saveSocialAiReplyConfig(input);
     return {
       success: true,

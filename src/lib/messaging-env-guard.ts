@@ -22,7 +22,7 @@ export function isLiveMessagingDisabled(): boolean {
   return isDev || isTestOrStaging;
 }
 
-export function getLiveMessagingDisabledReason(channel: 'WhatsApp' | 'LINE'): string {
+export function getLiveMessagingDisabledReason(channel: string): string {
   const envLabel =
     process.env.APP_ENV === 'test' ||
     process.env.DATABASE_URL?.includes('/tls_test') ||

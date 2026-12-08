@@ -24,7 +24,7 @@ interface SocialAiReplyModalProps {
   config: SocialAiReplyConfig;
   geminiConfigured: boolean;
   isAfterHoursNow: boolean;
-  onSave: (next: SocialAiReplyConfig) => Promise<void>;
+  onSave: (next: SocialAiReplyConfig) => Promise<boolean | void>;
 }
 
 const CHANNEL_LIST: Array<{ id: SocialChannel; label: string; color: string }> = [
@@ -159,12 +159,14 @@ export function SocialAiReplyModal({
         .split(/[\n,]+/)
         .map((k) => k.trim())
         .filter(Boolean);
-      await onSave({
+      const ok = await onSave({
         ...draft,
         enabled: draft.mode !== 'draft_only' ? draft.enabled : false,
         handoffKeywords: parsedKeywords,
       });
-      onClose();
+      if (ok !== false) {
+        onClose();
+      }
     } finally {
       setSaving(false);
     }

@@ -36,6 +36,10 @@ import {
   resolveWhatsAppCloudCredentials,
   sendWhatsAppCloudApiMessage,
 } from '@/lib/whatsapp-cloud-api';
+import {
+  isLiveMessagingDisabled,
+  getLiveMessagingDisabledReason,
+} from '@/lib/messaging-env-guard';
 
 export interface DispatchOutboundSocialMessageInput {
   conversationId: string;
@@ -330,6 +334,10 @@ export async function dispatchOutboundSocialMessageInternal(
 
       if (token && conv.externalContactId && !conv.externalContactId.startsWith('@')) {
         deliveryMethod = 'meta_graph_api';
+        if (isLiveMessagingDisabled()) {
+          status = 'failed';
+          externalError = getLiveMessagingDisabledReason(conv.channel === 'facebook' ? 'Facebook' : 'Instagram');
+        } else {
         try {
           const endpoint = `https://graph.facebook.com/v19.0/me/messages?access_token=${encodeURIComponent(
             token
@@ -371,6 +379,7 @@ export async function dispatchOutboundSocialMessageInternal(
         } catch (err: any) {
           externalError = err?.message;
         }
+        }
       } else {
         deliveryMethod = 'social_api';
         status = 'delivered';
@@ -379,6 +388,10 @@ export async function dispatchOutboundSocialMessageInternal(
     // 4. Gmail / Email Live Delivery via SMTP
     else if (conv.channel === 'email') {
       deliveryMethod = 'gmail_smtp';
+      if (isLiveMessagingDisabled()) {
+        status = 'failed';
+        externalError = getLiveMessagingDisabledReason('Email');
+      } else {
       const targetEmail = (conv.externalContactId || '').trim();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
         return {
@@ -418,12 +431,17 @@ export async function dispatchOutboundSocialMessageInternal(
         status = 'failed';
         externalError = mailRes.error;
       }
+      }
     }
     // 5. Telegram Live Delivery via Telegram Bot API
     else if (conv.channel === 'telegram') {
       const botToken = config.telegram.botToken?.trim();
       if (botToken && conv.externalContactId) {
         deliveryMethod = 'telegram_bot_api';
+        if (isLiveMessagingDisabled()) {
+          status = 'failed';
+          externalError = getLiveMessagingDisabledReason('Telegram');
+        } else {
         try {
           const chatId = conv.externalContactId;
           if (outboundTextWithQuote) {
@@ -461,6 +479,7 @@ export async function dispatchOutboundSocialMessageInternal(
           }
         } catch (err: any) {
           externalError = err?.message;
+        }
         }
       } else {
         deliveryMethod = 'social_api';

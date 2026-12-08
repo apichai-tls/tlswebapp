@@ -558,7 +558,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     setLastAiDraftMeta(null);
   }, [selectedConvId]);
 
-  const handleSaveAiConfig = async (next: SocialAiReplyConfig) => {
+  const handleSaveAiConfig = async (next: SocialAiReplyConfig): Promise<boolean> => {
     const res = await saveSocialAiReplyConfigAction(next);
     if (res.success && res.config) {
       setAiConfig(res.config);
@@ -570,8 +570,10 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
           ? 'AI After-Hours Auto-Reply saved'
           : 'AI Full Auto-Reply enabled'
       );
+      return true;
     } else {
       toast.error(res.error || 'Failed to save AI settings');
+      return false;
     }
   };
 
