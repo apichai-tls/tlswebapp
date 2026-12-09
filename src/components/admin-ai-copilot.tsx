@@ -125,36 +125,44 @@ function markdownToSimpleHtml(md: string): string {
   return out.join("\n");
 }
 
-function downloadMicrosoftWordDoc(action: {
+// Word & Excel do not render base64 data: URI images inside HTML-based .doc/.xls files,
+// so we reference the hosted official logo via an absolute URL instead.
+async function getEmbeddedCompanyLogoUrl(): Promise<string> {
+  return typeof window !== "undefined" ? `${window.location.origin}/logo.png` : "/logo.png";
+}
+
+async function downloadMicrosoftWordDoc(action: {
   fileName: string;
   docTitle: string;
   subtitle?: string;
   bodyMarkdown: string;
 }) {
   const bodyHtml = markdownToSimpleHtml(action.bodyMarkdown);
-  const logoUrl = typeof window !== "undefined" ? `${window.location.origin}/logo.png` : "/logo.png";
+  const logoUrl = await getEmbeddedCompanyLogoUrl();
   const wordHtml = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtmlSafe(action.docTitle)}</title>
   <style>
     body { font-family: "Calibri", "Sarabun", "Segoe UI", sans-serif; color: #0f172a; font-size: 11pt; line-height: 1.6; margin: 28px; }
-    .header { display: flex; align-items: center; gap: 14px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 18px; }
-    .brand { font-size: 9pt; color: #4f46e5; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; }
+    .header { display: flex; align-items: center; gap: 14px; border-bottom: 2px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 18px; }
+    .brand { font-size: 9pt; color: #1e3a8a; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; }
     h1 { font-size: 18pt; color: #0f172a; margin: 4px 0 4px 0; }
     .sub { font-size: 10pt; color: #64748b; }
+    .footer { margin-top: 28px; padding-top: 10px; border-top: 1px solid #cbd5e1; font-size: 9pt; color: #64748b; text-align: center; }
   </style>
 </head>
 <body>
   <div class="header">
-    <img src="${logoUrl}" alt="That Laundry Shop" height="56" style="height:56px;width:auto;" />
+    <img src="${logoUrl}" alt="That Laundry Shop" height="60" style="height:60px;width:auto;" />
     <div>
-      <div class="brand">That Laundry Shop · Official Document</div>
+      <div class="brand">That Laundry Shop Co., Ltd. · Official Company Document</div>
       <h1>${escapeHtmlSafe(action.docTitle)}</h1>
-      <div class="sub">${escapeHtmlSafe(action.subtitle || "Prepared via TLS AI Assistant")}</div>
+      <div class="sub">${escapeHtmlSafe(action.subtitle || "That Laundry Shop · Bangkok & Pattaya · +66 94 691 6668")}</div>
     </div>
   </div>
   ${bodyHtml}
+  <div class="footer">That Laundry Shop Co., Ltd. · Bangkok &amp; Pattaya, Thailand · Hotline: +66 94 691 6668 · thatlaundryshop.com</div>
 </body>
 </html>`;
   const blob = new Blob(["\uFEFF" + wordHtml], { type: "application/msword;charset=utf-8" });
@@ -188,13 +196,14 @@ function printWordDocAsPdf(action: {
   setTimeout(() => win.print(), 250);
 }
 
-function downloadMicrosoftExcel(
+async function downloadMicrosoftExcel(
   action: { fileName: string; sheetTitle: string; headers: string[]; rows: string[][] },
   format: "xls" | "csv"
 ) {
   if (format === "csv") {
     const esc = (v: string) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const lines = [
+      esc(`That Laundry Shop Co., Ltd. — ${action.sheetTitle}`),
       action.headers.map(esc).join(","),
       ...action.rows.map((r) => r.map(esc).join(",")),
     ];
@@ -208,11 +217,20 @@ function downloadMicrosoftExcel(
     return;
   }
 
+  const logoUrl = await getEmbeddedCompanyLogoUrl();
+  const colSpan = Math.max(1, action.headers.length);
   const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
-<head><meta charset="utf-8" /><style>table{border-collapse:collapse;font-family:Calibri,Sarabun,sans-serif;font-size:11pt;}th{background:#1e293b;color:#ffffff;font-weight:bold;border:1px solid #cbd5e1;padding:6px 10px;}td{border:1px solid #cbd5e1;padding:5px 10px;}</style></head>
+<head><meta charset="utf-8" /><style>table{border-collapse:collapse;font-family:Calibri,Sarabun,sans-serif;font-size:11pt;}th{background:#1e293b;color:#ffffff;font-weight:bold;border:1px solid #cbd5e1;padding:6px 10px;}td{border:1px solid #cbd5e1;padding:5px 10px;}.brand-hdr{border:none;padding:8px 0 12px 0;}</style></head>
 <body>
-  <h3>${escapeHtmlSafe(action.sheetTitle)}</h3>
   <table>
+    <tr>
+      <td colspan="${colSpan}" class="brand-hdr">
+        <img src="${logoUrl}" alt="That Laundry Shop" height="48" style="height:48px;width:auto;vertical-align:middle;margin-right:10px;" />
+        <strong style="font-size:14pt;color:#1e3a8a;">That Laundry Shop Co., Ltd.</strong>
+        <div style="font-size:11pt;font-weight:bold;color:#0f172a;margin-top:4px;">${escapeHtmlSafe(action.sheetTitle)}</div>
+        <div style="font-size:9pt;color:#64748b;">Bangkok &amp; Pattaya, Thailand · Hotline: +66 94 691 6668 · Official Report</div>
+      </td>
+    </tr>
     <thead><tr>${action.headers.map((h) => `<th>${escapeHtmlSafe(h)}</th>`).join("")}</tr></thead>
     <tbody>${action.rows
       .map((r) => `<tr>${r.map((c) => `<td>${escapeHtmlSafe(c)}</td>`).join("")}</tr>`)

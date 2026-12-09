@@ -12,13 +12,18 @@ import {
   analyzeOperationsWithGemini,
   askAiBrainWithGemini,
   getGeminiConfigStatus,
+  learnCustomerReplyStyleWithAi,
   learnFromTextSampleWithGemini,
   studyBusinessWithGemini,
   type BrainChatTurn,
   type BusinessCoverageScores,
   type ClarifyingQuestionItem,
 } from "@/lib/ai-brain/gemini";
-import { collectBusinessStudyCorpus } from "@/lib/ai-brain/business-learner";
+import {
+  collectBusinessStudyCorpus,
+  collectCustomerReplyThreads,
+} from "@/lib/ai-brain/business-learner";
+import { gatherStaffCopilotContext } from "@/lib/ai-brain/staff-copilot";
 import {
   loadModelRoutingConfig,
   loadResolvedGeminiApiKey,
@@ -976,6 +981,102 @@ export async function learnFromTextSampleAction(params: {
   }
 }
 
+export async function learnFromCustomerRepliesAction(windowDays: number = 60): Promise<{
+  success: boolean;
+  data?: {
+    summary: string;
+    threadsAnalyzed: number;
+    newMemories: AiBrainMemoryItem[];
+    modelUsed: string;
+  };
+  error?: string;
+}> {
+  try {
+    const actor = await assertAiBrainAuthorized(true);
+    await ensureAiBrainSchemaReady();
+
+    const [threads, existingMemories, routing, resolvedKey, resolvedOpenAiKey] = await Promise.all([
+      collectCustomerReplyThreads(windowDays, 22),
+      prisma.aiBrainMemory.findMany({
+        where: { isActive: true },
+        orderBy: { updatedAt: "desc" },
+        take: 100,
+      }),
+      loadModelRoutingConfig(),
+      loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
+    ]);
+
+    if (!resolvedKey.apiKey && !resolvedOpenAiKey.apiKey) {
+      return {
+        success: false,
+        error: "No AI API key configured — open Models to add your OpenAI (ChatGPT) or Gemini key.",
+      };
+    }
+
+    if (threads.length === 0) {
+      return {
+        success: false,
+        error: "No paired customer-to-staff conversations found in Social Inbox for this window yet.",
+      };
+    }
+
+    const result = await learnCustomerReplyStyleWithAi({
+      threads,
+      existingMemories: existingMemories.map((m) => ({
+        id: m.id,
+        category: m.category,
+        title: m.title,
+        content: m.content,
+        source: m.source,
+      })),
+      modelOverride: routing.study || routing.chat,
+      fallbackModel: routing.fallback,
+      apiKeyOverride: resolvedKey.apiKey || undefined,
+    });
+
+    if (!result) {
+      return { success: false, error: "AI returned an empty reply-style learning result." };
+    }
+
+    const newMemories: AiBrainMemoryItem[] = [];
+    for (const lm of result.learnedMemories) {
+      const exists = await prisma.aiBrainMemory.findFirst({
+        where: { title: { equals: lm.title.trim(), mode: "insensitive" } },
+      });
+      if (!exists) {
+        const created = await prisma.aiBrainMemory.create({
+          data: {
+            category: "customer_communication",
+            title: lm.title.trim(),
+            content: lm.content.trim(),
+            tags: lm.tags || "customer-replies,social-inbox",
+            source: "ai_learned",
+            confidence: 0.9,
+            isActive: true,
+            createdById: actor.id,
+            createdByName: `AI Reply Study (${result.modelUsed})`,
+          },
+        });
+        newMemories.push(created as AiBrainMemoryItem);
+      }
+    }
+
+    return {
+      success: true,
+      data: {
+        summary: result.summary,
+        threadsAnalyzed: threads.length,
+        newMemories,
+        modelUsed: result.modelUsed,
+      },
+    };
+  } catch (error: any) {
+    console.error("learnFromCustomerRepliesAction failed:", error);
+    return { success: false, error: error.message || "Failed to learn from customer replies" };
+  }
+}
+
 export async function verifyAiBrainMemoryAction(
   id: string
 ): Promise<{ success: boolean; data?: AiBrainMemoryItem; error?: string }> {
@@ -1108,17 +1209,25 @@ export async function askAiBrainAction(params: {
   error?: string;
 }> {
   try {
-    await assertAiBrainAuthorized(false);
+    const actor = await assertAiBrainAuthorized(false);
     const question = params.question.trim();
     if (!question) return { success: false, error: "Please enter a question" };
 
     await ensureAiBrainSchemaReady();
-    const [telemetry, activeMemories, recentInsights, resolvedKey, resolvedOpenAiKey] = await Promise.all([
+    const [
+      telemetry,
+      activeMemories,
+      recentInsights,
+      resolvedKey,
+      resolvedOpenAiKey,
+      liveSystemLookup,
+      recentThreads,
+    ] = await Promise.all([
       collectOperationalTelemetry(params.windowDays || 7),
       prisma.aiBrainMemory.findMany({
         where: { isActive: true },
         orderBy: { updatedAt: "desc" },
-        take: 60,
+        take: 80,
       }),
       prisma.aiBrainInsight.findMany({
         orderBy: { createdAt: "desc" },
@@ -1126,6 +1235,19 @@ export async function askAiBrainAction(params: {
       }),
       loadResolvedGeminiApiKey(),
       loadResolvedOpenAiApiKey(),
+      gatherStaffCopilotContext({
+        message: question,
+        history: (params.history || []).map((h) => ({ role: h.role, content: h.content })),
+        user: {
+          id: actor.id,
+          name: actor.name || actor.email || "Management",
+          role: actor.role || "admin",
+          department: actor.department || "management",
+          branchId: actor.branchId || null,
+        },
+        currentTab: "ai_brain",
+      }).catch(() => null),
+      collectCustomerReplyThreads(30, 6).catch(() => []),
     ]);
 
     if (resolvedKey.apiKey || resolvedOpenAiKey.apiKey) {
@@ -1135,6 +1257,12 @@ export async function askAiBrainAction(params: {
           question,
           history: params.history || [],
           telemetry,
+          liveSystemLookup: liveSystemLookup || null,
+          recentCustomerThreads: recentThreads.map((t) => ({
+            channel: t.channel,
+            turnCount: t.turnCount,
+            turns: t.turns,
+          })),
           memories: activeMemories.map((m) => ({
             id: m.id,
             category: m.category,

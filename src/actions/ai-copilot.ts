@@ -120,12 +120,25 @@ export async function executeCopilotGenerateImageAction(params: {
       loadResolvedOpenAiApiKey(),
     ]);
 
-    // Use OpenAI Image Generation (gpt-image-1 / dall-e-3) when ChatGPT is active or Gemini key is unavailable
-    if ((isOpenAiModel(routing.chat) && resolvedOpenAiKey.apiKey) || (!resolvedKey.apiKey && resolvedOpenAiKey.apiKey)) {
+    const companyLogoBase64 = loadCompanyLogoBase64();
+    const companyLogoBuffer = companyLogoBase64 ? Buffer.from(companyLogoBase64, "base64") : null;
+
+    // Enforce company-only branding on every generated image/poster
+    const companyBrandedPrompt = `${cleanPrompt}\n\n[Official Company Branding: Strictly for That Laundry Shop (Bangkok & Pattaya, Thailand · Hotline +66 94 691 6668 · thatlaundryshop.com). Feature the official That Laundry Shop logo prominently as the main brand mark. Never generate branding for any external or unrelated company.]`;
+
+    const selectedImageModel = (routing.image_presentation || "").trim();
+    const preferOpenAiImage =
+      (selectedImageModel ? isOpenAiModel(selectedImageModel) : isOpenAiModel(routing.chat)) ||
+      !resolvedKey.apiKey;
+
+    // Use OpenAI Image Generation when selected in AI Brain -> Models (Images, Posters & Presentations) or when Gemini key is unavailable
+    if (preferOpenAiImage && resolvedOpenAiKey.apiKey) {
       try {
         const oaImg = await generateOpenAiImage({
           apiKey: resolvedOpenAiKey.apiKey,
-          prompt: cleanPrompt,
+          prompt: companyBrandedPrompt,
+          logoBuffer: companyLogoBuffer,
+          preferredModel: isOpenAiModel(selectedImageModel) ? selectedImageModel : undefined,
         });
         if (oaImg) {
           return { success: true, data: oaImg };
@@ -146,12 +159,15 @@ export async function executeCopilotGenerateImageAction(params: {
     }
 
     const client = new GoogleGenAI({ apiKey: resolvedKey.apiKey });
-    const companyLogoBase64 = loadCompanyLogoBase64();
     const finalPrompt = companyLogoBase64
-      ? `MANDATORY COMPANY LOGO RULE: Use ONLY the EXACT provided official "That Laundry Shop" company logo image cleanly and prominently in the header/corner of this design. Do NOT invent, alter, redraw, or substitute any other company logo or emblem.\n\nDESIGN BRIEF:\n${cleanPrompt}`
-      : cleanPrompt;
+      ? `MANDATORY COMPANY LOGO RULE: Use ONLY the EXACT provided official "That Laundry Shop" company logo image cleanly and prominently in the header/corner of this design. Do NOT invent, alter, redraw, or substitute any other company logo or emblem.\n\nDESIGN BRIEF:\n${companyBrandedPrompt}`
+      : companyBrandedPrompt;
 
-    const candidateModels = ["gemini-2.5-flash-image", "gemini-3.1-flash-image"];
+    const defaultGeminiImageModels = ["gemini-3.1-flash-image", "gemini-2.5-flash-image"];
+    const candidateModels =
+      selectedImageModel && selectedImageModel.startsWith("gemini-")
+        ? [selectedImageModel, ...defaultGeminiImageModels.filter((m) => m !== selectedImageModel)]
+        : defaultGeminiImageModels;
     let lastError: string = "Image generation failed";
 
     for (const modelName of candidateModels) {

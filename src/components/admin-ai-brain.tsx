@@ -55,6 +55,7 @@ import {
   runTelegramDelayAlertNowAction,
   runAiBrainScanAction,
   runBusinessStudyAction,
+  learnFromCustomerRepliesAction,
   learnFromTextSampleAction,
   verifyAiBrainMemoryAction,
   answerClarifyingQuestionAction,
@@ -74,6 +75,7 @@ import type {
 } from "@/lib/ai-brain/gemini";
 import {
   AVAILABLE_AI_MODELS,
+  AVAILABLE_IMAGE_MODELS,
   AI_TASK_DESCRIPTIONS,
   RECOMMENDED_MODEL_ROUTING,
   CHATGPT_RECOMMENDED_MODEL_ROUTING,
@@ -218,6 +220,161 @@ const COVERAGE_META: Array<{
   { key: "exceptionsAndQuality", label: "Complaints & Refunds", hint: "Garment issues, QC returns, refund policy" },
 ];
 
+/**
+ * Splits dense AI-generated paragraphs into clean, scannable bullet points
+ * and highlights quoted Thai/English example phrases + bold labels.
+ */
+function splitReadableSegments(raw: string): string[] {
+  const text = (raw || "").trim();
+  if (!text) return [];
+
+  // Respect existing multi-line formatting
+  const existingLines = text
+    .split(/\n+/)
+    .map((l) => l.replace(/^\s*(?:•|-|\*|\d+\.)\s+/, "").trim())
+    .filter(Boolean);
+  if (existingLines.length >= 2) {
+    return existingLines;
+  }
+
+  // Split dense single-paragraph text into sentences without breaking inside (...) or '...' or abbreviations
+  const segments: string[] = [];
+  let buf = "";
+  let parenDepth = 0;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const prev = i > 0 ? text[i - 1] : "";
+    const next = i + 1 < text.length ? text[i + 1] : "";
+
+    if (ch === "(" && !inSingleQuote && !inDoubleQuote) parenDepth++;
+    else if (ch === ")" && !inSingleQuote && !inDoubleQuote && parenDepth > 0) parenDepth--;
+    else if (ch === "'" && !inDoubleQuote) {
+      if (inSingleQuote) {
+        // Closing quote: next char is not a letter/digit (so apostrophes like "Shop's" stay inside)
+        if (!/[a-zA-Z0-9]/.test(next)) inSingleQuote = false;
+      } else if (!/[a-zA-Z0-9]/.test(prev) && next && next !== " ") {
+        // Opening quote: preceded by a non-letter and followed by text
+        inSingleQuote = true;
+      }
+    }
+    else if (ch === '"' && !inSingleQuote) inDoubleQuote = !inDoubleQuote;
+
+    buf += ch;
+
+    if (parenDepth === 0 && !inSingleQuote && !inDoubleQuote) {
+      const isSentenceEnd =
+        (ch === "." || ch === ";") &&
+        next === " " &&
+        i + 2 < text.length &&
+        /[A-Z0-9\u0E00-\u0E7F]/.test(text[i + 2]);
+
+      if (isSentenceEnd) {
+        const tail = buf.slice(-10).toLowerCase();
+        const isAbbrev = /\b(vs|avg|co|ltd|e\.g|i\.e|no|mr|ms|dr|etc|st)\.$/.test(tail);
+        if (!isAbbrev && buf.trim().length >= 28) {
+          segments.push(buf.trim());
+          buf = "";
+          i++; // skip trailing space
+        }
+      }
+    }
+  }
+  if (buf.trim()) segments.push(buf.trim());
+  return segments.length > 0 ? segments : [text];
+}
+
+function renderHighlightedPhrase(text: string): React.ReactNode {
+  // Highlight quoted example phrases like 'well noted sir' or 'ทางร้าน...' and bold leading "Label:"
+  const labelMatch = text.match(/^([A-Za-z0-9ก-๙ &/()-]{2,42}:)\s+(.*)$/);
+  const leadLabel = labelMatch ? labelMatch[1] : null;
+  const body = labelMatch ? labelMatch[2] : text;
+
+  const parts = body.split(/('[^'\n]{2,120}'|"[^"\n]{2,120}")/g);
+  return (
+    <>
+      {leadLabel && <strong className="font-bold text-slate-900">{leadLabel} </strong>}
+      {parts.map((part, idx) => {
+        if (
+          (part.startsWith("'") && part.endsWith("'")) ||
+          (part.startsWith('"') && part.endsWith('"'))
+        ) {
+          return (
+            <span
+              key={idx}
+              className="inline-block bg-slate-100 border border-slate-200/80 text-slate-800 font-medium px-1.5 py-0.2 rounded-md mx-0.5 text-[11.5px]"
+            >
+              {part}
+            </span>
+          );
+        }
+        return <React.Fragment key={idx}>{part}</React.Fragment>;
+      })}
+    </>
+  );
+}
+
+function ReadableBrainText({
+  text,
+  accent = "indigo",
+}: {
+  text: string;
+  accent?: "indigo" | "emerald";
+}) {
+  const clean = (text || "").trim();
+  if (!clean) return null;
+
+  // Special clean layout for Q&A memories
+  if (clean.startsWith("Q:") && clean.includes("\nA (Management):")) {
+    const [qPart, aPart] = clean.split("\nA (Management):");
+    return (
+      <div className="space-y-2 text-[12.5px] leading-relaxed">
+        <div className="bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">
+          <span className="font-black text-slate-900 mr-1.5">Q:</span>
+          {qPart.replace(/^Q:\s*/, "").trim()}
+        </div>
+        <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-lg px-3 py-2 text-slate-800">
+          <span className="font-black text-emerald-800 mr-1.5">Management Answer:</span>
+          {aPart.trim()}
+        </div>
+      </div>
+    );
+  }
+
+  // If markdown formatting (headings/bold/bullets) is explicitly present, use AiMarkdown
+  if (/^#{1,3}\s|\*\*[^*]+\*\*/m.test(clean)) {
+    return (
+      <div className="text-[12.5px] text-slate-700 leading-relaxed">
+        <AiMarkdown content={clean} />
+      </div>
+    );
+  }
+
+  const segments = splitReadableSegments(clean);
+  const dotColor = accent === "emerald" ? "bg-emerald-500" : "bg-indigo-400";
+
+  if (segments.length <= 1) {
+    return (
+      <p className="text-[12.5px] text-slate-700 leading-relaxed">
+        {renderHighlightedPhrase(segments[0] || clean)}
+      </p>
+    );
+  }
+
+  return (
+    <ul className="space-y-2 text-[12.5px] text-slate-700 leading-relaxed">
+      {segments.map((seg, i) => (
+        <li key={i} className="flex items-start gap-2.5">
+          <span className={`mt-[7px] w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+          <span className="flex-1">{renderHighlightedPhrase(seg)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function AdminAiBrain() {
   const [brainMode, setBrainMode] = useState<"learning" | "ops">("learning");
   const [subTab, setSubTab] = useState<"learn" | "audit" | "overview" | "insights" | "memory" | "chat">("learn");
@@ -225,6 +382,7 @@ export function AdminAiBrain() {
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [studying, setStudying] = useState(false);
+  const [learningReplies, setLearningReplies] = useState(false);
 
   const [geminiStatus, setGeminiStatus] = useState<{ configured: boolean; model: string }>({
     configured: false,
@@ -539,6 +697,25 @@ export function AdminAiBrain() {
   useEffect(() => {
     loadDashboard(windowDays);
   }, [windowDays]);
+
+  const handleLearnCustomerReplies = async () => {
+    setLearningReplies(true);
+    try {
+      const res = await learnFromCustomerRepliesAction(Math.max(windowDays, 60));
+      if (res.success && res.data) {
+        toast.success(
+          `Studied ${res.data.threadsAnalyzed} real customer conversations via ${res.data.modelUsed} (+${res.data.newMemories.length} new reply playbooks saved)`
+        );
+        await loadDashboard(windowDays);
+      } else {
+        toast.error(res.error || "Failed to learn from customer replies");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to learn from customer replies");
+    } finally {
+      setLearningReplies(false);
+    }
+  };
 
   const handleRunScan = async () => {
     setScanning(true);
@@ -1010,20 +1187,37 @@ export function AdminAiBrain() {
             </div>
 
             {brainMode === "learning" ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={studying}
-                onClick={handleRunBusinessStudy}
-                className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold rounded-xl h-9 px-4 gap-1.5 cursor-pointer shadow-sm"
-              >
-                {studying ? (
-                  <Loader2 size={14} className="animate-spin" />
-                ) : (
-                  <GraduationCap size={14} />
-                )}
-                <span>{studying ? "Studying..." : "Study System Data"}</span>
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={learningReplies}
+                  onClick={handleLearnCustomerReplies}
+                  className="bg-teal-500 hover:bg-teal-400 text-white font-bold rounded-xl h-9 px-3.5 gap-1.5 cursor-pointer shadow-sm"
+                  title="Study real WhatsApp, LINE & Email staff replies to customers"
+                >
+                  {learningReplies ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <MessagesSquare size={14} />
+                  )}
+                  <span>{learningReplies ? "Learning..." : "Learn Replies"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={studying}
+                  onClick={handleRunBusinessStudy}
+                  className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold rounded-xl h-9 px-4 gap-1.5 cursor-pointer shadow-sm"
+                >
+                  {studying ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <GraduationCap size={14} />
+                  )}
+                  <span>{studying ? "Studying..." : "Study System Data"}</span>
+                </Button>
+              </div>
             ) : (
               <Button
                 type="button"
@@ -1179,42 +1373,66 @@ export function AdminAiBrain() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {AI_TASK_DESCRIPTIONS.map((task) => (
-              <div
-                key={task.key}
-                className="bg-slate-50/70 border border-slate-200 rounded-xl p-3.5 space-y-2"
-              >
-                <div>
-                  <div className="text-xs font-black text-slate-900">{task.label}</div>
-                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">{task.hint}</div>
-                </div>
-                <select
-                  value={routingDraft[task.key]}
-                  onChange={(e) =>
-                    setRoutingDraft((prev) => ({
-                      ...prev,
-                      [task.key]: e.target.value,
-                    }))
-                  }
-                  className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            {AI_TASK_DESCRIPTIONS.map((task) => {
+              const modelPool =
+                task.key === "image_presentation" ? AVAILABLE_IMAGE_MODELS : AVAILABLE_AI_MODELS;
+              return (
+                <div
+                  key={task.key}
+                  className={`border rounded-xl p-3.5 space-y-2 ${
+                    task.key === "image_presentation"
+                      ? "bg-fuchsia-50/50 border-fuchsia-200"
+                      : "bg-slate-50/70 border-slate-200"
+                  }`}
                 >
-                  <optgroup label="ChatGPT (OpenAI)">
-                    {AVAILABLE_AI_MODELS.filter((m) => m.provider === "openai").map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label} [{m.tier}] — {m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="Google Gemini">
-                    {AVAILABLE_AI_MODELS.filter((m) => m.provider === "google").map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label} [{m.tier}] — {m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                </select>
-              </div>
-            ))}
+                  <div>
+                    <div className="text-xs font-black text-slate-900">{task.label}</div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">{task.hint}</div>
+                  </div>
+                  <select
+                    value={routingDraft[task.key]}
+                    onChange={(e) =>
+                      setRoutingDraft((prev) => ({
+                        ...prev,
+                        [task.key]: e.target.value,
+                      }))
+                    }
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <optgroup
+                      label={
+                        task.key === "image_presentation"
+                          ? "ChatGPT Image (OpenAI)"
+                          : "ChatGPT (OpenAI)"
+                      }
+                    >
+                      {modelPool
+                        .filter((m) => m.provider === "openai")
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label} [{m.tier}] — {m.id}
+                          </option>
+                        ))}
+                    </optgroup>
+                    <optgroup
+                      label={
+                        task.key === "image_presentation"
+                          ? "Google Gemini Image"
+                          : "Google Gemini"
+                      }
+                    >
+                      {modelPool
+                        .filter((m) => m.provider === "google")
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label} [{m.tier}] — {m.id}
+                          </option>
+                        ))}
+                    </optgroup>
+                  </select>
+                </div>
+              );
+            })}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
@@ -2129,9 +2347,12 @@ export function AdminAiBrain() {
                       Studied {new Date(latestLearningRun.createdAt).toLocaleString()} · {latestLearningRun.modelUsed}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line bg-emerald-50/50 border border-emerald-100 rounded-xl p-4">
-                    {latestLearningRun.executiveSummary}
-                  </p>
+                  <div className="bg-emerald-50/50 border border-emerald-100 rounded-xl p-4">
+                    <ReadableBrainText
+                      text={latestLearningRun.executiveSummary}
+                      accent="emerald"
+                    />
+                  </div>
                   {latestLearningPayload?.corpusStats && (
                     <div className="flex flex-wrap gap-2 pt-1">
                       {[
@@ -3108,9 +3329,9 @@ export function AdminAiBrain() {
                   </div>
                 </div>
 
-                <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
-                  {m.content}
-                </p>
+                <div className="pt-0.5">
+                  <ReadableBrainText text={m.content} accent="indigo" />
+                </div>
 
                 <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-100">
                   <span>By: {m.createdByName || "System"}</span>

@@ -341,8 +341,11 @@ async function loadActiveBusinessMemories(): Promise<
       `SELECT "category", "title", "content"
        FROM "AiBrainMemory"
        WHERE "isActive" = true
-       ORDER BY "confidence" DESC, "updatedAt" DESC
-       LIMIT 35`
+       ORDER BY
+         CASE WHEN "category" = 'customer_communication' THEN 0 ELSE 1 END ASC,
+         "confidence" DESC,
+         "updatedAt" DESC
+       LIMIT 45`
     );
     return Array.isArray(rows) ? rows : [];
   } catch {

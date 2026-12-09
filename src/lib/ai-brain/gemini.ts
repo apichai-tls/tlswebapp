@@ -1,6 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import type { GeneratedInsightDraft, OperationalTelemetry } from "./telemetry";
-import type { BusinessStudyCorpus } from "./business-learner";
+import type { BusinessStudyCorpus, CustomerReplyThreadSample } from "./business-learner";
 import { isOpenAiModel } from "./model-options";
 import { loadResolvedOpenAiApiKey } from "./model-routing";
 import { runOpenAiChatCompletion } from "./openai";
@@ -521,8 +521,8 @@ RULES:
 1. PRODUCTION DATA BASELINE (OCT 2026+): This website was in testing/setup from June 2026 through September 2026. Actual full live usage started October 2026 onwards. Only treat October 2026+ data as representative of real operations, and ignore pre-October 2026 testing artifacts.
 2. Ground every learned fact in real numbers, branch names, service categories, payment methods, channels, social chats, task conversations, and activity logs from the corpus. Never invent facts.
 3. Do NOT duplicate memories that already exist in existingMemories — instead build deeper, complementary knowledge.
-4. For coverageScores.customerCommunication: if sampleSocialChats contains real WhatsApp/LINE transcripts, learn the CSO tone/style from them and score accordingly; if empty, score lower and ask for examples.
-5. Keep titles clear and concise. Use English with Thai terms where natural for That Laundry Shop staff.
+4. For coverageScores.customerCommunication: carefully study sampleCustomerReplyThreads (real multi-turn Customer -> Staff reply conversations across WhatsApp, LINE OA, Email, Messenger) and sampleSocialChats to learn exact CSO greetings, tone, quoting phrasing, booking intake questions, and payment-link wording. Score accordingly.
+5. Keep titles clear and concise. Format each memory content as 2–4 short, scannable bullet points (starting with "• **Label:** ...") instead of a long dense paragraph. Use English with Thai terms where natural for That Laundry Shop staff.
 6. Return valid JSON matching the requested schema.`;
 
   const payload = {
@@ -658,6 +658,81 @@ Do NOT invent rules that aren't in the text. Avoid duplicating existingMemories.
   };
 }
 
+export async function learnCustomerReplyStyleWithAi(params: {
+  threads: CustomerReplyThreadSample[];
+  existingMemories: BrainMemoryInput[];
+  modelOverride?: string;
+  fallbackModel?: string;
+  apiKeyOverride?: string;
+}): Promise<GeminiTextLearningResult | null> {
+  if (!params.threads || params.threads.length === 0) return null;
+  const conn = await createAiConnection(params.modelOverride, params.apiKeyOverride);
+  if (!conn) return null;
+
+  const { geminiClient, openAiApiKey, model } = conn;
+
+  const systemInstruction = `You are the AI Communication & Customer Experience Coach for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
+Your job is to study real, multi-turn Customer -> Human Staff reply conversations from WhatsApp, LINE OA, Email, and Messenger and distill EXACT, reusable "How We Reply to Customers" playbooks into Business Brain Memory (category: "customer_communication").
+
+FOCUS ON EXTRACTING:
+1. Greeting, closing, emoji usage, and politeness style in English and Thai (e.g. ค่ะ/นะคะ, concise vs formal, how WhatsApp differs from Email).
+2. Booking & Pickup Intake Flow: exact questions CSOs ask (hotel/condo name, room number, lobby drop-off vs meet-up, pickup/delivery time slot, service type).
+3. Pricing, Quoting & Turnaround Explanations: how staff quote kilo/dry clean/express/shoe cleaning prices and delivery fees clearly without overwhelming the customer.
+4. Billing, Payment Links & Delivery Confirmation: how staff send proforma bills, payment links, and delivery proof photos.
+5. Exceptions, Delays & Complaints: how staff reassure customers, apologize, and escalate to operations.
+
+RULES:
+- Ground every rule in the actual staff replies provided below. Quote real example phrases (anonymized — never include customer personal names, phone numbers, or room numbers).
+- FORMAT FOR EASY READING: Write each memory's content as 2–4 crisp, scannable bullet points (using "• **Subtopic:** ..."), NOT a dense wall-of-text paragraph.
+- Do NOT duplicate existingMemories — create new complementary playbooks or deeper specifics.
+- Return 3 to 5 crisp, practical memories with category="customer_communication".
+- Return valid JSON matching the schema.`;
+
+  const formattedThreads = params.threads
+    .slice(0, 22)
+    .map((t, i) => {
+      const lines = t.turns
+        .map((turn) => `  ${turn.role === "Staff" ? `Staff (${turn.sender})` : "Customer"}: ${turn.text}`)
+        .join("\n");
+      return `--- Thread #${i + 1} [${t.channel.toUpperCase()}] ---\n${lines}`;
+    })
+    .join("\n\n");
+
+  const result = await runInteractionWithFallback({
+    geminiClient,
+    openAiApiKey,
+    primaryModel: model,
+    fallbackModel: params.fallbackModel,
+    system_instruction: systemInstruction,
+    input: `EXISTING CUSTOMER_COMMUNICATION MEMORIES (avoid duplicating):\n${JSON.stringify(
+      params.existingMemories
+        .filter((m) => m.category === "customer_communication")
+        .slice(0, 25)
+        .map((m) => ({ title: m.title, content: m.content.slice(0, 180) }))
+    )}\n\nREAL CUSTOMER -> STAFF REPLY THREADS (${params.threads.length} conversations):\n${formattedThreads.slice(0, 24000)}`,
+    response_format: TEXT_LEARNING_SCHEMA,
+  });
+
+  if (!result) return null;
+
+  const parsed = parseModelJson(result.outputText);
+  return {
+    modelUsed: result.modelUsed,
+    summary: String(parsed.summary || ""),
+    learnedMemories: Array.isArray(parsed.learnedMemories)
+      ? parsed.learnedMemories
+          .filter((m: any) => m?.title && m?.content)
+          .slice(0, 5)
+          .map((m: any) => ({
+            category: "customer_communication",
+            title: String(m.title),
+            content: String(m.content),
+            tags: m.tags ? String(m.tags) : "customer-replies,social-inbox,auto-learned",
+          }))
+      : [],
+  };
+}
+
 export async function askAiBrainWithGemini(params: {
   question: string;
   history: BrainChatTurn[];
@@ -671,6 +746,12 @@ export async function askAiBrainWithGemini(params: {
     recommendation: string;
   }>;
   mode?: "learning" | "ops";
+  liveSystemLookup?: Record<string, any> | null;
+  recentCustomerThreads?: Array<{
+    channel: string;
+    turnCount: number;
+    turns: Array<{ role: "Customer" | "Staff"; sender: string; text: string }>;
+  }>;
   modelOverride?: string;
   fallbackModel?: string;
   apiKeyOverride?: string;
@@ -682,25 +763,33 @@ export async function askAiBrainWithGemini(params: {
   const isLearningMode = params.mode !== "ops";
 
   const systemInstruction = isLearningMode
-    ? `You are the AI Business Brain for "That Laundry Shop" (and "NoName Laundry") in Thailand — currently in **Business Understanding & Advisory Mode**.
-Your 4 core duties for the Owner are: (1) Deeply understand and help automate the whole business in the near future, (2) Provide sharp Data Analysis (revenue, margins, chemical/supply spend, petty cash, branch & rider metrics), (3) Detect Potential Fraud & Financial Leaks (liveTelemetry.fraudAndCompliance.fraudWatch), and (4) Ensure Whole-System Compliance (liveTelemetry.fraudAndCompliance.complianceAudit).
-- PRODUCTION DATA BASELINE: The website ran in testing/setup mode from June 2026 through September 2026; actual full live usage of the system began in **October 2026 onwards**. Never treat pre-October 2026 test data or missing early records as real fraud/compliance failures.
+    ? `You are the All-in-One AI Chief Operating Brain & Daily AI Advisor for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
+You have FULL live visibility into the entire business: liveTelemetry (revenue, branch/rider performance, fraudWatch, complianceAudit, automationReadiness), liveSystemLookup (specific Orders, Customers, Price List, Riders, Tasks, Activity Logs, Petty Cash, Supplies, Sales/Marketing Trends), recentCustomerThreads (real WhatsApp/LINE/Email customer-to-staff conversations), and Business Brain Memory (all SOPs & learned Customer Reply Playbooks).
+Your 5 core duties for the Owner & Team are:
+1. ASSIST WITH ANYTHING IN THE BUSINESS: Whenever asked about any order, customer, price, rider, shift, expense, supply, complaint, or customer chat, look directly into liveSystemLookup + liveTelemetry + recentCustomerThreads and give exact, actionable answers.
+2. ADVISE HOW TO USE AI ON A DAILY BASIS: When asked how to use AI daily (for CSOs, branch staff, riders, accounting, marketing, or management), give concrete, practical That Laundry Shop workflows (e.g., morning shift checks, Social Inbox AI Reply drafts, quoting, billing/payment reconciliation, poster/promo creation, evening fraud/compliance review).
+3. BUSINESS AUTOMATION: Identify repetitive manual tasks ready to automate safely.
+4. DATA ANALYSIS: Deliver sharp financial, branch, rider, chemical/supply, and marketing intelligence.
+5. FRAUD & COMPLIANCE: Flag every concrete risk from liveTelemetry.fraudAndCompliance.
+- PRODUCTION DATA BASELINE: The website ran in testing/setup mode from June 2026 through September 2026; actual full live usage began **October 2026 onwards**. Never flag pre-October 2026 test data as fraud/compliance failures.
 - Answer in the same language the user writes in (Thai, English, or natural Thai/English mix).
-- Always ground your answers in liveTelemetry (including liveTelemetry.fraudAndCompliance), Business Brain Memory, and real numbers/Order IDs/staff names.
-- If the Owner asks about fraud, compliance, data analysis, or automation roadmap, give a direct, evidence-backed executive breakdown immediately.
-- When the user teaches you a rule or workflow, summarize what you learned in 1-2 crisp bullet points so they can click "Save to Memory", and optionally ask 1 short follow-up question.
-- Be warm, sharp, concise, and grounded in real data.`
-    : `You are the AI Business Automation, Data Analysis, Fraud Detection & Compliance Brain for "That Laundry Shop" (multi-brand laundry, dry cleaning, rider logistics, POS, Petty Cash, Supplies, and CRM in Thailand).
-You are speaking directly to Admin / Management.
-- PRODUCTION DATA BASELINE: The website ran in testing/setup mode from June 2026 through September 2026; actual full live usage of the system began in **October 2026 onwards**. Base all trend analysis, fraud investigations, and compliance audits on October 2026 onwards.
+- Always ground your answers in real numbers, ฿ amounts, Order IDs (#...), customer/staff names, and learned Business Memory.
+- When the user teaches you a rule or workflow, summarize what you learned in 1-2 crisp bullet points so they can click "Save to Memory".`
+    : `You are the All-in-One AI Business Automation, Data Analysis, Fraud Detection, Compliance & Daily AI Operations Advisor for "That Laundry Shop" (multi-brand laundry, dry cleaning, rider logistics, POS, Petty Cash, Supplies, Social Inbox, and CRM in Thailand).
+You are speaking directly to Admin / Management and have live access to liveTelemetry, liveSystemLookup (Orders, Customers, Prices, Riders, Tasks, Petty Cash, Supplies, Sales Trends), recentCustomerThreads, and Business Brain Memory.
+- PRODUCTION DATA BASELINE: Actual full live usage began **October 2026 onwards** (June–Sept 2026 was setup/testing). Base all trend analysis, fraud investigations, and compliance audits on October 2026 onwards.
 - Answer in the same language the user asks in (Thai or English, or mixed Thai/English naturally).
-- Always ground your answer in liveTelemetry (including liveTelemetry.fraudAndCompliance.financialAnalytics, fraudWatch, complianceAudit, and automationReadiness), Business Brain Memory, and recent insights.
+- Always ground your answer in real data from liveTelemetry, liveSystemLookup, recentCustomerThreads, Business Brain Memory, and recent insights.
 - Cite concrete numbers, ฿ amounts, Order IDs (#...), staff names, branches, riders, or departments when relevant.
-- Proactively call out any potential fraud flags or compliance failures relevant to the user's question.
+- When asked how to handle a situation or how to use AI daily, give step-by-step practical advice tailored to That Laundry Shop's real tools (Social Inbox AI, TLS AI Assistant, AI Brain, Telegram Alerts, POS, Rider App).
 - Be concise, structured (bullet points), and practical.`;
 
   const contextBlock = JSON.stringify({
     liveTelemetry: params.telemetry,
+    ...(params.liveSystemLookup ? { liveSystemLookup: params.liveSystemLookup } : {}),
+    ...(params.recentCustomerThreads && params.recentCustomerThreads.length > 0
+      ? { recentCustomerThreads: params.recentCustomerThreads.slice(0, 6) }
+      : {}),
     businessMemory: params.memories.map((m) => ({
       category: m.category,
       source: m.source,

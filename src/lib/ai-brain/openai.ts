@@ -22,7 +22,12 @@ export async function runOpenAiChatCompletion(
 
   const isReasoningModel = /^o[134](-|$)/i.test(model);
 
-  const userContent: any = params.imageAttachment
+  type OpenAiContentPart =
+    | { type: "text"; text: string }
+    | { type: "image_url"; image_url: { url: string } };
+  type OpenAiMessage = { role: "system" | "developer" | "user"; content: string | OpenAiContentPart[] };
+
+  const userContent: string | OpenAiContentPart[] = params.imageAttachment
     ? [
         { type: "text", text: params.userText },
         {
@@ -34,7 +39,7 @@ export async function runOpenAiChatCompletion(
       ]
     : params.userText;
 
-  const messages: any[] = [
+  const messages: OpenAiMessage[] = [
     {
       role: isReasoningModel ? "developer" : "system",
       content: params.jsonMode
@@ -47,7 +52,7 @@ export async function runOpenAiChatCompletion(
     },
   ];
 
-  const body: Record<string, any> = {
+  const body: Record<string, unknown> = {
     model,
     messages,
   };
@@ -90,27 +95,56 @@ export async function runOpenAiChatCompletion(
 export async function generateOpenAiImage(params: {
   apiKey: string;
   prompt: string;
+  logoBuffer?: Buffer | null;
+  preferredModel?: string;
 }): Promise<{ dataUrl: string; mimeType: string; modelUsed: string } | null> {
   const apiKey = (params.apiKey || "").trim();
   if (!apiKey) return null;
 
-  const tryGen = async (model: string) => {
-    const body: Record<string, any> = {
-      model,
-      prompt: params.prompt,
-      size: "1024x1024",
-      quality: "medium",
-    };
+  const hasLogo = Boolean(params.logoBuffer && params.logoBuffer.length > 100);
+  const brandedPrompt = hasLogo
+    ? `MANDATORY COMPANY BRANDING & OFFICIAL LOGO RULE: This artwork is strictly for "That Laundry Shop" (Bangkok & Pattaya, Thailand · +66 94 691 6668). You MUST place the EXACT provided official company logo cleanly and prominently as the main brand logo in the header/top area. Do NOT redraw, alter, distort, or invent any other company logo, emblem, or third-party brand.\n\nDESIGN BRIEF:\n${params.prompt}`
+    : params.prompt;
 
-    const res = await fetch("https://api.openai.com/v1/images/generations", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-      cache: "no-store",
-    });
+  const tryGen = async (model: string) => {
+    let res: Response;
+
+    if (hasLogo && params.logoBuffer) {
+      const form = new FormData();
+      form.append("model", model);
+      form.append("prompt", brandedPrompt);
+      form.append("size", "1024x1024");
+      form.append("quality", "medium");
+      form.append(
+        "image",
+        new Blob([new Uint8Array(params.logoBuffer)], { type: "image/png" }),
+        "logo.png"
+      );
+      res = await fetch("https://api.openai.com/v1/images/edits", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: form,
+        cache: "no-store",
+      });
+    } else {
+      const body: Record<string, unknown> = {
+        model,
+        prompt: brandedPrompt,
+        size: "1024x1024",
+        quality: "medium",
+      };
+      res = await fetch("https://api.openai.com/v1/images/generations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+        cache: "no-store",
+      });
+    }
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -135,14 +169,19 @@ export async function generateOpenAiImage(params: {
     return null;
   };
 
-  const candidates = [
+  const defaultCandidates = [
     "gpt-image-2.6-sunburst",
     "gpt-image-2.6-flare",
     "gpt-image-2.5-sunburst",
     "gpt-image-2",
   ];
+  const preferred = (params.preferredModel || "").trim();
+  const candidates =
+    preferred && preferred.startsWith("gpt-image")
+      ? [preferred, ...defaultCandidates.filter((m) => m !== preferred)]
+      : defaultCandidates;
 
-  let lastErr: any = null;
+  let lastErr: unknown = null;
   for (const model of candidates) {
     try {
       const res = await tryGen(model);
@@ -176,7 +215,7 @@ export async function verifyOpenAiApiKey(apiKey: string): Promise<{
       };
     }
     return { ok: true };
-  } catch (err: any) {
-    return { ok: false, error: err?.message || "Could not reach api.openai.com" };
+  } catch (err: unknown) {
+    return { ok: false, error: err instanceof Error ? err.message : "Could not reach api.openai.com" };
   }
 }

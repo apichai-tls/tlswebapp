@@ -91,6 +91,11 @@ export interface BusinessStudyCorpus {
       sender: string;
       text: string;
     }>;
+    sampleCustomerReplyThreads?: Array<{
+      channel: string;
+      turnCount: number;
+      turns: Array<{ role: "Customer" | "Staff"; sender: string; text: string }>;
+    }>;
   };
   operationsAudit: {
     topActivityActions: Array<{ entityType: string; action: string; count: number }>;
@@ -114,6 +119,111 @@ function cleanSnippet(text: string | null | undefined, maxLen = 220): string | n
     .trim();
   if (!cleaned) return null;
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+export interface CustomerReplyThreadSample {
+  conversationId: string;
+  channel: string;
+  turnCount: number;
+  latestAt: string;
+  turns: Array<{ role: "Customer" | "Staff"; sender: string; text: string }>;
+}
+
+/**
+ * Collects real, chronological multi-turn Customer -> Human Staff reply conversations
+ * from SocialMessage (WhatsApp, LINE OA, Email, Messenger) so AI Brain can learn
+ * exact CSO phrasing, greetings, quoting habits, booking intake, and tone of voice.
+ */
+export async function collectCustomerReplyThreads(
+  windowDays = 60,
+  maxThreads = 18
+): Promise<CustomerReplyThreadSample[]> {
+  const days = Math.max(7, Math.min(180, Math.round(windowDays || 60)));
+  const since = clampToProductionStart(new Date(Date.now() - days * 24 * 60 * 60 * 1000));
+
+  const rows = await prisma.socialMessage
+    .findMany({
+      where: {
+        createdAt: { gte: since },
+        text: { not: "" },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 600,
+      select: {
+        conversationId: true,
+        channel: true,
+        direction: true,
+        senderName: true,
+        senderRole: true,
+        text: true,
+        createdAt: true,
+      },
+    })
+    .catch(() => []);
+
+  const byConv = new Map<
+    string,
+    {
+      channel: string;
+      latestAt: Date;
+      msgs: Array<{
+        role: "Customer" | "Staff";
+        sender: string;
+        text: string;
+        createdAt: Date;
+      }>;
+    }
+  >();
+
+  for (const m of rows) {
+    // Skip AI-generated or system auto-messages so we only learn from real human staff replies
+    const roleLower = (m.senderRole || "").toLowerCase();
+    if (roleLower === "ai" || roleLower === "system" || roleLower === "bot") continue;
+
+    const snippet = cleanSnippet(m.text, 280);
+    if (!snippet || snippet.length < 2) continue;
+
+    const entry = byConv.get(m.conversationId) || {
+      channel: m.channel,
+      latestAt: m.createdAt,
+      msgs: [],
+    };
+    if (m.createdAt > entry.latestAt) entry.latestAt = m.createdAt;
+    entry.msgs.push({
+      role: m.direction === "outbound" ? "Staff" : "Customer",
+      sender:
+        m.direction === "outbound"
+          ? m.senderName || "CSO Staff"
+          : "Customer",
+      text: snippet,
+      createdAt: m.createdAt,
+    });
+    byConv.set(m.conversationId, entry);
+  }
+
+  const threads: CustomerReplyThreadSample[] = [];
+  for (const [conversationId, data] of byConv.entries()) {
+    const hasCustomer = data.msgs.some((x) => x.role === "Customer");
+    const hasStaff = data.msgs.some((x) => x.role === "Staff");
+    if (!hasCustomer || !hasStaff) continue;
+
+    const chronological = data.msgs
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(-10)
+      .map(({ role, sender, text }) => ({ role, sender, text }));
+
+    threads.push({
+      conversationId,
+      channel: data.channel,
+      turnCount: chronological.length,
+      latestAt: data.latestAt.toISOString(),
+      turns: chronological,
+    });
+  }
+
+  return threads
+    .sort((a, b) => b.latestAt.localeCompare(a.latestAt))
+    .slice(0, maxThreads);
 }
 
 export async function collectBusinessStudyCorpus(windowDays = 30): Promise<BusinessStudyCorpus> {
@@ -144,6 +254,7 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
     walletTxs,
     shiftCount,
     recentSocialMessages,
+    customerReplyThreads,
   ] = await Promise.all([
     prisma.shopLocation.findMany({
       select: { id: true, name: true, area: true, isPosEnabled: true, noCommission: true },
@@ -263,6 +374,7 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
         select: { channel: true, direction: true, senderName: true, text: true },
       })
       .catch(() => []),
+    collectCustomerReplyThreads(Math.max(days, 60), 18),
   ]);
 
   const branchNameMap = new Map(branches.map((b) => [b.id, b.name]));
@@ -553,6 +665,11 @@ export async function collectBusinessStudyCorpus(windowDays = 30): Promise<Busin
         }))
         .filter((m) => Boolean(m.text))
         .slice(0, 30),
+      sampleCustomerReplyThreads: (customerReplyThreads || []).map((t) => ({
+        channel: t.channel,
+        turnCount: t.turnCount,
+        turns: t.turns,
+      })),
     },
     operationsAudit: {
       topActivityActions,

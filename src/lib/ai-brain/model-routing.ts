@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import {
   AVAILABLE_AI_MODELS,
+  AVAILABLE_IMAGE_MODELS,
   RECOMMENDED_MODEL_ROUTING,
   type AiModelRoutingConfig,
 } from "./model-options";
@@ -69,7 +70,10 @@ export async function saveStoredGeminiApiKey(apiKey: string): Promise<void> {
   });
 }
 
-const ALLOWED_MODEL_IDS = new Set(AVAILABLE_AI_MODELS.map((m) => m.id));
+const ALLOWED_MODEL_IDS = new Set([
+  ...AVAILABLE_AI_MODELS.map((m) => m.id),
+  ...AVAILABLE_IMAGE_MODELS.map((m) => m.id),
+]);
 
 function sanitizeModel(candidate: unknown, fallback: string): string {
   const clean = typeof candidate === "string" ? candidate.trim() : "";
@@ -88,6 +92,10 @@ export function getEnvDefaultModelRouting(): AiModelRoutingConfig {
     extract: sanitizeModel(process.env.GEMINI_MODEL_EXTRACT, RECOMMENDED_MODEL_ROUTING.extract),
     ops_scan: sanitizeModel(process.env.GEMINI_MODEL_OPS || baseModel, RECOMMENDED_MODEL_ROUTING.ops_scan),
     fallback: sanitizeModel(process.env.GEMINI_MODEL_FALLBACK, RECOMMENDED_MODEL_ROUTING.fallback),
+    image_presentation: sanitizeModel(
+      process.env.AI_MODEL_IMAGE_PRESENTATION,
+      RECOMMENDED_MODEL_ROUTING.image_presentation
+    ),
   };
 }
 
@@ -100,12 +108,18 @@ export async function loadModelRoutingConfig(): Promise<AiModelRoutingConfig> {
     });
     if (!row?.value) return defaults;
     const parsed = JSON.parse(row.value);
+    const chat = sanitizeModel(parsed?.chat, defaults.chat);
+    // If the image model was never saved, follow the chat provider (ChatGPT chat -> ChatGPT images)
+    const imageDefault = /^(gpt-|chatgpt-|o[134](-|$))/i.test(chat)
+      ? "gpt-image-2.6-sunburst"
+      : defaults.image_presentation;
     return {
       study: sanitizeModel(parsed?.study, defaults.study),
-      chat: sanitizeModel(parsed?.chat, defaults.chat),
+      chat,
       extract: sanitizeModel(parsed?.extract, defaults.extract),
       ops_scan: sanitizeModel(parsed?.ops_scan, defaults.ops_scan),
       fallback: sanitizeModel(parsed?.fallback, defaults.fallback),
+      image_presentation: sanitizeModel(parsed?.image_presentation, imageDefault),
     };
   } catch {
     return defaults;
@@ -122,6 +136,7 @@ export async function saveModelRoutingConfig(
     extract: sanitizeModel(input.extract, current.extract),
     ops_scan: sanitizeModel(input.ops_scan, current.ops_scan),
     fallback: sanitizeModel(input.fallback, current.fallback),
+    image_presentation: sanitizeModel(input.image_presentation, current.image_presentation),
   };
 
   await prisma.setting.upsert({

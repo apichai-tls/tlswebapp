@@ -1,4 +1,10 @@
-export type AiTaskKey = "study" | "chat" | "extract" | "ops_scan" | "fallback";
+export type AiTaskKey =
+  | "study"
+  | "chat"
+  | "extract"
+  | "ops_scan"
+  | "fallback"
+  | "image_presentation";
 
 export interface AiModelRoutingConfig {
   study: string;
@@ -6,6 +12,7 @@ export interface AiModelRoutingConfig {
   extract: string;
   ops_scan: string;
   fallback: string;
+  image_presentation: string;
 }
 
 export type AiProvider = "openai" | "google";
@@ -140,12 +147,53 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
   },
 ];
 
+export const AVAILABLE_IMAGE_MODELS: AiModelOption[] = [
+  // OpenAI / ChatGPT Image Models
+  {
+    id: "gpt-image-2.6-sunburst",
+    label: "ChatGPT Image 2.6 Sunburst (OpenAI)",
+    provider: "openai",
+    tier: "Flagship",
+    description: "OpenAI flagship image & poster generator — crisp text, posters & official company logo placement",
+  },
+  {
+    id: "gpt-image-2.6-flare",
+    label: "ChatGPT Image 2.6 Flare (OpenAI)",
+    provider: "openai",
+    tier: "Fast",
+    description: "Fast OpenAI image generator for quick social graphics & presentation visuals",
+  },
+  {
+    id: "gpt-image-2.5-sunburst",
+    label: "ChatGPT Image 2.5 Sunburst (OpenAI)",
+    provider: "openai",
+    tier: "Pro",
+    description: "Proven OpenAI commercial poster & marketing artwork model",
+  },
+  // Google Gemini Image Models
+  {
+    id: "gemini-3.1-flash-image",
+    label: "Gemini 3.1 Flash Image (Google)",
+    provider: "google",
+    tier: "Flagship",
+    description: "Google Gemini latest image & presentation visual model",
+  },
+  {
+    id: "gemini-2.5-flash-image",
+    label: "Gemini 2.5 Flash Image (Google)",
+    provider: "google",
+    tier: "Fast",
+    description: "Fast Google Gemini image generator",
+  },
+];
+
 export const RECOMMENDED_MODEL_ROUTING: AiModelRoutingConfig = {
   study: "gemini-4-neon",
   chat: "gemini-4-hydrogen",
   extract: "gemini-4-hydrogen",
   ops_scan: "gemini-4-neon",
   fallback: "gemini-2.5-flash",
+  image_presentation: "gemini-3.1-flash-image",
 };
 
 export const CHATGPT_RECOMMENDED_MODEL_ROUTING: AiModelRoutingConfig = {
@@ -154,6 +202,7 @@ export const CHATGPT_RECOMMENDED_MODEL_ROUTING: AiModelRoutingConfig = {
   extract: "gpt-4.1-mini",
   ops_scan: "gpt-4.1",
   fallback: "gpt-4o-mini",
+  image_presentation: "gpt-image-2.6-sunburst",
 };
 
 export const AI_TASK_DESCRIPTIONS: Array<{
@@ -185,5 +234,10 @@ export const AI_TASK_DESCRIPTIONS: Array<{
     key: "fallback",
     label: "Auto-Fallback Backup Model",
     hint: "Automatically used if the primary model hits rate limit or errors",
+  },
+  {
+    key: "image_presentation",
+    label: "Images, Posters & Presentations",
+    hint: "Choose ChatGPT (OpenAI) or Gemini for generating posters, banners & presentation visuals",
   },
 ];
