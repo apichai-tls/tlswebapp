@@ -9,18 +9,25 @@ import {
   getRemoteFrame,
   deleteRemoteFrame,
   generateSessionCode,
+  generateDeviceToken,
   normalizeSessionCode,
+  sha256,
   hashPin,
   isDeviceOnline,
   logRemoteDeskActivity,
+  getRemoteDeskAccessPolicy,
+  isUserAllowedRemoteDesk,
+  buildWindowsAgentScript,
+  buildMacAgentScript,
   type RemoteSessionRecord,
   type RemoteInputEvent,
 } from "@/lib/remote-desk";
 
-function canViewRemoteDesk(user: { role?: string | null; permissions?: string[] } | null): boolean {
+async function canViewRemoteDesk(user: { id?: string | null; role?: string | null; permissions?: string[] } | null): Promise<boolean> {
   if (!user) return false;
   if (isAdminOrSuperadmin(user)) return true;
-  return Boolean(user.permissions?.includes("settings") || user.permissions?.includes("remote-desk"));
+  const policy = await getRemoteDeskAccessPolicy();
+  return isUserAllowedRemoteDesk(user, policy);
 }
 
 export async function GET(request: Request) {
@@ -43,10 +50,10 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Session not found or expired" }, { status: 404 });
   }
 
-  // Only the host, assigned viewer, or an admin can poll a session
+  // Only the host, assigned viewer, or an allowed Remote Desk user can poll a session
   const isHost = session.hostUserId === user.id;
   const isViewer = session.viewerUserId === user.id;
-  if (!isHost && !isViewer && !canViewRemoteDesk(user)) {
+  if (!isHost && !isViewer && !(await canViewRemoteDesk(user))) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -67,6 +74,7 @@ export async function GET(request: Request) {
       ...session,
       annotations: activeAnnotations,
       inputQueue: undefined, // never expose raw input queue to polls
+      quickSupportTokenHash: undefined,
     },
     frame,
   });
@@ -123,10 +131,79 @@ export async function POST(request: Request) {
     return NextResponse.json({ session });
   }
 
-  // 2. Admin connects to a registered Branch PC using Unattended Access PIN
+  // 1B. Staff creates a TeamViewer/AnyDesk-style QuickSupport Full OS Control session (6-digit code + Windows/Mac agent)
+  if (action === "create_quicksupport") {
+    if (!(await canViewRemoteDesk(user))) {
+      return NextResponse.json({ error: "You do not have permission to use Remote Desk" }, { status: 403 });
+    }
+    let code = generateSessionCode();
+    for (let i = 0; i < 5; i++) {
+      const existing = await getRemoteSession(code);
+      if (!existing || existing.status === "ended") break;
+      code = generateSessionCode();
+    }
+
+    const qsToken = generateDeviceToken();
+    const deviceName = String(body.deviceName || `${user.name || user.email}'s Computer`).slice(0, 80);
+    const branchName = body.branchName ? String(body.branchName).slice(0, 80) : null;
+
+    const session: RemoteSessionRecord = {
+      code,
+      mode: "agent",
+      status: "waiting",
+      deviceId: `QS-${code}`,
+      deviceName,
+      branchName,
+      hostUserId: user.id,
+      hostUserName: user.name || user.email,
+      requireApproval: false,
+      quickSupportTokenHash: sha256(qsToken),
+      hostCandidates: [],
+      viewerCandidates: [],
+      inputQueue: [],
+      annotations: [],
+      chatMessages: [],
+      quality: "medium",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
+    };
+
+    await saveRemoteSession(session);
+    await logRemoteDeskActivity({
+      entityId: code,
+      action: "create_quicksupport",
+      userId: user.id,
+      userName: user.name || user.email,
+      details: { mode: "agent", deviceName },
+    });
+
+    const origin = request.headers.get("origin") || new URL(request.url).origin;
+    const windowsScript = buildWindowsAgentScript({
+      serverUrl: origin,
+      deviceToken: qsToken,
+      deviceName,
+      quickSupportCode: code,
+    });
+    const macScript = buildMacAgentScript({
+      serverUrl: origin,
+      deviceToken: qsToken,
+      deviceName,
+      quickSupportCode: code,
+    });
+
+    return NextResponse.json({
+      session: { ...session, quickSupportTokenHash: undefined },
+      code,
+      windowsScript,
+      macScript,
+    });
+  }
+
+  // 2. User connects to a registered Branch PC using Unattended Access PIN
   if (action === "connect_device") {
-    if (!canViewRemoteDesk(user)) {
-      return NextResponse.json({ error: "Admin permission required" }, { status: 403 });
+    if (!(await canViewRemoteDesk(user))) {
+      return NextResponse.json({ error: "You do not have permission to use Remote Desk" }, { status: 403 });
     }
 
     const deviceId = String(body.deviceId || "").trim();
@@ -198,10 +275,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Session not found or expired" }, { status: 404 });
   }
 
-  // 3. Admin joins an attended session by 6-digit code
+  // 3. Allowed company user joins an attended or QuickSupport session by 6-digit code
   if (action === "join_by_code") {
-    if (!canViewRemoteDesk(user)) {
-      return NextResponse.json({ error: "Admin permission required" }, { status: 403 });
+    if (!(await canViewRemoteDesk(user))) {
+      return NextResponse.json({ error: "You do not have permission to use Remote Desk" }, { status: 403 });
     }
     if (session.status === "ended") {
       return NextResponse.json({ error: "This session has already ended" }, { status: 410 });
@@ -209,16 +286,16 @@ export async function POST(request: Request) {
 
     session.viewerUserId = user.id;
     session.viewerUserName = user.name || user.email;
-    session.status = session.requireApproval ? "pending_approval" : "connected";
+    session.status = session.mode === "agent" ? "connected" : session.requireApproval ? "pending_approval" : "connected";
     session.updatedAt = nowIso;
     await saveRemoteSession(session);
 
     await logRemoteDeskActivity({
       entityId: session.code,
-      action: "join_by_code",
+      action: session.mode === "agent" ? "join_quicksupport_control" : "join_by_code",
       userId: user.id,
       userName: user.name || user.email,
-      details: { deviceName: session.deviceName, hostUserName: session.hostUserName },
+      details: { mode: session.mode, deviceName: session.deviceName, hostUserName: session.hostUserName },
     });
 
     return NextResponse.json({ session });
@@ -226,7 +303,7 @@ export async function POST(request: Request) {
 
   // 4. Host approves or denies incoming viewer request
   if (action === "approve" || action === "deny") {
-    if (session.hostUserId !== user.id && !canViewRemoteDesk(user)) {
+    if (session.hostUserId !== user.id && !(await canViewRemoteDesk(user))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
     session.status = action === "approve" ? "connected" : "ended";
@@ -263,9 +340,9 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  // 6. Queue OS Mouse / Keyboard input for Windows Host Agent
+  // 6. Queue OS Mouse / Keyboard input for Windows/Mac Host Agent
   if (action === "input") {
-    if (session.viewerUserId !== user.id && !canViewRemoteDesk(user)) {
+    if (session.viewerUserId !== user.id && !(await canViewRemoteDesk(user))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
     const events: RemoteInputEvent[] = Array.isArray(body.events)
@@ -273,17 +350,25 @@ export async function POST(request: Request) {
       : body.event
       ? [body.event]
       : [];
-    const normalized = events.slice(0, 20).map((e) => ({
+    const normalized: RemoteInputEvent[] = events.slice(0, 20).map((e) => ({
       id: crypto.randomBytes(4).toString("hex"),
       type: e.type,
       x: typeof e.x === "number" ? Math.max(0, Math.min(1, e.x)) : undefined,
       y: typeof e.y === "number" ? Math.max(0, Math.min(1, e.y)) : undefined,
       deltaY: typeof e.deltaY === "number" ? e.deltaY : undefined,
+      button:
+        e.button === "right"
+          ? ("right" as const)
+          : e.button === "middle"
+          ? ("middle" as const)
+          : e.button === "left"
+          ? ("left" as const)
+          : undefined,
       key: typeof e.key === "string" ? e.key.slice(0, 32) : undefined,
-      text: typeof e.text === "string" ? e.text.slice(0, 200) : undefined,
+      text: typeof e.text === "string" ? e.text.slice(0, 500) : undefined,
       createdAt: Date.now(),
     }));
-    session.inputQueue = [...(session.inputQueue || []).slice(-30), ...normalized];
+    session.inputQueue = [...(session.inputQueue || []).slice(-40), ...normalized];
     session.updatedAt = nowIso;
     await saveRemoteSession(session);
     return NextResponse.json({ ok: true });

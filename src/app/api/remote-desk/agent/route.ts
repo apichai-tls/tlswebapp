@@ -6,6 +6,7 @@ import {
   saveRemoteSession,
   saveRemoteFrame,
   deleteRemoteFrame,
+  sha256,
 } from "@/lib/remote-desk";
 
 export async function POST(request: Request) {
@@ -15,15 +16,63 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Missing device token" }, { status: 401 });
   }
 
-  const device = await findRemoteDeviceByToken(token);
-  if (!device) {
-    return NextResponse.json({ error: "Invalid device token" }, { status: 401 });
-  }
-
   const body = await request.json().catch(() => ({}));
   const action = String(body.action || "heartbeat");
   const nowIso = new Date().toISOString();
 
+  // 1. Check if this is a registered Unattended Branch PC device
+  const device = await findRemoteDeviceByToken(token);
+
+  // 2. If not a permanent device, check if it's an ad-hoc QuickSupport 6-digit full-control session!
+  if (!device) {
+    const code = String(body.code || "").trim();
+    if (!code) {
+      return NextResponse.json({ error: "Invalid device token" }, { status: 401 });
+    }
+    const session = await getRemoteSession(code);
+    if (!session || !session.quickSupportTokenHash || session.quickSupportTokenHash !== sha256(token)) {
+      return NextResponse.json({ error: "Invalid QuickSupport session token" }, { status: 401 });
+    }
+
+    if (action === "end_session" || session.status === "ended") {
+      session.status = "ended";
+      session.updatedAt = nowIso;
+      await Promise.all([saveRemoteSession(session), deleteRemoteFrame(code)]);
+      return NextResponse.json({ ok: false, status: "ended", inputs: [] });
+    }
+
+    if (action === "push_frame") {
+      const imageBase64 = typeof body.imageBase64 === "string" ? body.imageBase64 : "";
+      if (imageBase64 && imageBase64.length < 1_500_000) {
+        await saveRemoteFrame({
+          code: session.code,
+          seq: Number(body.seq || 0),
+          imageBase64,
+          width: Number(body.width || 1280),
+          height: Number(body.height || 720),
+          updatedAt: nowIso,
+        });
+      }
+
+      const pendingInputs = Array.isArray(session.inputQueue) ? [...session.inputQueue] : [];
+      if (pendingInputs.length > 0 || (body.hostname && !session.deviceName?.includes(String(body.hostname)))) {
+        session.inputQueue = [];
+        session.updatedAt = nowIso;
+        await saveRemoteSession(session);
+      }
+
+      return NextResponse.json({
+        ok: true,
+        status: session.status,
+        quality: session.quality || "medium",
+        inputs: pendingInputs,
+      });
+    }
+
+    return NextResponse.json({ ok: true, status: session.status, inputs: [] });
+  }
+
+  // Permanent Registered Branch PC flow
   device.lastSeenAt = nowIso;
   if (body.hostname) device.hostname = String(body.hostname).slice(0, 120);
   if (body.osVersion) device.osVersion = String(body.osVersion).slice(0, 120);
@@ -32,7 +81,6 @@ export async function POST(request: Request) {
   if (body.agentVersion) device.agentVersion = String(body.agentVersion).slice(0, 32);
 
   if (action === "heartbeat") {
-    // Verify activeSessionCode is still alive
     let activeCode = device.activeSessionCode || null;
     if (activeCode) {
       const sess = await getRemoteSession(activeCode);
@@ -70,7 +118,6 @@ export async function POST(request: Request) {
       });
     }
 
-    // Drain pending input events for this host
     const pendingInputs = Array.isArray(session.inputQueue) ? [...session.inputQueue] : [];
     if (pendingInputs.length > 0 || session.status !== "connected") {
       session.inputQueue = [];

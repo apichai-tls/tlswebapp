@@ -103,11 +103,21 @@ export function AdminRemoteDesk() {
 
   const [devices, setDevices] = useState<RemoteDevicePublic[]>([]);
   const [logs, setLogs] = useState<RemoteAuditLog[]>([]);
+  const [canManageDevices, setCanManageDevices] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Quick connect by 6-digit code
   const [joinCode, setJoinCode] = useState("");
   const [isJoining, setIsJoining] = useState(false);
+
+  // QuickSupport Full-Control Host modal (TeamViewer/AnyDesk-style 6-digit code)
+  const [isCreatingQs, setIsCreatingQs] = useState(false);
+  const [quickSupportInfo, setQuickSupportInfo] = useState<{
+    code: string;
+    deviceName: string;
+    windowsScript: string;
+    macScript: string;
+  } | null>(null);
 
   // Register Branch PC modal
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -121,6 +131,7 @@ export function AdminRemoteDesk() {
     deviceName: string;
     deviceToken: string;
     agentScript: string;
+    macAgentScript?: string;
   } | null>(null);
 
   // Unattended PIN Connect modal
@@ -134,6 +145,7 @@ export function AdminRemoteDesk() {
   const [agentResolution, setAgentResolution] = useState<{ w: number; h: number } | null>(null);
   const [fpsCount, setFpsCount] = useState<number>(0);
   const [quality, setQuality] = useState<"low" | "medium" | "high">("medium");
+  const [controlEnabled, setControlEnabled] = useState(true);
   const [keyboardCapture, setKeyboardCapture] = useState(true);
   const [quickText, setQuickText] = useState("");
   const [chatInput, setChatInput] = useState("");
@@ -146,6 +158,9 @@ export function AdminRemoteDesk() {
   const lastSeqRef = useRef<number>(0);
   const addedHostIceCountRef = useRef<number>(0);
   const frameTimestampsRef = useRef<number[]>([]);
+  const isDraggingRef = useRef<boolean>(false);
+  const dragMovedRef = useRef<boolean>(false);
+  const lastMoveSentRef = useRef<number>(0);
 
   const loadDevices = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -155,6 +170,9 @@ export function AdminRemoteDesk() {
       const data = await res.json();
       setDevices(Array.isArray(data.devices) ? data.devices : []);
       setLogs(Array.isArray(data.logs) ? data.logs : []);
+      if (typeof data.canManageDevices === "boolean") {
+        setCanManageDevices(data.canManageDevices);
+      }
     } catch {
       // ignore network blip
     } finally {
@@ -307,17 +325,17 @@ export function AdminRemoteDesk() {
     };
 
     pollOnce();
-    const interval = setInterval(pollOnce, mode === "agent" ? 260 : 1200);
+    const interval = setInterval(pollOnce, mode === "agent" ? 160 : 1200);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
   }, [activeSession?.code, activeSession?.mode, closeWebRTC, loadDevices]);
 
-  // Send OS input event to Windows Host Agent
+  // Send OS input event to Windows/Mac Host Agent
   const sendAgentInput = useCallback(
     async (event: Record<string, any>) => {
-      if (!activeSession || activeSession.mode !== "agent") return;
+      if (!activeSession || activeSession.mode !== "agent" || !controlEnabled) return;
       try {
         await fetch("/api/remote-desk/sessions", {
           method: "POST",
@@ -330,12 +348,12 @@ export function AdminRemoteDesk() {
         });
       } catch {}
     },
-    [activeSession]
+    [activeSession, controlEnabled]
   );
 
-  // Capture keyboard when viewing Windows Agent session
+  // Capture keyboard when viewing Windows/Mac Agent session
   useEffect(() => {
-    if (!activeSession || activeSession.mode !== "agent" || !keyboardCapture) return;
+    if (!activeSession || activeSession.mode !== "agent" || !keyboardCapture || !controlEnabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
@@ -354,11 +372,18 @@ export function AdminRemoteDesk() {
         "End",
         "PageUp",
         "PageDown",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F11",
+        "F12",
       ];
       if (specialKeys.includes(e.key)) {
         e.preventDefault();
         sendAgentInput({ type: "key", key: e.key });
-      } else if (e.ctrlKey && ["c", "v", "a", "p"].includes(e.key.toLowerCase())) {
+      } else if ((e.ctrlKey || e.metaKey) && ["c", "v", "x", "z", "y", "a", "s", "p", "w", "t"].includes(e.key.toLowerCase())) {
         e.preventDefault();
         sendAgentInput({ type: "hotkey", key: `Ctrl+${e.key.toUpperCase()}` });
       } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -368,7 +393,31 @@ export function AdminRemoteDesk() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeSession, keyboardCapture, sendAgentInput]);
+  }, [activeSession, keyboardCapture, controlEnabled, sendAgentInput]);
+
+  const handleCreateQuickSupport = async () => {
+    setIsCreatingQs(true);
+    try {
+      const res = await fetch("/api/remote-desk/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "create_quicksupport" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to create QuickSupport session");
+      setQuickSupportInfo({
+        code: data.code,
+        deviceName: data.session?.deviceName || "My Computer",
+        windowsScript: data.windowsScript,
+        macScript: data.macScript,
+      });
+      toast.success(`Full-Control Session Code: ${data.code.slice(0, 3)}-${data.code.slice(3)}`);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to start QuickSupport");
+    } finally {
+      setIsCreatingQs(false);
+    }
+  };
 
   const handleRegisterDevice = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -400,6 +449,7 @@ export function AdminRemoteDesk() {
         deviceName: data.device.name,
         deviceToken: data.deviceToken,
         agentScript: data.agentScript,
+        macAgentScript: data.macAgentScript,
       });
       loadDevices(true);
     } catch (err: any) {
@@ -425,6 +475,7 @@ export function AdminRemoteDesk() {
         deviceName: device.name,
         deviceToken: data.deviceToken,
         agentScript: data.agentScript,
+        macAgentScript: data.macAgentScript,
       });
     } catch (err: any) {
       toast.error(err.message);
@@ -493,9 +544,15 @@ export function AdminRemoteDesk() {
       if (!res.ok) throw new Error(data.error || "Session not found");
 
       closeWebRTC();
+      lastSeqRef.current = 0;
+      setAgentFrameUrl(null);
       setActiveSession(data.session);
       setJoinCode("");
-      toast.info("Waiting for branch staff to approve screen share...");
+      if (data.session?.mode === "agent") {
+        toast.success("Connected with Full OS Control (Mouse & Keyboard)!");
+      } else {
+        toast.info("Waiting for branch staff to approve screen share...");
+      }
     } catch (err: any) {
       toast.error(err.message || "Could not join session");
     } finally {
@@ -526,17 +583,70 @@ export function AdminRemoteDesk() {
     URL.revokeObjectURL(url);
   };
 
+  const downloadMacAgentCommand = (scriptText: string, devName: string) => {
+    const safeName = devName.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) || "tls_mac";
+    const blob = new Blob([scriptText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `START-TLS-REMOTE-${safeName}.command`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const getNormalizedCoords = (e: React.MouseEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  const handleScreenMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (!activeSession || activeSession.mode !== "agent" || !controlEnabled) return;
+    if (e.button === 2) return; // handled by onContextMenu
+    const { x, y } = getNormalizedCoords(e);
+    if (e.button === 1) {
+      e.preventDefault();
+      sendAgentInput({ type: "middleclick", x, y });
+      return;
+    }
+    isDraggingRef.current = true;
+    dragMovedRef.current = false;
+    sendAgentInput({ type: "mousedown", button: "left", x, y });
+  };
+
+  const handleScreenMouseMove = (e: React.MouseEvent<HTMLElement>) => {
+    if (!activeSession || activeSession.mode !== "agent" || !controlEnabled) return;
+    const now = Date.now();
+    if (now - lastMoveSentRef.current < (isDraggingRef.current ? 75 : 180)) return;
+    lastMoveSentRef.current = now;
+    const { x, y } = getNormalizedCoords(e);
+    if (isDraggingRef.current) {
+      dragMovedRef.current = true;
+    }
+    sendAgentInput({ type: "move", x, y });
+  };
+
+  const handleScreenMouseUp = (e: React.MouseEvent<HTMLElement>) => {
+    if (!activeSession || activeSession.mode !== "agent" || !controlEnabled) return;
+    if (!isDraggingRef.current) return;
+    isDraggingRef.current = false;
+    const { x, y } = getNormalizedCoords(e);
+    sendAgentInput({ type: "mouseup", button: "left", x, y });
+  };
+
   const handleScreenMouseAction = (
     e: React.MouseEvent<HTMLElement>,
     type: "click" | "dblclick" | "rightclick"
   ) => {
     if (!activeSession) return;
     if (type === "rightclick") e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
-    const y = (e.clientY - rect.top) / rect.height;
+    const { x, y } = getNormalizedCoords(e);
 
     if (activeSession.mode === "agent") {
+      if (!controlEnabled) return;
+      // Left click is already executed cleanly via mousedown + mouseup (supports drag & click)
+      if (type === "click") return;
       sendAgentInput({ type, x, y });
     } else if (activeSession.mode === "webrtc" && type === "click") {
       fetch("/api/remote-desk/sessions", {
@@ -664,6 +774,20 @@ export function AdminRemoteDesk() {
                 <Button
                   size="sm"
                   variant="outline"
+                  onClick={() => setControlEnabled((v) => !v)}
+                  className={`h-8 px-2.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                    controlEnabled
+                      ? "bg-emerald-600/20 border-emerald-500/60 text-emerald-200 hover:bg-emerald-600/30"
+                      : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                  }`}
+                >
+                  <MousePointerClick size={13} className="mr-1.5" />
+                  {controlEnabled ? "Full Control ON" : "View Only"}
+                </Button>
+
+                <Button
+                  size="sm"
+                  variant="outline"
                   onClick={() => setKeyboardCapture((v) => !v)}
                   className={`h-8 px-2.5 text-xs font-bold rounded-lg border cursor-pointer ${
                     keyboardCapture
@@ -719,13 +843,16 @@ export function AdminRemoteDesk() {
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 mr-1">Shortcuts:</span>
               {[
-                { label: "Enter", ev: { type: "key", key: "Enter" } },
-                { label: "Esc", ev: { type: "key", key: "Escape" } },
-                { label: "Backspace", ev: { type: "key", key: "Backspace" } },
-                { label: "Tab", ev: { type: "key", key: "Tab" } },
+                { label: "Ctrl+C", ev: { type: "hotkey", key: "Ctrl+C" } },
+                { label: "Ctrl+V", ev: { type: "hotkey", key: "Ctrl+V" } },
+                { label: "Ctrl+Z", ev: { type: "hotkey", key: "Ctrl+Z" } },
+                { label: "Ctrl+S", ev: { type: "hotkey", key: "Ctrl+S" } },
                 { label: "Ctrl+P", ev: { type: "hotkey", key: "Ctrl+P" } },
                 { label: "Alt+Tab", ev: { type: "hotkey", key: "Alt+Tab" } },
-                { label: "Win", ev: { type: "key", key: "Win" } },
+                { label: "Win+D", ev: { type: "hotkey", key: "Win+D" } },
+                { label: "Task Mgr", ev: { type: "hotkey", key: "Ctrl+Shift+Esc" } },
+                { label: "Esc", ev: { type: "key", key: "Escape" } },
+                { label: "Enter", ev: { type: "key", key: "Enter" } },
               ].map((s) => (
                 <button
                   key={s.label}
@@ -742,11 +869,11 @@ export function AdminRemoteDesk() {
               <Input
                 value={quickText}
                 onChange={(e) => setQuickText(e.target.value)}
-                placeholder="Type text to send to remote PC..."
-                className="h-7 w-52 text-xs bg-slate-800 border-slate-700 text-white placeholder:text-slate-500 rounded-lg"
+                placeholder="Type/paste Thai or English text to remote PC..."
+                className="h-7 w-60 text-xs bg-slate-800 border-slate-700 text-white placeholder:text-slate-500 rounded-lg"
               />
               <Button type="submit" size="sm" className="h-7 px-2.5 text-[11px] bg-indigo-600 hover:bg-indigo-500 rounded-lg cursor-pointer">
-                <Send size={11} className="mr-1" /> Type
+                <Send size={11} className="mr-1" /> Paste
               </Button>
             </form>
           </div>
@@ -770,17 +897,25 @@ export function AdminRemoteDesk() {
                   src={agentFrameUrl}
                   alt="Remote Desktop"
                   draggable={false}
+                  onMouseDown={handleScreenMouseDown}
+                  onMouseMove={handleScreenMouseMove}
+                  onMouseUp={handleScreenMouseUp}
+                  onMouseLeave={handleScreenMouseUp}
                   onClick={(e) => handleScreenMouseAction(e, "click")}
                   onDoubleClick={(e) => handleScreenMouseAction(e, "dblclick")}
                   onContextMenu={(e) => handleScreenMouseAction(e, "rightclick")}
                   onWheel={handleScreenWheel}
-                  className="max-w-full max-h-full object-contain cursor-crosshair rounded-lg shadow-2xl border border-slate-800"
+                  className={`max-w-full max-h-full object-contain rounded-lg shadow-2xl border border-slate-800 ${
+                    controlEnabled ? "cursor-crosshair" : "cursor-default"
+                  }`}
                 />
               ) : (
                 <div className="text-center space-y-3">
                   <Loader2 size={34} className="animate-spin text-indigo-400 mx-auto" />
-                  <p className="text-sm font-bold text-slate-300">Connecting to Windows Host Agent...</p>
-                  <p className="text-xs text-slate-500">Waiting for first screen frame from {activeSession.deviceName}</p>
+                  <p className="text-sm font-bold text-slate-300">Connecting to Full-Control Host Agent...</p>
+                  <p className="text-xs text-slate-500">
+                    Waiting for first screen frame from {activeSession.deviceName}. Make sure the QuickSupport or Branch Agent script is running on the remote computer.
+                  </p>
                 </div>
               )
             ) : (
@@ -792,9 +927,9 @@ export function AdminRemoteDesk() {
                   onClick={(e) => handleScreenMouseAction(e, "click")}
                   className="max-w-full max-h-full object-contain rounded-lg cursor-pointer"
                 />
-                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-slate-900/80 border border-slate-700 text-[11px] font-semibold text-slate-300 backdrop-blur-md pointer-events-none flex items-center gap-1.5">
-                  <MousePointerClick size={13} className="text-indigo-400" />
-                  Browser Screen View — Click anywhere on the screen to point/highlight for branch staff
+                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-slate-900/90 border border-amber-500/40 text-[11px] font-semibold text-amber-200 backdrop-blur-md pointer-events-none flex items-center gap-1.5 shadow-lg">
+                  <MousePointerClick size={13} className="text-amber-400 shrink-0" />
+                  <span>Browser View-Only Mode (Click to point) — For full TeamViewer/AnyDesk mouse &amp; keyboard control, ask the user to run QuickSupport Full Control</span>
                 </div>
               </div>
             )}
@@ -875,23 +1010,25 @@ export function AdminRemoteDesk() {
               </div>
             </div>
 
-            <a
-              href="/remote-host"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white transition-all"
-            >
-              <ExternalLink size={14} />
-              <span>Open Host Share Page</span>
-            </a>
-
             <Button
-              onClick={() => setRegisterOpen(true)}
-              className="bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs h-11 px-5 rounded-2xl shadow-lg shadow-indigo-500/30 cursor-pointer gap-1.5"
+              type="button"
+              disabled={isCreatingQs}
+              onClick={handleCreateQuickSupport}
+              className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs h-11 px-4 rounded-2xl shadow-lg shadow-emerald-500/25 cursor-pointer gap-1.5"
             >
-              <Plus size={16} />
-              <span>Register Branch PC</span>
+              {isCreatingQs ? <Loader2 size={15} className="animate-spin" /> : <MousePointerClick size={15} />}
+              <span>Share My PC (Full Control)</span>
             </Button>
+
+            {canManageDevices && (
+              <Button
+                onClick={() => setRegisterOpen(true)}
+                className="bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs h-11 px-5 rounded-2xl shadow-lg shadow-indigo-500/30 cursor-pointer gap-1.5"
+              >
+                <Plus size={16} />
+                <span>Register Branch PC</span>
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -903,9 +1040,9 @@ export function AdminRemoteDesk() {
             <Sparkles size={20} />
           </div>
           <div>
-            <h2 className="text-base font-black text-slate-900">Quick Connect via 6-Digit Code (Zero-Install)</h2>
+            <h2 className="text-base font-black text-slate-900">Quick Connect via 6-Digit Code (Full Control or Screen View)</h2>
             <p className="text-xs text-slate-500 font-medium mt-0.5">
-              Ask branch staff to open <code className="px-1.5 py-0.5 bg-slate-100 rounded text-indigo-700 font-bold">/remote-host</code> in Chrome/Edge and share their 6-digit code.
+              Enter a colleague&apos;s <strong>QuickSupport 6-digit code</strong> for full TeamViewer/AnyDesk mouse &amp; keyboard control, or their header <strong>Remote ID</strong> for instant browser screen view.
             </p>
           </div>
         </div>
@@ -1038,25 +1175,29 @@ export function AdminRemoteDesk() {
                     <span>Connect (PIN)</span>
                   </Button>
 
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    onClick={() => handleRotateAndShowSetup(dev)}
-                    className="h-9 w-9 rounded-xl border-slate-200 hover:border-indigo-300 hover:text-indigo-700 cursor-pointer"
-                    title="Generate / Download Windows Host Agent"
-                  >
-                    <Terminal size={14} />
-                  </Button>
+                  {canManageDevices && (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        onClick={() => handleRotateAndShowSetup(dev)}
+                        className="h-9 w-9 rounded-xl border-slate-200 hover:border-indigo-300 hover:text-indigo-700 cursor-pointer"
+                        title="Generate / Download Windows or Mac Host Agent"
+                      >
+                        <Terminal size={14} />
+                      </Button>
 
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => handleDeleteDevice(dev)}
-                    className="h-9 w-9 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                    title="Remove PC"
-                  >
-                    <Trash2 size={14} />
-                  </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => handleDeleteDevice(dev)}
+                        className="h-9 w-9 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                        title="Remove PC"
+                      >
+                        <Trash2 size={14} />
+                      </Button>
+                    </>
+                  )}
                 </div>
               </div>
             ))}
@@ -1206,24 +1347,35 @@ export function AdminRemoteDesk() {
 
           {setupInfo && (
             <div className="space-y-4 py-2">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <Button
                   type="button"
                   onClick={() => downloadAgentScript(setupInfo.agentScript, setupInfo.deviceName)}
-                  className="h-11 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl cursor-pointer gap-2"
+                  className="h-11 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl cursor-pointer gap-1.5"
                 >
-                  <Download size={15} />
-                  1. Download Agent (.ps1)
+                  <Download size={14} />
+                  Win 1: Agent (.ps1)
                 </Button>
                 <Button
                   type="button"
                   variant="outline"
                   onClick={() => downloadLauncherBat(setupInfo.deviceName)}
-                  className="h-11 border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-bold text-xs rounded-xl cursor-pointer gap-2"
+                  className="h-11 border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-bold text-xs rounded-xl cursor-pointer gap-1.5"
                 >
-                  <Download size={15} />
-                  2. Download Launcher (.bat)
+                  <Download size={14} />
+                  Win 2: Start (.bat)
                 </Button>
+                {setupInfo.macAgentScript && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => downloadMacAgentCommand(setupInfo.macAgentScript!, setupInfo.deviceName)}
+                    className="h-11 border-emerald-200 text-emerald-700 hover:bg-emerald-50 font-bold text-xs rounded-xl cursor-pointer gap-1.5"
+                  >
+                    <Download size={14} />
+                    macOS (.command)
+                  </Button>
+                )}
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-900 text-slate-200 text-xs space-y-2">
@@ -1258,6 +1410,93 @@ export function AdminRemoteDesk() {
 
           <DialogFooter>
             <Button onClick={() => setSetupInfo(null)} className="rounded-xl bg-slate-900 text-white cursor-pointer">
+              Done
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* QuickSupport Full OS Control Modal (TeamViewer / AnyDesk Style 6-Digit Code) */}
+      <Dialog open={!!quickSupportInfo} onOpenChange={(o) => !o && setQuickSupportInfo(null)}>
+        <DialogContent className="max-w-xl rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-black flex items-center gap-2">
+              <MousePointerClick size={20} className="text-emerald-600" />
+              Share My Computer — Full Mouse &amp; Keyboard Control
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Just like TeamViewer / AnyDesk: run the lightweight QuickSupport launcher on your computer and give the 6-digit code below to your colleague so they can control your mouse &amp; keyboard.
+            </DialogDescription>
+          </DialogHeader>
+
+          {quickSupportInfo && (
+            <div className="space-y-4 py-2">
+              <div className="p-4 rounded-2xl bg-slate-900 text-white flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[10px] font-black uppercase tracking-widest text-emerald-400">
+                    Your 6-Digit Full-Control Code
+                  </div>
+                  <div className="text-3xl font-mono font-black tracking-[0.2em] mt-1">
+                    {quickSupportInfo.code.slice(0, 3)}-{quickSupportInfo.code.slice(3)}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(quickSupportInfo.code);
+                    toast.success("6-digit Full-Control Code copied!");
+                  }}
+                  className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl cursor-pointer gap-1.5"
+                >
+                  <Copy size={14} /> Copy Code
+                </Button>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-extrabold text-slate-700">
+                  Step 1: Download &amp; Run on This Computer (Zero Installation)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <Button
+                    type="button"
+                    onClick={() => downloadAgentScript(quickSupportInfo.windowsScript, `QS_${quickSupportInfo.code}`)}
+                    className="h-11 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl cursor-pointer gap-1.5"
+                  >
+                    <Download size={14} />
+                    Win 1: Agent (.ps1)
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => downloadLauncherBat(`QS_${quickSupportInfo.code}`)}
+                    className="h-11 border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-bold text-xs rounded-xl cursor-pointer gap-1.5"
+                  >
+                    <Download size={14} />
+                    Win 2: Start (.bat)
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => downloadMacAgentCommand(quickSupportInfo.macScript, `QS_${quickSupportInfo.code}`)}
+                    className="h-11 border-emerald-200 text-emerald-700 hover:bg-emerald-50 font-bold text-xs rounded-xl cursor-pointer gap-1.5"
+                  >
+                    <Download size={14} />
+                    macOS (.command)
+                  </Button>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs space-y-1">
+                <p className="font-extrabold">How it works (TeamViewer / AnyDesk style):</p>
+                <p>1. <strong>Windows:</strong> Save both <code>.ps1</code> and <code>.bat</code> in Downloads and double-click the <code>.bat</code> file.</p>
+                <p>2. <strong>macOS:</strong> Double-click the <code>.command</code> file (first time: right-click → Open, and allow Screen Recording &amp; Accessibility in System Settings).</p>
+                <p>3. Give the 6-digit code to your colleague — they enter it in <strong>Remote Desk → Quick Connect</strong> and immediately gain full mouse &amp; keyboard control!</p>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button onClick={() => setQuickSupportInfo(null)} className="rounded-xl bg-slate-900 text-white cursor-pointer">
               Done
             </Button>
           </DialogFooter>

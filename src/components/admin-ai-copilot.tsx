@@ -1281,11 +1281,17 @@ export function AdminAiCopilot({
                                           <Palette size={12} />
                                           AI Image &amp; Design Studio
                                         </span>
-                                        {act.styleHint && (
+                                        {genImg?.modelUsed ? (
+                                          <span className="px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 text-[9.5px] font-black">
+                                            {genImg.modelUsed.startsWith("gpt-") || genImg.modelUsed.startsWith("dall-e")
+                                              ? `ChatGPT · ${genImg.modelUsed}`
+                                              : `Gemini · ${genImg.modelUsed}`}
+                                          </span>
+                                        ) : act.styleHint ? (
                                           <span className="px-2 py-0.5 rounded-md bg-white border border-fuchsia-200 text-fuchsia-700 text-[9.5px] font-bold">
                                             {act.styleHint}
                                           </span>
-                                        )}
+                                        ) : null}
                                       </div>
                                       <div className="text-xs font-black text-slate-900">
                                         {act.title}
@@ -1323,7 +1329,7 @@ export function AdminAiCopilot({
                                         <div className="rounded-xl border border-fuchsia-200 bg-white p-6 flex flex-col items-center justify-center gap-2 text-center">
                                           <Loader2 size={24} className="animate-spin text-fuchsia-600" />
                                           <div className="text-xs font-black text-fuchsia-900">
-                                            Rendering your poster image with Gemini...
+                                            Rendering your image with AI...
                                           </div>
                                           <p className="text-[10.5px] text-slate-500">
                                             This usually takes 5–10 seconds.
@@ -1659,7 +1665,7 @@ export function AdminAiCopilot({
                     }
                   }
                 }}
-                placeholder="Ask Gemini anything — create images, Word/Excel docs, paste receipts, or manage TLS tasks (EN / ภาษาไทย)..."
+                placeholder="Ask TLS AI Assistant anything — create images, Word/Excel docs, paste receipts, or manage TLS tasks (EN / ภาษาไทย)..."
                 className="w-full min-h-[60px] max-h-[150px] resize-none bg-transparent px-1.5 py-1 text-[12.5px] leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none"
               />
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">

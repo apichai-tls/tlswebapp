@@ -1257,7 +1257,28 @@ function AdminPageContent() {
     window.location.href = "/login";
   };
 
+  const [remoteDeskAllowed, setRemoteDeskAllowed] = useState<boolean>(true);
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    fetch("/api/remote-desk/access", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.allowed === "boolean") {
+          setRemoteDeskAllowed(data.allowed);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, activeTab]);
+
   const hasAccess = (key: string) => {
+    if (key === 'remote-desk') {
+      if (user?.role === 'admin' || (user?.role as string) === 'superadmin') return true;
+      return remoteDeskAllowed;
+    }
     if (user?.role === 'rider') {
       return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
     }
@@ -6998,7 +7019,7 @@ function AdminPageContent() {
             )}
 
             {/* Group 4: Management */}
-            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("reconciliation") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("supplies")) && (
+            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("reconciliation") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("remote-desk") || hasAccess("supplies")) && (
             <div className="space-y-1">
               {!isSidebarCollapsed ? (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400 select-none">
@@ -7162,7 +7183,7 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
-              {hasAccess("settings") && (
+              {hasAccess("remote-desk") && (
                 <motion.a
                   href="#remote-desk"
                   onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("remote-desk"); }}
@@ -7689,7 +7710,7 @@ function AdminPageContent() {
                         <span>Settings</span>
                       </a>
                     )}
-                    {hasAccess("settings") && (
+                    {hasAccess("remote-desk") && (
                       <a
                         href="#remote-desk"
                         onClick={(e) => {
@@ -7860,8 +7881,8 @@ function AdminPageContent() {
             })()}
             
             <div className="flex items-center gap-2.5">
-              {/* Personal 6-Digit Remote Support ID for every logged-in staff member */}
-              {user && (
+              {/* Personal 6-Digit Remote Support ID for every allowed company staff member */}
+              {user && hasAccess("remote-desk") && (
                 <RemoteDeskHeaderWidget
                   userName={user.name || user.email}
                   branchName={shopLocations.find((s) => s.id === user.branchId)?.name || null}
@@ -13868,7 +13889,7 @@ function AdminPageContent() {
             />
           )}
           {activeTab === "settings" && hasAccess("settings") && <AdminSettings onOpenPriceLists={() => handleTabChange("price-lists")} />}
-          {activeTab === "remote-desk" && hasAccess("settings") && <AdminRemoteDesk />}
+          {activeTab === "remote-desk" && hasAccess("remote-desk") && <AdminRemoteDesk />}
           {activeTab === "users" && hasAccess("users") && <AdminUsers />}
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
           {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}

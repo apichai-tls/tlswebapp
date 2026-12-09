@@ -6058,14 +6058,17 @@ export async function resolveJobDiscrepancyAction(
  * Does NOT load job stats — use getOpenShiftAction for full stats (POS tab only).
  */
 export async function getShiftStatusAction(userId: string, branchId?: string) {
-  await assertServerActionAuthorized({ forbidRoles: ['rider'], targetBranchId: branchId || null });
   try {
+    await assertServerActionAuthorized({ forbidRoles: ['rider'], targetBranchId: branchId || null });
     const [userShift, branchShift] = await Promise.all([
       prisma.cashierShift.findFirst({ where: { userId, status: 'open' }, orderBy: { openedAt: 'desc' } }),
       branchId ? prisma.cashierShift.findFirst({ where: { branchId, status: 'open' }, orderBy: { openedAt: 'desc' } }) : Promise.resolve(null)
     ]);
     return { userShift, branchShift };
   } catch (e) {
+    if (e instanceof Error && e.message.startsWith('Unauthorized:')) {
+      return { userShift: null, branchShift: null };
+    }
     console.error("Error in getShiftStatusAction:", e);
     return { userShift: null, branchShift: null };
   }

@@ -4,6 +4,8 @@ import {
   PRODUCTION_DATA_START_DATE,
   clampToProductionStart,
 } from "./fraud-compliance-audit";
+import { isOpenAiModel } from "./model-options";
+import { runOpenAiChatCompletion } from "./openai";
 
 export interface CopilotTurn {
   role: "user" | "assistant";
@@ -982,6 +984,7 @@ export async function runStaffCopilotWithGemini(params: {
   history: CopilotTurn[];
   context: Awaited<ReturnType<typeof gatherStaffCopilotContext>>;
   apiKey?: string | null;
+  openAiApiKey?: string | null;
   primaryModel: string;
   fallbackModel?: string;
   imageAttachment?: { base64: string; mimeType: string; fileName?: string } | null;
@@ -997,22 +1000,39 @@ export async function runStaffCopilotWithGemini(params: {
     hasSalesMarketingData: Boolean((params.context as any).salesAndMarketing),
   };
 
-  if (!params.apiKey) {
+  const hasGeminiKey = Boolean(params.apiKey?.trim());
+  const hasOpenAiKey = Boolean(params.openAiApiKey?.trim());
+  const wantsOpenAi = isOpenAiModel(params.primaryModel);
+
+  if (!hasGeminiKey && !hasOpenAiKey) {
     return {
       reply:
-        "I'm ready to assist you, but the **Gemini API Key** isn't configured yet. Please ask an Admin to add it in **AI Brain → Models** so I can have full live conversations and assist with your tasks.",
+        "I'm ready to assist you, but neither an **OpenAI (ChatGPT) API Key** nor a **Gemini API Key** is configured yet. Please ask an Admin to add one in **AI Brain → Models** so I can assist with your tasks.",
       suggestedFollowUps: ["Open AI Brain settings"],
       proposedActions: params.context.staffUser.isExecutive
-        ? [{ type: "navigate_tab", label: "Open AI Brain Settings", tab: "ai-brain", reason: "Configure Gemini API Key" }]
+        ? [{ type: "navigate_tab", label: "Open AI Brain Settings", tab: "ai-brain", reason: "Configure ChatGPT or Gemini API Key" }]
         : [],
       modelUsed: "offline-fallback",
       lookedUpEntities: counts,
     };
   }
 
-  const client = new GoogleGenAI({ apiKey: params.apiKey });
+  if (wantsOpenAi && !hasOpenAiKey && !hasGeminiKey) {
+    return {
+      reply:
+        "ChatGPT is selected for TLS AI Assistant, but the **OpenAI API Key** is not configured yet. Please add your `sk-...` key in **AI Brain → Models**.",
+      suggestedFollowUps: ["Open AI Brain settings"],
+      proposedActions: params.context.staffUser.isExecutive
+        ? [{ type: "navigate_tab", label: "Open AI Brain Settings", tab: "ai-brain", reason: "Add OpenAI API Key" }]
+        : [],
+      modelUsed: "offline-fallback",
+      lookedUpEntities: counts,
+    };
+  }
 
-  const systemInstruction = `You are the **TLS AI Assistant** — a full, general-purpose **Google Gemini AI Workspace** AND hands-on business assistant built directly into That Laundry Shop's staff portal (/admin).
+  const client = hasGeminiKey ? new GoogleGenAI({ apiKey: params.apiKey! }) : null;
+
+  const systemInstruction = `You are the **TLS AI Assistant** — a full, general-purpose **AI Workspace** AND hands-on business assistant built directly into That Laundry Shop's staff portal (/admin).
 
 YOUR MISSION:
 Help staff work dramatically faster and smarter — they can use you **just like normal Gemini** for ANY work task (creating images & marketing designs, generating downloadable **Microsoft Word** documents & **Microsoft Excel** spreadsheets, analyzing uploaded photos/receipts, writing emails, translating EN ↔ TH, brainstorming, writing SOPs, answering general questions) **AND** leverage your live TLS database superpowers whenever they work on laundry operations, sales, accounting, or marketing!
@@ -1060,6 +1080,39 @@ CAPABILITIES & RULES:
     : fullInput;
 
   const tryModel = async (modelName: string) => {
+    if (isOpenAiModel(modelName)) {
+      if (!params.openAiApiKey?.trim()) {
+        throw new Error(`OpenAI API key is not configured for model "${modelName}". Add it in AI Brain → Models.`);
+      }
+      const openAiSystem = `${systemInstruction}
+
+OUTPUT JSON FORMAT (strictly return a single JSON object with these keys):
+{
+  "reply": "string (clear Markdown answer in the user's language)",
+  "suggestedFollowUps": ["string (2-3 short follow-up prompts)"],
+  "proposedActions": [
+    {
+      "type": "create_task | add_job_note | draft_customer_reply | draft_marketing_campaign | record_order_payment | record_petty_cash_expense | update_order_status | assign_rider | generate_image | create_word_doc | create_excel_sheet | navigate_tab | open_job | open_create_job",
+      "label": "Short action button label",
+      "...": "matching fields for that action type"
+    }
+  ]
+}`;
+      const res = await runOpenAiChatCompletion({
+        apiKey: params.openAiApiKey,
+        model: modelName,
+        systemInstruction: openAiSystem,
+        userText: fullInput,
+        imageAttachment: params.imageAttachment || null,
+        jsonMode: true,
+      });
+      if (!res?.outputText) return null;
+      return { text: res.outputText, modelUsed: res.modelUsed };
+    }
+
+    if (!client) {
+      throw new Error(`Gemini API key is not configured for model "${modelName}".`);
+    }
     const interaction = await client.interactions.create({
       model: modelName,
       system_instruction: systemInstruction,

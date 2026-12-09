@@ -24,7 +24,10 @@ import { createPettyCashTransactionAction } from "@/actions/db";
 import {
   loadModelRoutingConfig,
   loadResolvedGeminiApiKey,
+  loadResolvedOpenAiApiKey,
 } from "@/lib/ai-brain/model-routing";
+import { isOpenAiModel } from "@/lib/ai-brain/model-options";
+import { generateOpenAiImage } from "@/lib/ai-brain/openai";
 import {
   gatherStaffCopilotContext,
   runStaffCopilotWithGemini,
@@ -53,7 +56,7 @@ export async function askStaffCopilotAction(params: {
       return { success: false, error: "Please enter a message or attach an image." };
     }
 
-    const [context, routing, resolvedKey] = await Promise.all([
+    const [context, routing, resolvedKey, resolvedOpenAiKey] = await Promise.all([
       gatherStaffCopilotContext({
         message: cleanMessage || "Please analyze this uploaded image.",
         history: Array.isArray(params.history) ? params.history.slice(-10) : [],
@@ -69,6 +72,7 @@ export async function askStaffCopilotAction(params: {
       }),
       loadModelRoutingConfig(),
       loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
     ]);
 
     const result = await runStaffCopilotWithGemini({
@@ -76,6 +80,7 @@ export async function askStaffCopilotAction(params: {
       history: Array.isArray(params.history) ? params.history.slice(-10) : [],
       context,
       apiKey: resolvedKey.apiKey,
+      openAiApiKey: resolvedOpenAiKey.apiKey,
       primaryModel: routing.chat || "gemini-4-hydrogen",
       fallbackModel: routing.fallback || "gemini-2.5-flash",
       imageAttachment: params.imageAttachment || null,
@@ -109,11 +114,34 @@ export async function executeCopilotGenerateImageAction(params: {
       return { success: false, error: "Image prompt is required." };
     }
 
-    const resolvedKey = await loadResolvedGeminiApiKey();
+    const [routing, resolvedKey, resolvedOpenAiKey] = await Promise.all([
+      loadModelRoutingConfig(),
+      loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
+    ]);
+
+    // Use OpenAI Image Generation (gpt-image-1 / dall-e-3) when ChatGPT is active or Gemini key is unavailable
+    if ((isOpenAiModel(routing.chat) && resolvedOpenAiKey.apiKey) || (!resolvedKey.apiKey && resolvedOpenAiKey.apiKey)) {
+      try {
+        const oaImg = await generateOpenAiImage({
+          apiKey: resolvedOpenAiKey.apiKey,
+          prompt: cleanPrompt,
+        });
+        if (oaImg) {
+          return { success: true, data: oaImg };
+        }
+      } catch (oaErr: any) {
+        if (!resolvedKey.apiKey) {
+          return { success: false, error: oaErr?.message || "OpenAI image generation failed." };
+        }
+        console.warn("[AI Image Gen] OpenAI failed, trying Gemini fallback:", oaErr);
+      }
+    }
+
     if (!resolvedKey.apiKey) {
       return {
         success: false,
-        error: "Gemini API key is not configured. Add it in AI Brain → Models.",
+        error: "No OpenAI or Gemini API key is configured. Add one in AI Brain → Models.",
       };
     }
 

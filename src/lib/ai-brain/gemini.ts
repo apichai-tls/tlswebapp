@@ -1,6 +1,27 @@
 import { GoogleGenAI } from "@google/genai";
 import type { GeneratedInsightDraft, OperationalTelemetry } from "./telemetry";
 import type { BusinessStudyCorpus } from "./business-learner";
+import { isOpenAiModel } from "./model-options";
+import { loadResolvedOpenAiApiKey } from "./model-routing";
+import { runOpenAiChatCompletion } from "./openai";
+
+function parseModelJson(raw: string): any {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error("AI response is not valid JSON");
+  }
+}
 
 export interface BusinessCoverageScores {
   organization: number;
@@ -82,26 +103,40 @@ export function getGeminiConfigStatus() {
   };
 }
 
-function createGeminiClient(
+async function createAiConnection(
   modelOverride?: string,
-  apiKeyOverride?: string
-): { client: GoogleGenAI; model: string } | null {
-  const apiKey = (
+  apiKeyOverride?: string,
+  openAiApiKeyOverride?: string
+): Promise<{ geminiClient: GoogleGenAI | null; openAiApiKey: string | null; model: string } | null> {
+  const geminiKey = (
     apiKeyOverride ||
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
     ""
   ).trim();
-  if (!apiKey) return null;
+
+  let openAiKey = (openAiApiKeyOverride || "").trim();
+  if (!openAiKey) {
+    try {
+      const resolved = await loadResolvedOpenAiApiKey();
+      openAiKey = (resolved.apiKey || "").trim();
+    } catch {
+      openAiKey = (process.env.OPENAI_API_KEY || "").trim();
+    }
+  }
+
+  if (!geminiKey && !openAiKey) return null;
   const model = (modelOverride || process.env.GEMINI_MODEL || "gemini-4-neon").trim();
   return {
-    client: new GoogleGenAI({ apiKey }),
+    geminiClient: geminiKey ? new GoogleGenAI({ apiKey: geminiKey }) : null,
+    openAiApiKey: openAiKey || null,
     model,
   };
 }
 
 async function runInteractionWithFallback(params: {
-  client: GoogleGenAI;
+  geminiClient: GoogleGenAI | null;
+  openAiApiKey: string | null;
   primaryModel: string;
   fallbackModel?: string;
   system_instruction: string;
@@ -109,7 +144,32 @@ async function runInteractionWithFallback(params: {
   response_format?: Record<string, any>;
 }): Promise<{ outputText: string; modelUsed: string } | null> {
   const tryModel = async (modelName: string) => {
-    const interaction = await params.client.interactions.create({
+    if (isOpenAiModel(modelName)) {
+      if (!params.openAiApiKey) {
+        throw new Error(
+          `OpenAI API key is not configured for ChatGPT model "${modelName}". Add it in AI Brain -> Models.`
+        );
+      }
+      const systemWithSchema = params.response_format
+        ? `${params.system_instruction}\n\nIMPORTANT: Return ONLY a valid JSON object matching this exact JSON Schema:\n${JSON.stringify(params.response_format)}`
+        : params.system_instruction;
+      const res = await runOpenAiChatCompletion({
+        apiKey: params.openAiApiKey,
+        model: modelName,
+        systemInstruction: systemWithSchema,
+        userText: params.input,
+        jsonMode: Boolean(params.response_format),
+      });
+      if (!res?.outputText) return null;
+      return { outputText: res.outputText, modelUsed: res.modelUsed };
+    }
+
+    if (!params.geminiClient) {
+      throw new Error(
+        `Gemini API key is not configured for model "${modelName}". Add it in AI Brain -> Models or switch to a ChatGPT model.`
+      );
+    }
+    const interaction = await params.geminiClient.interactions.create({
       model: modelName,
       system_instruction: params.system_instruction,
       input: params.input,
@@ -233,10 +293,10 @@ export async function analyzeOperationsWithGemini(params: {
   fallbackModel?: string;
   apiKeyOverride?: string;
 }): Promise<GeminiScanResult | null> {
-  const conn = createGeminiClient(params.modelOverride, params.apiKeyOverride);
+  const conn = await createAiConnection(params.modelOverride, params.apiKeyOverride);
   if (!conn) return null;
 
-  const { client, model } = conn;
+  const { geminiClient, openAiApiKey, model } = conn;
 
   const systemInstruction = `You are the internal AI Business Automation Architect, Data Analyst, Fraud Investigator & Compliance Auditor for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
 Your 4 core duties for the Owner & Management are:
@@ -269,7 +329,8 @@ STRICT RULES:
   };
 
   const result = await runInteractionWithFallback({
-    client,
+    geminiClient,
+    openAiApiKey,
     primaryModel: model,
     fallbackModel: params.fallbackModel,
     system_instruction: systemInstruction,
@@ -281,7 +342,7 @@ STRICT RULES:
   const rawText = result.outputText;
   const actualModel = result.modelUsed;
 
-  const parsed = JSON.parse(rawText);
+  const parsed = parseModelJson(rawText);
   const insights: GeneratedInsightDraft[] = Array.isArray(parsed.insights)
     ? parsed.insights.map((item: any) => ({
         category: item.category || "workflow_improvement",
@@ -446,10 +507,10 @@ export async function studyBusinessWithGemini(params: {
   fallbackModel?: string;
   apiKeyOverride?: string;
 }): Promise<GeminiBusinessStudyResult | null> {
-  const conn = createGeminiClient(params.modelOverride, params.apiKeyOverride);
+  const conn = await createAiConnection(params.modelOverride, params.apiKeyOverride);
   if (!conn) return null;
 
-  const { client, model } = conn;
+  const { geminiClient, openAiApiKey, model } = conn;
 
   const systemInstruction = `You are the internal AI Business Brain for "That Laundry Shop" (and sister brand "NoName Laundry") in Thailand.
 Your long-term mission is to deeply understand every part of this business so you can help the Owner automate the entire operation, deliver executive data analysis, detect potential fraud, and ensure whole-system compliance.
@@ -475,7 +536,8 @@ RULES:
   };
 
   const result = await runInteractionWithFallback({
-    client,
+    geminiClient,
+    openAiApiKey,
     primaryModel: model,
     fallbackModel: params.fallbackModel,
     system_instruction: systemInstruction,
@@ -485,7 +547,7 @@ RULES:
 
   if (!result) return null;
 
-  const parsed = JSON.parse(result.outputText);
+  const parsed = parseModelJson(result.outputText);
   const clamp = (n: unknown, fallback = 40) =>
     Math.max(0, Math.min(100, Math.round(Number(n ?? fallback) || 0)));
 
@@ -546,10 +608,10 @@ export async function learnFromTextSampleWithGemini(params: {
   fallbackModel?: string;
   apiKeyOverride?: string;
 }): Promise<GeminiTextLearningResult | null> {
-  const conn = createGeminiClient(params.modelOverride, params.apiKeyOverride);
+  const conn = await createAiConnection(params.modelOverride, params.apiKeyOverride);
   if (!conn) return null;
 
-  const { client, model } = conn;
+  const { geminiClient, openAiApiKey, model } = conn;
 
   const focusMap = {
     customer_chat:
@@ -565,7 +627,8 @@ ${focusMap[params.sourceType]}
 Do NOT invent rules that aren't in the text. Avoid duplicating existingMemories. Return valid JSON matching the schema.`;
 
   const result = await runInteractionWithFallback({
-    client,
+    geminiClient,
+    openAiApiKey,
     primaryModel: model,
     fallbackModel: params.fallbackModel,
     system_instruction: systemInstruction,
@@ -577,7 +640,7 @@ Do NOT invent rules that aren't in the text. Avoid duplicating existingMemories.
 
   if (!result) return null;
 
-  const parsed = JSON.parse(result.outputText);
+  const parsed = parseModelJson(result.outputText);
   return {
     modelUsed: result.modelUsed,
     summary: String(parsed.summary || ""),
@@ -612,10 +675,10 @@ export async function askAiBrainWithGemini(params: {
   fallbackModel?: string;
   apiKeyOverride?: string;
 }): Promise<{ answer: string; modelUsed: string } | null> {
-  const conn = createGeminiClient(params.modelOverride, params.apiKeyOverride);
+  const conn = await createAiConnection(params.modelOverride, params.apiKeyOverride);
   if (!conn) return null;
 
-  const { client, model } = conn;
+  const { geminiClient, openAiApiKey, model } = conn;
   const isLearningMode = params.mode !== "ops";
 
   const systemInstruction = isLearningMode
@@ -657,7 +720,8 @@ You are speaking directly to Admin / Management.
   }MANAGEMENT MESSAGE:\n${params.question}`;
 
   const result = await runInteractionWithFallback({
-    client,
+    geminiClient,
+    openAiApiKey,
     primaryModel: model,
     fallbackModel: params.fallbackModel,
     system_instruction: systemInstruction,

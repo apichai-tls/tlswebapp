@@ -13,19 +13,35 @@ import {
   logRemoteDeskActivity,
   getRecentRemoteDeskLogs,
   buildWindowsAgentScript,
+  buildMacAgentScript,
+  getRemoteDeskAccessPolicy,
+  isUserAllowedRemoteDesk,
   type RemoteDeviceRecord,
 } from "@/lib/remote-desk";
 
-function canManageRemoteDesk(user: { role?: string | null; permissions?: string[] } | null): boolean {
+async function canAccessRemoteDesk(user: { id?: string | null; role?: string | null; permissions?: string[] } | null): Promise<boolean> {
   if (!user) return false;
   if (isAdminOrSuperadmin(user)) return true;
-  return Boolean(user.permissions?.includes("settings") || user.permissions?.includes("remote-desk"));
+  const policy = await getRemoteDeskAccessPolicy();
+  return isUserAllowedRemoteDesk(user, policy);
+}
+
+async function canManageRemoteDesk(user: { id?: string | null; role?: string | null; permissions?: string[] } | null): Promise<boolean> {
+  if (!user) return false;
+  if (isAdminOrSuperadmin(user)) return true;
+  if (user.permissions?.includes("settings")) return true;
+  const policy = await getRemoteDeskAccessPolicy();
+  return policy.allowAllManageDevices && isUserAllowedRemoteDesk(user, policy);
 }
 
 export async function GET(request: Request) {
   const { user } = await resolveRequestUser(request);
-  if (!canManageRemoteDesk(user)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const [allowed, canManage] = await Promise.all([
+    canAccessRemoteDesk(user),
+    canManageRemoteDesk(user),
+  ]);
+  if (!allowed) {
+    return NextResponse.json({ error: "You do not have permission to use Remote Desk" }, { status: 403 });
   }
 
   const [devices, logs] = await Promise.all([
@@ -36,13 +52,14 @@ export async function GET(request: Request) {
   return NextResponse.json({
     devices: devices.map(toPublicDevice),
     logs,
+    canManageDevices: canManage,
   });
 }
 
 export async function POST(request: Request) {
   const { user } = await resolveRequestUser(request);
-  if (!canManageRemoteDesk(user)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!(await canManageRemoteDesk(user))) {
+    return NextResponse.json({ error: "Permission required to register devices" }, { status: 403 });
   }
 
   const body = await request.json().catch(() => ({}));
@@ -87,18 +104,24 @@ export async function POST(request: Request) {
     deviceToken: rawToken,
     deviceName: name,
   });
+  const macScript = buildMacAgentScript({
+    serverUrl: origin,
+    deviceToken: rawToken,
+    deviceName: name,
+  });
 
   return NextResponse.json({
     device: toPublicDevice(record),
     deviceToken: rawToken,
     agentScript: script,
+    macAgentScript: macScript,
   });
 }
 
 export async function PATCH(request: Request) {
   const { user } = await resolveRequestUser(request);
-  if (!canManageRemoteDesk(user)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!(await canManageRemoteDesk(user))) {
+    return NextResponse.json({ error: "Permission required to manage devices" }, { status: 403 });
   }
 
   const body = await request.json().catch(() => ({}));
@@ -114,6 +137,7 @@ export async function PATCH(request: Request) {
 
   let newToken: string | undefined;
   let agentScript: string | undefined;
+  let macAgentScript: string | undefined;
 
   if (body.name && String(body.name).trim()) {
     existing.name = String(body.name).trim();
@@ -134,6 +158,11 @@ export async function PATCH(request: Request) {
       deviceToken: newToken,
       deviceName: existing.name,
     });
+    macAgentScript = buildMacAgentScript({
+      serverUrl: origin,
+      deviceToken: newToken,
+      deviceName: existing.name,
+    });
   }
 
   await saveRemoteDevice(existing);
@@ -147,14 +176,14 @@ export async function PATCH(request: Request) {
 
   return NextResponse.json({
     device: toPublicDevice(existing),
-    ...(newToken ? { deviceToken: newToken, agentScript } : {}),
+    ...(newToken ? { deviceToken: newToken, agentScript, macAgentScript } : {}),
   });
 }
 
 export async function DELETE(request: Request) {
   const { user } = await resolveRequestUser(request);
-  if (!canManageRemoteDesk(user)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!(await canManageRemoteDesk(user))) {
+    return NextResponse.json({ error: "Permission required to delete devices" }, { status: 403 });
   }
 
   const { searchParams } = new URL(request.url);

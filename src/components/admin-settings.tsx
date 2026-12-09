@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore, useMemo } from "react";
-import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock } from "lucide-react";
+import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock, Monitor } from "lucide-react";
 import { priceListStore, shopStore, settingsStore, type ShopLocation } from "@/lib/store";
 import { 
   type PaymentChannelItem, 
@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { LocationInput } from "@/components/location-input";
 import { AdminPriceLists } from "@/components/admin-price-lists";
+import { SettingsRemoteDeskAccess } from "@/components/settings-remote-desk-access";
 import { getWiseLiveBalancesAction, getWiseRecentTransactionsAction, testWiseApiConnectionAction, saveWiseApiCredentialsAction } from "@/actions/wise";
 import type { WiseBalanceItem, WiseActivityItem } from "@/lib/wise";
 import { testLineOaConnectionAction, saveLineOaSettingsAction, getLineOaContactsAction, syncLineOaFollowersAction } from "@/actions/line";
@@ -50,7 +51,7 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
   const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
 
   const [showGoogleApiKey, setShowGoogleApiKey] = useState(false);
-  const [activeSettingsTab, setActiveSettingsTab] = useState<"all" | "pricing" | "branches" | "payments" | "pos" | "permissions" | "system">("all");
+  const [activeSettingsTab, setActiveSettingsTab] = useState<"all" | "pricing" | "branches" | "payments" | "pos" | "permissions" | "remote-desk" | "system">("all");
   const [settingsSearch, setSettingsSearch] = useState("");
 
   // Order Supplies Role Permissions State
@@ -1123,6 +1124,7 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
             { id: "payments", label: "Payments & VAT", icon: CreditCard, count: paymentChannels.length },
             { id: "pos", label: "POS & Hardware", icon: Printer, count: null },
             { id: "permissions", label: "Order Supplies Permissions", icon: ShieldCheck, count: null },
+            { id: "remote-desk", label: "Remote Desk Access", icon: Monitor, count: null },
             { id: "system", label: "System & API", icon: Key, count: null },
           ].map(tab => {
             const Icon = tab.icon;
@@ -2538,6 +2540,17 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                 </table>
               </div>
             </div>
+          </div>
+        )
+      )}
+
+      {/* ========================================================================= */}
+      {/* SECTION 4B: REMOTE DESK ACCESS MANAGEMENT (COMPANY USERS)                */}
+      {/* ========================================================================= */}
+      {(activeSettingsTab === "all" || activeSettingsTab === "remote-desk") && (
+        (!settingsSearch || "remote desk access teamviewer anydesk screen control users permissions".includes(settingsSearch.toLowerCase())) && (
+          <div className="space-y-6 animate-in fade-in duration-300">
+            <SettingsRemoteDeskAccess />
           </div>
         )
       )}

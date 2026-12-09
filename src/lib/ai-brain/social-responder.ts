@@ -17,7 +17,9 @@ import {
 } from '@/lib/social-inbox-internal';
 import { dispatchOutboundSocialMessageInternal } from '@/lib/social-dispatch';
 import { isLiveMessagingDisabled } from '@/lib/messaging-env-guard';
-import { loadModelRoutingConfig, loadResolvedGeminiApiKey } from './model-routing';
+import { loadModelRoutingConfig, loadResolvedGeminiApiKey, loadResolvedOpenAiApiKey } from './model-routing';
+import { isOpenAiModel } from './model-options';
+import { runOpenAiChatCompletion } from './openai';
 
 function parseAiJsonObject(raw: string): any {
   const cleaned = String(raw || '')
@@ -543,10 +545,11 @@ export async function generateAiCustomerReplyDraft(params: {
   tone?: 'friendly' | 'concise' | 'formal';
 }): Promise<{ success: boolean; draft?: SocialAiDraftResult; error?: string }> {
   try {
-    const [conv, config, keyInfo, routing, memories] = await Promise.all([
+    const [conv, config, keyInfo, openAiKeyInfo, routing, memories] = await Promise.all([
       findSocialConversationById(params.conversationId),
       loadSocialAiReplyConfig(),
       loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
       loadModelRoutingConfig(),
       loadActiveBusinessMemories(),
     ]);
@@ -555,10 +558,27 @@ export async function generateAiCustomerReplyDraft(params: {
       return { success: false, error: 'Conversation not found.' };
     }
 
-    if (!keyInfo.apiKey) {
+    const primaryModel = routing.chat || 'gemini-2.5-flash';
+    const fallbackModel = routing.fallback || 'gemini-2.5-flash';
+    const needsOpenAi = isOpenAiModel(primaryModel) && isOpenAiModel(fallbackModel);
+    const needsGemini = !isOpenAiModel(primaryModel) && !isOpenAiModel(fallbackModel);
+
+    if (needsOpenAi && !openAiKeyInfo.apiKey) {
       return {
         success: false,
-        error: 'Gemini API key is not configured. Please add it in AI Brain Settings or .env.',
+        error: 'OpenAI (ChatGPT) API key is not configured. Please add it in AI Brain -> Models.',
+      };
+    }
+    if (needsGemini && !keyInfo.apiKey) {
+      return {
+        success: false,
+        error: 'Gemini API key is not configured. Please add it in AI Brain -> Models or .env.',
+      };
+    }
+    if (!keyInfo.apiKey && !openAiKeyInfo.apiKey) {
+      return {
+        success: false,
+        error: 'No AI API key is configured. Please add an OpenAI (ChatGPT) or Gemini API key in AI Brain -> Models.',
       };
     }
 
@@ -653,12 +673,28 @@ ${
 
 Generate the best next reply to the customer.`;
 
-    const client = new GoogleGenAI({ apiKey: keyInfo.apiKey });
-    const primaryModel = routing.chat || 'gemini-2.5-flash';
-    const fallbackModel = routing.fallback || 'gemini-2.5-flash';
+    const geminiClient = keyInfo.apiKey ? new GoogleGenAI({ apiKey: keyInfo.apiKey }) : null;
 
     const callModel = async (modelName: string) => {
-      const interaction = await client.interactions.create({
+      if (isOpenAiModel(modelName)) {
+        if (!openAiKeyInfo.apiKey) {
+          throw new Error(`OpenAI API key is not configured for "${modelName}".`);
+        }
+        const res = await runOpenAiChatCompletion({
+          apiKey: openAiKeyInfo.apiKey,
+          model: modelName,
+          systemInstruction: `${systemInstruction}\n\nIMPORTANT: Return ONLY a valid JSON object matching this exact schema:\n${JSON.stringify(CUSTOMER_REPLY_SCHEMA)}`,
+          userText: userPrompt,
+          jsonMode: true,
+        });
+        if (!res?.outputText) return null;
+        return { text: res.outputText, modelUsed: res.modelUsed };
+      }
+
+      if (!geminiClient) {
+        throw new Error(`Gemini API key is not configured for "${modelName}".`);
+      }
+      const interaction = await geminiClient.interactions.create({
         model: modelName,
         system_instruction: systemInstruction,
         input: userPrompt,

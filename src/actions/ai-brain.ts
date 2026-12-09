@@ -22,9 +22,12 @@ import { collectBusinessStudyCorpus } from "@/lib/ai-brain/business-learner";
 import {
   loadModelRoutingConfig,
   loadResolvedGeminiApiKey,
+  loadResolvedOpenAiApiKey,
   saveModelRoutingConfig,
   saveStoredGeminiApiKey,
+  saveStoredOpenAiApiKey,
 } from "@/lib/ai-brain/model-routing";
+import { verifyOpenAiApiKey } from "@/lib/ai-brain/openai";
 import type { AiModelRoutingConfig } from "@/lib/ai-brain/model-options";
 import {
   checkAndSendManagementTelegramAlerts,
@@ -193,6 +196,7 @@ export async function getAiBrainDashboardAction(windowDays: number = 7): Promise
   success: boolean;
   data?: {
     geminiStatus: { configured: boolean; model: string };
+    openAiStatus: { configured: boolean; source: "env" | "db" | "none" };
     modelRouting: AiModelRoutingConfig;
     liveTelemetry: OperationalTelemetry;
     runs: AiBrainRunItem[];
@@ -223,6 +227,7 @@ export async function getAiBrainDashboardAction(windowDays: number = 7): Promise
       memories,
       modelRouting,
       resolvedKey,
+      resolvedOpenAiKey,
       tgConfig,
       tgEnv,
       tgHistory,
@@ -246,6 +251,7 @@ export async function getAiBrainDashboardAction(windowDays: number = 7): Promise
       }),
       loadModelRoutingConfig(),
       loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
       loadTelegramAlertConfig(),
       discoverTelegramEnvironment(),
       getTelegramAlertHistory(),
@@ -265,6 +271,10 @@ export async function getAiBrainDashboardAction(windowDays: number = 7): Promise
         geminiStatus: {
           configured: Boolean(resolvedKey.apiKey),
           model: modelRouting.study || baseGemini.model,
+        },
+        openAiStatus: {
+          configured: Boolean(resolvedOpenAiKey.apiKey),
+          source: resolvedOpenAiKey.source,
         },
         modelRouting,
         liveTelemetry,
@@ -349,29 +359,60 @@ export async function runTelegramDelayAlertNowAction(force: boolean = true): Pro
 }
 
 export async function saveAiModelRoutingAction(
-  config: Partial<AiModelRoutingConfig> & { geminiApiKey?: string }
+  config: Partial<AiModelRoutingConfig> & { geminiApiKey?: string; openAiApiKey?: string }
 ): Promise<{
   success: boolean;
   data?: AiModelRoutingConfig;
   geminiConfigured?: boolean;
+  openAiConfigured?: boolean;
   error?: string;
 }> {
   try {
     await assertAiBrainAuthorized(true);
-    const { geminiApiKey, ...routingFields } = config;
+    const { geminiApiKey, openAiApiKey, ...routingFields } = config;
     const saved = await saveModelRoutingConfig(routingFields);
     if (typeof geminiApiKey === "string" && geminiApiKey.trim()) {
       await saveStoredGeminiApiKey(geminiApiKey.trim());
     }
-    const resolved = await loadResolvedGeminiApiKey();
+    if (typeof openAiApiKey === "string" && openAiApiKey.trim()) {
+      await saveStoredOpenAiApiKey(openAiApiKey.trim());
+    }
+    const [resolvedGemini, resolvedOpenAi] = await Promise.all([
+      loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
+    ]);
     return {
       success: true,
       data: saved,
-      geminiConfigured: Boolean(resolved.apiKey),
+      geminiConfigured: Boolean(resolvedGemini.apiKey),
+      openAiConfigured: Boolean(resolvedOpenAi.apiKey),
     };
   } catch (error: any) {
     console.error("saveAiModelRoutingAction failed:", error);
     return { success: false, error: error.message || "Failed to save model routing" };
+  }
+}
+
+export async function testOpenAiApiKeyAction(
+  apiKeyOverride?: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    await assertAiBrainAuthorized(true);
+    const candidate =
+      (apiKeyOverride || "").trim() || (await loadResolvedOpenAiApiKey()).apiKey || "";
+    if (!candidate) {
+      return {
+        success: false,
+        error: "No OpenAI API key entered or saved yet. Paste your sk-... key first.",
+      };
+    }
+    const check = await verifyOpenAiApiKey(candidate);
+    if (!check.ok) {
+      return { success: false, error: check.error || "OpenAI API key verification failed." };
+    }
+    return { success: true };
+  } catch (error: any) {
+    return { success: false, error: error.message || "Failed to verify OpenAI API key" };
   }
 }
 
@@ -421,8 +462,11 @@ export async function runAiBrainScanAction(windowDays: number = 7): Promise<{
     let usedGemini = false;
     let fallbackReason: string | null = null;
 
-    const resolvedKey = await loadResolvedGeminiApiKey();
-    if (resolvedKey.apiKey) {
+    const [resolvedKey, resolvedOpenAiKey] = await Promise.all([
+      loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
+    ]);
+    if (resolvedKey.apiKey || resolvedOpenAiKey.apiKey) {
       try {
         const routing = await loadModelRoutingConfig();
         const aiResult = await analyzeOperationsWithGemini({
@@ -438,7 +482,7 @@ export async function runAiBrainScanAction(windowDays: number = 7): Promise<{
           previousMetrics,
           modelOverride: routing.ops_scan,
           fallbackModel: routing.fallback,
-          apiKeyOverride: resolvedKey.apiKey,
+          apiKeyOverride: resolvedKey.apiKey || undefined,
         });
 
         if (aiResult && aiResult.insights.length > 0) {
@@ -449,11 +493,11 @@ export async function runAiBrainScanAction(windowDays: number = 7): Promise<{
           usedGemini = true;
         }
       } catch (err: any) {
-        console.warn("Gemini scan failed, falling back to deterministic analyzer:", err);
-        fallbackReason = err?.message || "Gemini API call failed; used deterministic telemetry.";
+        console.warn("AI scan failed, falling back to deterministic analyzer:", err);
+        fallbackReason = err?.message || "AI API call failed; used deterministic telemetry.";
       }
     } else {
-      fallbackReason = "GEMINI_API_KEY not set in .env — ran built-in deterministic telemetry analyzer.";
+      fallbackReason = "No OpenAI or Gemini API key configured — ran built-in deterministic telemetry analyzer.";
     }
 
     if (!usedGemini) {
@@ -733,11 +777,14 @@ export async function runBusinessStudyAction(windowDays: number = 30): Promise<{
       activityActions: corpus.operationsAudit.topActivityActions.reduce((s, a) => s + a.count, 0),
     };
 
-    const resolvedKey = await loadResolvedGeminiApiKey();
-    if (!resolvedKey.apiKey) {
+    const [resolvedKey, resolvedOpenAiKey] = await Promise.all([
+      loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
+    ]);
+    if (!resolvedKey.apiKey && !resolvedOpenAiKey.apiKey) {
       return {
         success: false,
-        error: "Gemini API key is not configured yet — click 'Models' in the top right to paste your Gemini API key.",
+        error: "No AI API key is configured yet — click 'Models' in the top right to paste your OpenAI (ChatGPT) or Gemini API key.",
       };
     }
 
@@ -753,7 +800,7 @@ export async function runBusinessStudyAction(windowDays: number = 30): Promise<{
       })),
       modelOverride: routing.study,
       fallbackModel: routing.fallback,
-      apiKeyOverride: resolvedKey.apiKey,
+      apiKeyOverride: resolvedKey.apiKey || undefined,
     });
 
     if (!studyResult) {
@@ -1066,7 +1113,7 @@ export async function askAiBrainAction(params: {
     if (!question) return { success: false, error: "Please enter a question" };
 
     await ensureAiBrainSchemaReady();
-    const [telemetry, activeMemories, recentInsights, resolvedKey] = await Promise.all([
+    const [telemetry, activeMemories, recentInsights, resolvedKey, resolvedOpenAiKey] = await Promise.all([
       collectOperationalTelemetry(params.windowDays || 7),
       prisma.aiBrainMemory.findMany({
         where: { isActive: true },
@@ -1078,9 +1125,10 @@ export async function askAiBrainAction(params: {
         take: 15,
       }),
       loadResolvedGeminiApiKey(),
+      loadResolvedOpenAiApiKey(),
     ]);
 
-    if (resolvedKey.apiKey) {
+    if (resolvedKey.apiKey || resolvedOpenAiKey.apiKey) {
       try {
         const routing = await loadModelRoutingConfig();
         const res = await askAiBrainWithGemini({
@@ -1104,7 +1152,7 @@ export async function askAiBrainAction(params: {
           mode: params.mode || "learning",
           modelOverride: routing.chat,
           fallbackModel: routing.fallback,
-          apiKeyOverride: resolvedKey.apiKey,
+          apiKeyOverride: resolvedKey.apiKey || undefined,
         });
         if (res) {
           return {
@@ -1113,7 +1161,7 @@ export async function askAiBrainAction(params: {
           };
         }
       } catch (err: any) {
-        console.warn("Gemini Q&A failed, falling back to telemetry summary:", err);
+        console.warn("AI Brain Q&A failed, falling back to telemetry summary:", err);
       }
     }
 

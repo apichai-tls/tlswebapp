@@ -49,6 +49,7 @@ import { toast } from "sonner";
 import {
   getAiBrainDashboardAction,
   saveAiModelRoutingAction,
+  testOpenAiApiKeyAction,
   saveTelegramAlertConfigAction,
   testTelegramAlertAction,
   runTelegramDelayAlertNowAction,
@@ -75,6 +76,7 @@ import {
   AVAILABLE_AI_MODELS,
   AI_TASK_DESCRIPTIONS,
   RECOMMENDED_MODEL_ROUTING,
+  CHATGPT_RECOMMENDED_MODEL_ROUTING,
   type AiModelRoutingConfig,
 } from "@/lib/ai-brain/model-options";
 import {
@@ -228,9 +230,14 @@ export function AdminAiBrain() {
     configured: false,
     model: "gemini-4-neon",
   });
+  const [openAiStatus, setOpenAiStatus] = useState<{ configured: boolean; source?: string }>({
+    configured: false,
+  });
   const [modelRouting, setModelRouting] = useState<AiModelRoutingConfig>(RECOMMENDED_MODEL_ROUTING);
   const [routingDraft, setRoutingDraft] = useState<AiModelRoutingConfig>(RECOMMENDED_MODEL_ROUTING);
   const [geminiApiKeyInput, setGeminiApiKeyInput] = useState("");
+  const [openAiApiKeyInput, setOpenAiApiKeyInput] = useState("");
+  const [testingOpenAi, setTestingOpenAi] = useState(false);
   const [routingPanelOpen, setRoutingPanelOpen] = useState(false);
   const [savingRouting, setSavingRouting] = useState(false);
 
@@ -397,6 +404,9 @@ export function AdminAiBrain() {
       const res = await getAiBrainDashboardAction(days);
       if (res.success && res.data) {
         setGeminiStatus(res.data.geminiStatus);
+        if (res.data.openAiStatus) {
+          setOpenAiStatus(res.data.openAiStatus);
+        }
         if (res.data.modelRouting) {
           setModelRouting(res.data.modelRouting);
           setRoutingDraft(res.data.modelRouting);
@@ -428,6 +438,7 @@ export function AdminAiBrain() {
       const res = await saveAiModelRoutingAction({
         ...routingDraft,
         ...(geminiApiKeyInput.trim() ? { geminiApiKey: geminiApiKeyInput.trim() } : {}),
+        ...(openAiApiKeyInput.trim() ? { openAiApiKey: openAiApiKeyInput.trim() } : {}),
       });
       if (res.success && res.data) {
         setModelRouting(res.data);
@@ -435,14 +446,32 @@ export function AdminAiBrain() {
         if (res.geminiConfigured) {
           setGeminiStatus({ configured: true, model: res.data.study });
         }
+        if (res.openAiConfigured) {
+          setOpenAiStatus({ configured: true, source: "db" });
+        }
         setGeminiApiKeyInput("");
-        toast.success("AI Model Routing & Gemini connection saved!");
+        setOpenAiApiKeyInput("");
+        toast.success("AI Model Routing & API keys saved!");
         setRoutingPanelOpen(false);
       } else {
         toast.error(res.error || "Failed to save model routing");
       }
     } finally {
       setSavingRouting(false);
+    }
+  };
+
+  const handleTestOpenAiKey = async () => {
+    setTestingOpenAi(true);
+    try {
+      const res = await testOpenAiApiKeyAction(openAiApiKeyInput.trim() || undefined);
+      if (res.success) {
+        toast.success("OpenAI (ChatGPT) API key is valid and ready!");
+      } else {
+        toast.error(res.error || "OpenAI API key test failed");
+      }
+    } finally {
+      setTestingOpenAi(false);
     }
   };
 
@@ -1098,24 +1127,55 @@ export function AdminAiBrain() {
             </button>
           </div>
 
-          <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
-            <div className="flex-1 min-w-[200px]">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-black text-teal-950">
+                  OpenAI (ChatGPT) API Key {openAiStatus.configured ? "(Connected ✓)" : "(Not Set)"}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={testingOpenAi}
+                  onClick={handleTestOpenAiKey}
+                  className="h-7 px-2.5 text-[11px] font-bold bg-white border-teal-300 text-teal-800 hover:bg-teal-100 rounded-lg cursor-pointer"
+                >
+                  {testingOpenAi ? <Loader2 size={12} className="animate-spin mr-1" /> : null}
+                  Test Key
+                </Button>
+              </div>
+              <div className="text-[11px] text-teal-900/75">
+                {openAiStatus.configured
+                  ? "Connected. Powers TLS AI Assistant, AI Brain & Social Auto-Reply whenever a ChatGPT (GPT-4.1 / GPT-4o / o4-mini) model is selected."
+                  : "Paste your OpenAI API key (sk-...) from platform.openai.com/api-keys to use ChatGPT (GPT-4.1 / GPT-4o)."}
+              </div>
+              <Input
+                type="password"
+                value={openAiApiKeyInput}
+                onChange={(e) => setOpenAiApiKeyInput(e.target.value)}
+                placeholder={openAiStatus.configured ? "sk-•••••••••••••••• (keep existing)" : "Paste OpenAI API Key (sk-...)"}
+                className="h-9 text-xs bg-white font-mono w-full"
+              />
+            </div>
+
+            <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 space-y-2">
               <div className="text-xs font-black text-emerald-950">
-                Gemini API Key {geminiStatus.configured ? "(Connected ✓)" : "(Required for Live AI)"}
+                Google Gemini API Key {geminiStatus.configured ? "(Connected ✓)" : "(Optional if using ChatGPT)"}
               </div>
               <div className="text-[11px] text-emerald-900/75">
                 {geminiStatus.configured
                   ? "Already configured. Leave blank to keep your existing key, or paste a new key to update."
-                  : "Paste your Google AI Studio / Gemini API key here to activate Gemini 4 Neon & Hydrogen on this server."}
+                  : "Paste your Google AI Studio / Gemini API key here if you want to use Gemini models."}
               </div>
+              <Input
+                type="password"
+                value={geminiApiKeyInput}
+                onChange={(e) => setGeminiApiKeyInput(e.target.value)}
+                placeholder={geminiStatus.configured ? "•••••••••••••••• (keep existing)" : "Paste Gemini API Key..."}
+                className="h-9 text-xs bg-white font-mono w-full"
+              />
             </div>
-            <Input
-              type="password"
-              value={geminiApiKeyInput}
-              onChange={(e) => setGeminiApiKeyInput(e.target.value)}
-              placeholder={geminiStatus.configured ? "•••••••••••••••• (keep existing)" : "Paste Gemini API Key..."}
-              className="h-9 text-xs bg-white font-mono sm:w-80"
-            />
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -1138,26 +1198,46 @@ export function AdminAiBrain() {
                   }
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  {AVAILABLE_AI_MODELS.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} [{m.tier}] — {m.id}
-                    </option>
-                  ))}
+                  <optgroup label="ChatGPT (OpenAI)">
+                    {AVAILABLE_AI_MODELS.filter((m) => m.provider === "openai").map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} [{m.tier}] — {m.id}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Google Gemini">
+                    {AVAILABLE_AI_MODELS.filter((m) => m.provider === "google").map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} [{m.tier}] — {m.id}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
             ))}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setRoutingDraft(RECOMMENDED_MODEL_ROUTING)}
-              className="rounded-xl text-xs font-bold cursor-pointer"
-            >
-              Reset to Recommended (Neon + Hydrogen)
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setRoutingDraft(CHATGPT_RECOMMENDED_MODEL_ROUTING)}
+                className="rounded-xl text-xs font-bold border-teal-300 bg-teal-50 text-teal-800 hover:bg-teal-100 cursor-pointer"
+              >
+                ✨ Use ChatGPT for All (GPT-4.1)
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setRoutingDraft(RECOMMENDED_MODEL_ROUTING)}
+                className="rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Use Gemini Recommended
+              </Button>
+            </div>
             <div className="flex items-center gap-2">
               <Button
                 type="button"

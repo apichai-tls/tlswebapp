@@ -7,6 +7,37 @@ import {
 
 const SETTING_KEY = "ai_brain_model_routing";
 const GEMINI_KEY_SETTING = "ai_brain_gemini_api_key_v1";
+const OPENAI_KEY_SETTING = "ai_brain_openai_api_key_v1";
+
+export async function loadResolvedOpenAiApiKey(): Promise<{
+  apiKey: string;
+  source: "env" | "db" | "none";
+}> {
+  const envKey = (process.env.OPENAI_API_KEY || "").trim();
+  if (envKey) return { apiKey: envKey, source: "env" };
+  try {
+    const row = await prisma.setting.findUnique({
+      where: { key: OPENAI_KEY_SETTING },
+      select: { value: true },
+    });
+    const dbKey = (row?.value || "").trim();
+    if (dbKey) return { apiKey: dbKey, source: "db" };
+  } catch {}
+  return { apiKey: "", source: "none" };
+}
+
+export async function saveStoredOpenAiApiKey(apiKey: string): Promise<void> {
+  const clean = apiKey.trim();
+  if (!clean) {
+    await prisma.setting.deleteMany({ where: { key: OPENAI_KEY_SETTING } });
+    return;
+  }
+  await prisma.setting.upsert({
+    where: { key: OPENAI_KEY_SETTING },
+    create: { key: OPENAI_KEY_SETTING, value: clean },
+    update: { value: clean },
+  });
+}
 
 export async function loadResolvedGeminiApiKey(): Promise<{
   apiKey: string;
@@ -44,8 +75,8 @@ function sanitizeModel(candidate: unknown, fallback: string): string {
   const clean = typeof candidate === "string" ? candidate.trim() : "";
   if (!clean) return fallback;
   if (ALLOWED_MODEL_IDS.has(clean)) return clean;
-  // Allow valid gemini-* identifiers if user explicitly sets a newer model in .env
-  if (/^gemini-[a-z0-9.\-]+$/i.test(clean)) return clean;
+  // Allow valid gemini-* or OpenAI gpt-*/o*-*/chatgpt-* identifiers
+  if (/^(gemini|gpt|chatgpt|o[134])-[a-z0-9.\-]+$/i.test(clean)) return clean;
   return fallback;
 }
 
