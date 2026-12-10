@@ -1352,6 +1352,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     };
   });
 
+  useEffect(() => {
+    setDateMenuOpen(false);
+  }, [activeViewTab]);
+
   const isTxOwner = useCallback(
     (tx: PettyCashTx | null | undefined): boolean => {
       if (!tx || !currentUser?.id) return false;
@@ -2415,6 +2419,30 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     };
   }, [filteredTransactions, vehiclePlates, fuelIncludeMaintenance]);
 
+  useEffect(() => {
+    if (
+      selectedFuelPlate !== "ALL" &&
+      !fuelAnalytics.plateRows.some((p) => p.plate === selectedFuelPlate)
+    ) {
+      setSelectedFuelPlate("ALL");
+    }
+  }, [fuelAnalytics.plateRows, selectedFuelPlate]);
+
+  const dateFilteredReplenishmentReports = useMemo(() => {
+    const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
+    const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
+    return replenishmentReports.filter((r) => {
+      if (fromMs !== null || toMs !== null) {
+        const subMs = new Date(r.submittedAt).getTime();
+        if (!Number.isNaN(subMs)) {
+          if (fromMs !== null && subMs < fromMs) return false;
+          if (toMs !== null && subMs > toMs) return false;
+        }
+      }
+      return true;
+    });
+  }, [replenishmentReports, dateFrom, dateTo]);
+
   // Export CSV (Clean Detailed Transaction Ledger)
   const handleExportCsv = () => {
     if (filteredTransactions.length === 0) {
@@ -3059,6 +3087,118 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     printWin.document.close();
   };
 
+  const renderDateRangePicker = (align: "left" | "right" = "left") => {
+    const now = new Date();
+    const todayStr = format(now, "yyyy-MM-dd");
+    const thisMonthStart = format(new Date(now.getFullYear(), now.getMonth(), 1), "yyyy-MM-dd");
+    const thisMonthEnd = format(new Date(now.getFullYear(), now.getMonth() + 1, 0), "yyyy-MM-dd");
+    const lastMonthStart = format(new Date(now.getFullYear(), now.getMonth() - 1, 1), "yyyy-MM-dd");
+    const lastMonthEnd = format(new Date(now.getFullYear(), now.getMonth(), 0), "yyyy-MM-dd");
+
+    const dateLabel = (() => {
+      if (!dateFrom && !dateTo) return "All dates";
+      if (dateFrom === todayStr && dateTo === todayStr) return "Today";
+      if (dateFrom && dateTo) {
+        const fromD = new Date(dateFrom + "T00:00:00");
+        const toD = new Date(dateTo + "T00:00:00");
+        if (
+          !Number.isNaN(fromD.getTime()) &&
+          !Number.isNaN(toD.getTime()) &&
+          fromD.getDate() === 1 &&
+          fromD.getMonth() === toD.getMonth() &&
+          fromD.getFullYear() === toD.getFullYear()
+        ) {
+          const lastDayOfMonth = new Date(fromD.getFullYear(), fromD.getMonth() + 1, 0).getDate();
+          if (toD.getDate() === lastDayOfMonth) {
+            return format(fromD, "MMMM yyyy");
+          }
+        }
+      }
+      return `${dateFrom || "..."} – ${dateTo || "..."}`;
+    })();
+
+    return (
+      <div className="relative" ref={dateMenuRef}>
+        <button
+          type="button"
+          onClick={() => setDateMenuOpen((prev) => !prev)}
+          className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+        >
+          <Calendar size={14} className="text-slate-400" />
+          <span>{dateLabel}</span>
+          <ChevronDown size={13} className={`text-slate-400 transition-transform ${dateMenuOpen ? "rotate-180" : ""}`} />
+        </button>
+
+        {dateMenuOpen && (
+          <div
+            className={`absolute ${align === "right" ? "left-0 sm:left-auto sm:right-0" : "right-0 sm:left-0"} mt-1.5 w-64 rounded-2xl bg-white border border-slate-200 shadow-lg p-3 z-50 space-y-2.5`}
+          >
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                { label: "All dates", from: "", to: "" },
+                { label: "Today", from: todayStr, to: todayStr },
+                { label: "This month", from: thisMonthStart, to: thisMonthEnd },
+                { label: "Last month", from: lastMonthStart, to: lastMonthEnd },
+              ].map((preset) => {
+                const active = dateFrom === preset.from && dateTo === preset.to;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setDateFrom(preset.from);
+                      setDateTo(preset.to);
+                      setDateMenuOpen(false);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold text-left transition-colors cursor-pointer ${
+                      active
+                        ? "bg-indigo-600 text-white"
+                        : "bg-slate-50 hover:bg-indigo-50/50 text-slate-700"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="pt-2 border-t border-slate-100 space-y-1.5">
+              <span className="text-[11px] font-semibold text-slate-400 block">Custom range</span>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDateFrom(val);
+                    if (val && dateTo && val > dateTo) {
+                      setDateTo(val);
+                    }
+                  }}
+                  className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
+                  title="From Date"
+                />
+                <span className="text-slate-400 text-xs">–</span>
+                <Input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDateTo(val);
+                    if (val && dateFrom && val < dateFrom) {
+                      setDateFrom(val);
+                    }
+                  }}
+                  className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
+                  title="To Date"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="w-full max-w-full box-border px-2 sm:px-3 lg:px-4 space-y-5 pb-12 font-sans text-slate-900">
       {/* ── 1. CLEAN MODERN HEADER & PRIMARY ACTIONS ──────────────────────────── */}
@@ -3422,6 +3562,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 )}
               </button>
             </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {renderDateRangePicker("right")}
+            </div>
           </div>
         );
       })()}
@@ -3505,18 +3648,18 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
-                      { id: "ALL", label: `All (${replenishmentReports.length})` },
+                      { id: "ALL", label: `All (${dateFilteredReplenishmentReports.length})` },
                       {
                         id: "PENDING_APPROVAL",
-                        label: `Pending (${replenishmentReports.filter((r) => r.status === "PENDING_APPROVAL").length})`,
+                        label: `Pending (${dateFilteredReplenishmentReports.filter((r) => r.status === "PENDING_APPROVAL").length})`,
                       },
                       {
                         id: "DISBURSED",
-                        label: `Approved & Replenished (${replenishmentReports.filter((r) => r.status === "DISBURSED" || r.status === "APPROVED").length})`,
+                        label: `Approved & Replenished (${dateFilteredReplenishmentReports.filter((r) => r.status === "DISBURSED" || r.status === "APPROVED").length})`,
                       },
                       {
                         id: "REJECTED",
-                        label: `Rejected (${replenishmentReports.filter((r) => r.status === "REJECTED").length})`,
+                        label: `Rejected (${dateFilteredReplenishmentReports.filter((r) => r.status === "REJECTED").length})`,
                       },
                     ] as const
                   ).map((st) => (
@@ -3570,7 +3713,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {(() => {
-                  const visibleReports = replenishmentReports.filter((r) => {
+                  const visibleReports = dateFilteredReplenishmentReports.filter((r) => {
                     if (!canApproveOrTopUp) return r.holderId === currentUser?.id;
                     if (claimsHolderFilter !== "ALL" && r.holderId !== claimsHolderFilter) return false;
                     if (claimsStatusFilter === "PENDING_APPROVAL" && r.status !== "PENDING_APPROVAL") return false;
@@ -3585,14 +3728,38 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   });
 
                   if (visibleReports.length === 0) {
+                    const hasDateFilter = Boolean(dateFrom || dateTo);
+                    const hasAnyAccessibleReports = replenishmentReports.some(
+                      (r) => canApproveOrTopUp || r.holderId === currentUser?.id
+                    );
                     return (
                       <tr>
                         <td colSpan={7} className="py-14 text-center text-slate-400">
                           <Files size={26} className="mx-auto mb-2 text-slate-300" />
-                          <p className="font-semibold text-slate-600">ยังไม่มีใบสรุปขอเบิกเงินสดย่อย (No Replenishment Reports)</p>
-                          <p className="text-[11px] text-slate-400 mt-1">
-                            กดปุ่ม &quot;+ Create Replenishment Report&quot; เพื่อรวบรวมบิลค่าใช้จ่ายรอบนี้ส่งให้ฝ่ายบัญชีตรวจสอบและอนุมัติ
+                          <p className="font-semibold text-slate-600">
+                            {hasDateFilter && hasAnyAccessibleReports
+                              ? "ไม่พบใบสรุปขอเบิกเงินสดย่อยในช่วงวันที่ที่เลือก"
+                              : "ยังไม่มีใบสรุปขอเบิกเงินสดย่อย (No Replenishment Reports)"}
                           </p>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            {hasDateFilter && hasAnyAccessibleReports
+                              ? "ลองเปลี่ยนช่วงวันที่หรือดูรายการทั้งหมดจากทุกช่วงเวลา"
+                              : 'กดปุ่ม "+ Create Replenishment Report" เพื่อรวบรวมบิลค่าใช้จ่ายรอบนี้ส่งให้ฝ่ายบัญชีตรวจสอบและอนุมัติ'}
+                          </p>
+                          {hasDateFilter && hasAnyAccessibleReports && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setDateFrom("");
+                                setDateTo("");
+                              }}
+                              className="mt-3 h-8 px-3 text-xs font-semibold border-indigo-200 text-indigo-700 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                            >
+                              ดูทุกช่วงเวลา (All dates)
+                            </Button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -4398,6 +4565,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               </div>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              {renderDateRangePicker("right")}
               <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200/70">
                 <button
                   type="button"
@@ -4783,35 +4951,6 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
       {/* ── TAB 1 (DEFAULT): TWO-COLUMN WALLETS SIDEBAR + TRANSACTIONS LEDGER ── */}
       {activeViewTab === "ledger" && (() => {
-        const now = new Date();
-        const todayStr = format(now, "yyyy-MM-dd");
-        const thisMonthStart = format(new Date(now.getFullYear(), now.getMonth(), 1), "yyyy-MM-dd");
-        const thisMonthEnd = format(new Date(now.getFullYear(), now.getMonth() + 1, 0), "yyyy-MM-dd");
-        const lastMonthStart = format(new Date(now.getFullYear(), now.getMonth() - 1, 1), "yyyy-MM-dd");
-        const lastMonthEnd = format(new Date(now.getFullYear(), now.getMonth(), 0), "yyyy-MM-dd");
-
-        const dateLabel = (() => {
-          if (!dateFrom && !dateTo) return "All dates";
-          if (dateFrom === todayStr && dateTo === todayStr) return "Today";
-          if (dateFrom && dateTo) {
-            const fromD = new Date(dateFrom + "T00:00:00");
-            const toD = new Date(dateTo + "T00:00:00");
-            if (
-              !Number.isNaN(fromD.getTime()) &&
-              !Number.isNaN(toD.getTime()) &&
-              fromD.getDate() === 1 &&
-              fromD.getMonth() === toD.getMonth() &&
-              fromD.getFullYear() === toD.getFullYear()
-            ) {
-              const lastDayOfMonth = new Date(fromD.getFullYear(), fromD.getMonth() + 1, 0).getDate();
-              if (toD.getDate() === lastDayOfMonth) {
-                return format(fromD, "MMMM yyyy");
-              }
-            }
-          }
-          return `${dateFrom || "..."} – ${dateTo || "..."}`;
-        })();
-
         const activeFilterCount =
           (typeFilter !== "ALL" ? 1 : 0) +
           (statusFilter !== "ALL" ? 1 : 0) +
@@ -5076,70 +5215,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 {/* Toolbar Controls: Month/Date Dropdown, Search, Filters, Export */}
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Date / Month Selector Popover */}
-                  <div className="relative" ref={dateMenuRef}>
-                    <button
-                      type="button"
-                      onClick={() => setDateMenuOpen((prev) => !prev)}
-                      className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Calendar size={14} className="text-slate-400" />
-                      <span>{dateLabel}</span>
-                      <ChevronDown size={13} className={`text-slate-400 transition-transform ${dateMenuOpen ? "rotate-180" : ""}`} />
-                    </button>
-
-                    {dateMenuOpen && (
-                      <div className="absolute right-0 sm:left-0 mt-1.5 w-64 rounded-2xl bg-white border border-slate-200 shadow-lg p-3 z-50 space-y-2.5">
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {[
-                            { label: "All dates", from: "", to: "" },
-                            { label: "Today", from: todayStr, to: todayStr },
-                            { label: "This month", from: thisMonthStart, to: thisMonthEnd },
-                            { label: "Last month", from: lastMonthStart, to: lastMonthEnd },
-                          ].map((preset) => {
-                            const active = dateFrom === preset.from && dateTo === preset.to;
-                            return (
-                              <button
-                                key={preset.label}
-                                type="button"
-                                onClick={() => {
-                                  setDateFrom(preset.from);
-                                  setDateTo(preset.to);
-                                  setDateMenuOpen(false);
-                                }}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold text-left transition-colors cursor-pointer ${
-                                  active
-                                    ? "bg-indigo-600 text-white"
-                                    : "bg-slate-50 hover:bg-indigo-50/50 text-slate-700"
-                                }`}
-                              >
-                                {preset.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="pt-2 border-t border-slate-100 space-y-1.5">
-                          <span className="text-[11px] font-semibold text-slate-400 block">Custom range</span>
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              type="date"
-                              value={dateFrom}
-                              onChange={(e) => setDateFrom(e.target.value)}
-                              className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
-                              title="From Date"
-                            />
-                            <span className="text-slate-400 text-xs">–</span>
-                            <Input
-                              type="date"
-                              value={dateTo}
-                              onChange={(e) => setDateTo(e.target.value)}
-                              className="h-8 text-[11px] font-mono rounded-lg border-slate-200 px-2"
-                              title="To Date"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  {renderDateRangePicker("left")}
 
                   {/* Search Input */}
                   <div className="relative w-full sm:w-44 xl:w-52">

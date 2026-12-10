@@ -727,7 +727,7 @@ export function JobCustomerChatPanel({
     : CHANNEL_META.whatsapp;
 
   return (
-    <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col h-full min-h-[420px] overflow-hidden">
+    <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col h-full min-h-0 md:min-h-[420px] overflow-hidden">
       {/* Header */}
       <div className="px-3 py-2.5 border-b border-slate-200/90 bg-slate-50/80 flex flex-col gap-2 shrink-0">
         <div className="flex items-center justify-between gap-1.5">

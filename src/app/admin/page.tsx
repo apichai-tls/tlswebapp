@@ -519,6 +519,13 @@ function AdminPageContent() {
     : null;
   const [showJobLogs, setShowJobLogs] = useState(false);
   const [modalLayoutCols, setModalLayoutCols] = useState<"5" | "4" | "2">("5");
+  const [mobileEditSection, setMobileEditSection] = useState<"info" | "map" | "items" | "pay" | "chat">("info");
+  const editJobScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (dialogOpen) {
+      setMobileEditSection("info");
+    }
+  }, [dialogOpen]);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [editingSubStatus, setEditingSubStatus] = useState<"billing" | "wash" | "dry" | "iron" | "ready" | null>(null);
   const [laundryTypes, setLaundryTypes] = useState<string[]>([]);
@@ -8033,7 +8040,7 @@ function AdminPageContent() {
                       <span className="sm:hidden">New Job</span>
                     </Button>
                   </motion.div>
-                  <DialogContent className={`w-full max-w-[98vw] ${modalLayoutCols === "5" ? "2xl:max-w-[98.5vw] xl:max-w-[98vw]" : "2xl:max-w-[1740px] xl:max-w-[97vw]"} p-0 overflow-hidden bg-slate-100/80 rounded-2xl border border-slate-200/90 shadow-2xl flex flex-col h-[95vh]`}>
+                  <DialogContent className={`w-screen max-w-none h-[100dvh] rounded-none border-0 sm:w-full sm:max-w-[98vw] ${modalLayoutCols === "5" ? "2xl:max-w-[98.5vw] xl:max-w-[98vw]" : "2xl:max-w-[1740px] xl:max-w-[97vw]"} p-0 overflow-hidden bg-slate-100/80 sm:rounded-2xl sm:border sm:border-slate-200/90 shadow-2xl flex flex-col sm:h-[95vh]`}>
                     {isVersionOutdated && (
                       <div className="sticky top-0 z-50 flex items-center justify-between gap-2 px-4 py-2 bg-amber-500 text-slate-950 text-xs font-bold shadow-md shrink-0">
                         <div className="flex items-center gap-2">
@@ -8049,9 +8056,9 @@ function AdminPageContent() {
                         </button>
                       </div>
                     )}
-                <DialogHeader className={`px-4 py-3 border-b shrink-0 flex flex-col lg:flex-row gap-3 items-start lg:items-center justify-between transition-colors ${isNonameBrandJob ? "bg-sky-100 border-sky-200/90" : "bg-white border-slate-200/90"}`}>
-                  <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
-                    <DialogTitle className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold text-slate-900 shrink-0">
+                <DialogHeader className={`px-3 py-2 sm:px-4 sm:py-3 border-b shrink-0 flex flex-col lg:flex-row gap-2 sm:gap-3 items-start lg:items-center justify-between transition-colors ${isNonameBrandJob ? "bg-sky-100 border-sky-200/90" : "bg-white border-slate-200/90"}`}>
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto pr-8 lg:pr-0">
+                    <DialogTitle className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold text-slate-900 min-w-0 sm:shrink-0">
                       <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 shadow-2xs ${isNonameBrandJob ? "bg-sky-200/80 border-sky-300 text-sky-700" : "bg-indigo-50 border-indigo-200/80 text-indigo-600"}`}>
                         <Package size={18} />
                       </div>
@@ -8159,7 +8166,7 @@ function AdminPageContent() {
                             : "2-Column layout active (เหมาะกับจอเล็ก)"
                         );
                       }}
-                      className="h-8 px-2.5 text-xs flex items-center gap-1.5 font-semibold rounded-xl border-slate-200/90 bg-slate-50/80 text-slate-700 hover:bg-slate-100 shadow-2xs cursor-pointer shrink-0"
+                      className="hidden md:inline-flex h-8 px-2.5 text-xs items-center gap-1.5 font-semibold rounded-xl border-slate-200/90 bg-slate-50/80 text-slate-700 hover:bg-slate-100 shadow-2xs cursor-pointer shrink-0"
                       title="Switch between 5-Column (with Customer Chat), 4-Column, and 2-Column view"
                     >
                       <Columns size={13} className="text-slate-500" />
@@ -8170,7 +8177,7 @@ function AdminPageContent() {
 
                     <div className="relative w-full sm:w-auto sm:min-w-[300px] z-50">
                       <div className="flex items-center gap-2">
-                        <div className="relative flex-1 min-w-[220px]">
+                        <div className="relative flex-1 min-w-0 sm:min-w-[220px]">
                           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                           <Input
                             id="customer-search"
@@ -8192,10 +8199,11 @@ function AdminPageContent() {
                         <Button 
                           type="button"
                           onClick={() => setCustomerDialogOpen(true)}
-                          className="h-8 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/90 shadow-2xs rounded-xl flex items-center gap-1.5 font-bold shrink-0 cursor-pointer"
+                          className="h-8 px-2.5 sm:px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/90 shadow-2xs rounded-xl flex items-center gap-1.5 font-bold shrink-0 cursor-pointer"
                         >
                           <UserPlus size={13} />
-                          <span className="text-xs">Add Customer</span>
+                          <span className="text-xs hidden sm:inline">Add Customer</span>
+                          <span className="text-xs sm:hidden">Add</span>
                         </Button>
                       </div>
                       
@@ -8361,9 +8369,9 @@ function AdminPageContent() {
                     </div>
                   </div>
                   
-                  <div className="w-full lg:w-auto flex justify-end pr-8 lg:pr-10">
+                  <div className="w-full lg:w-auto flex justify-start sm:justify-end pr-0 sm:pr-8 lg:pr-10 overflow-x-auto lg:overflow-visible hide-scrollbar">
                     {editingJobId && (
-                      <div className="flex flex-wrap gap-2 sm:gap-3 items-center justify-end">
+                      <div className="flex flex-nowrap sm:flex-wrap gap-1.5 sm:gap-3 items-center justify-start sm:justify-end min-w-max sm:min-w-0 pb-0.5 sm:pb-0">
                         <div className="flex items-center gap-1.5">
                           <span className="hidden sm:inline text-[10px] font-bold text-slate-400 uppercase tracking-wider">Type:</span>
                           <div className="flex bg-slate-100/90 p-0.5 rounded-xl border border-slate-200/80 gap-0.5">
@@ -8851,14 +8859,63 @@ function AdminPageContent() {
                   );
                 })()}
 
+                {/* Sticky Mobile Section Tabs (< 768px) */}
+                {!showJobLogs && (
+                  <div className="md:hidden shrink-0 bg-white border-b border-slate-200/90 px-2.5 py-1.5">
+                    <div className="grid grid-cols-5 gap-1">
+                      {[
+                        { id: "info" as const, label: "Info", icon: <User size={13} className="shrink-0" /> },
+                        { id: "map" as const, label: "Notes", icon: <MapPin size={13} className="shrink-0" /> },
+                        { id: "items" as const, label: "Items", icon: <Package size={13} className="shrink-0" /> },
+                        {
+                          id: "pay" as const,
+                          label: "Pay",
+                          icon: <Banknote size={13} className="shrink-0" />,
+                          badge: dialogCart.length > 0 ? dialogCart.length : null,
+                        },
+                        { id: "chat" as const, label: "Chat", icon: <MessageSquare size={13} className="shrink-0" /> },
+                      ].map((tab) => {
+                        const active = mobileEditSection === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                              setMobileEditSection(tab.id);
+                              editJobScrollContainerRef.current?.scrollTo({ top: 0 });
+                            }}
+                            className={`h-8 rounded-lg px-1 text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                              active
+                                ? "bg-indigo-600 text-white shadow-2xs"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                            }`}
+                          >
+                            {tab.icon}
+                            <span className="truncate">{tab.label}</span>
+                            {tab.badge ? (
+                              <span
+                                className={`px-1 rounded-full text-[9px] font-black leading-tight ${
+                                  active ? "bg-white/25 text-white" : "bg-indigo-100 text-indigo-700"
+                                }`}
+                              >
+                                {tab.badge}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Main Content Grid */}
-                <div className="flex-1 overflow-y-auto lg:overflow-hidden p-3.5 min-h-0 flex flex-col">
+                <div ref={editJobScrollContainerRef} className="flex-1 overflow-y-auto xl:overflow-hidden p-2.5 sm:p-3.5 min-h-0 flex flex-col">
                   {!showJobLogs ? (
-                    <div className={`grid grid-cols-1 ${modalLayoutCols === "2" ? "lg:grid-cols-2" : modalLayoutCols === "5" ? "md:grid-cols-2 xl:grid-cols-5" : "md:grid-cols-2 xl:grid-cols-4"} gap-3 h-auto ${modalLayoutCols === "2" ? "overflow-y-auto" : "xl:h-full overflow-y-auto xl:overflow-hidden"}`}>
+                    <div className={`grid grid-cols-1 ${modalLayoutCols === "2" ? "lg:grid-cols-2" : modalLayoutCols === "5" ? "md:grid-cols-2 xl:grid-cols-5" : "md:grid-cols-2 xl:grid-cols-4"} gap-3 h-auto ${modalLayoutCols === "2" ? "flex-1 min-h-0 xl:overflow-y-auto" : "xl:h-full xl:overflow-hidden"}`}>
                     
                     {/* COL 1: Customer Profile, Origin Branch & Scheduling */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0 h-full"
+                      className={`col-span-1 ${mobileEditSection === "info" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0 ${modalLayoutCols !== "2" ? "xl:h-full" : ""}`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.1, duration: 0.3 }}
@@ -9843,8 +9900,8 @@ function AdminPageContent() {
                                         className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
                                       />
                                     )}
-                                    <div className="grid grid-cols-12 gap-1.5">
-                                      <div className="col-span-8 flex items-center gap-1">
+                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                                      <div className="sm:col-span-8 flex items-center gap-1">
                                         <input
                                           type="url"
                                           placeholder="Tracking URL (https://...)"
@@ -9864,7 +9921,7 @@ function AdminPageContent() {
                                           </a>
                                         )}
                                       </div>
-                                      <div className="col-span-4 relative">
+                                      <div className="sm:col-span-4 relative">
                                         <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
                                         <input
                                           type="number"
@@ -10002,8 +10059,8 @@ function AdminPageContent() {
                                       className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
                                     />
                                   )}
-                                  <div className="grid grid-cols-12 gap-1.5">
-                                    <div className="col-span-8 flex items-center gap-1">
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                                    <div className="sm:col-span-8 flex items-center gap-1">
                                       <input
                                         type="url"
                                         placeholder="Tracking URL (https://...)"
@@ -10023,7 +10080,7 @@ function AdminPageContent() {
                                         </a>
                                       )}
                                     </div>
-                                    <div className="col-span-4 relative">
+                                    <div className="sm:col-span-4 relative">
                                       <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
                                       <input
                                         type="number"
@@ -10220,7 +10277,7 @@ function AdminPageContent() {
 
                     {/* COL 2: Route & Map + Admin Note Logs */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "map" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -10583,7 +10640,7 @@ function AdminPageContent() {
   <>
                     {/* COL 3: Job Photos & Service Catalog / Payment Overview */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 h-full min-h-0 overflow-y-auto custom-scrollbar pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "items" ? "flex" : "hidden md:flex"} flex-col gap-2.5 ${modalLayoutCols !== "2" ? "xl:h-full" : ""} min-h-0 xl:overflow-y-auto custom-scrollbar xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -11177,7 +11234,7 @@ function AdminPageContent() {
 
                     {/* COL 4: Order Items Cart & Financial Checkout */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "pay" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.2, duration: 0.3 }}
@@ -11274,7 +11331,7 @@ function AdminPageContent() {
                               </span>
                             </div>
                           )}
-                          <div id="order-items-list" className="overflow-y-auto space-y-1.5 pr-0.5 show-scrollbar max-h-[26vh] shrink-0">
+                          <div id="order-items-list" className="overflow-y-auto space-y-1.5 pr-0.5 show-scrollbar max-h-[40vh] xl:max-h-[26vh] shrink-0">
                             {!isPosEnabled ? (
                               <div className="flex-1 flex flex-col items-center justify-center p-4 h-full min-h-[200px]">
                                 <div className="w-full max-w-[240px] space-y-4 text-center">
@@ -11293,12 +11350,12 @@ function AdminPageContent() {
                               </div>
                             ) : dialogCart.length > 0 ? (
                               dialogCart.map((item, idx) => (
-                                <div key={`${item.id}_${idx}`} className="flex justify-between items-center bg-slate-800/70 hover:bg-slate-800 p-2 rounded-xl border border-slate-700/60 text-[11px] transition-all">
+                                <div key={`${item.id}_${idx}`} className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-1.5 bg-slate-800/70 hover:bg-slate-800 p-2 rounded-xl border border-slate-700/60 text-[11px] transition-all">
                                   <div className="flex-1 min-w-0 pr-1.5 flex flex-col">
                                     <span className="font-bold text-white whitespace-normal break-words leading-snug text-xs">{item.name}</span>
                                     <span className="text-[9px] text-slate-400 font-bold uppercase">{item.category}</span>
                                   </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
+                                  <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                                     <div className="flex items-center border border-slate-700 rounded-lg bg-slate-950 p-0.5">
                                       <button
                                         type="button"
@@ -12242,7 +12299,7 @@ function AdminPageContent() {
                           )}
 
                           {/* Consolidated Checkout Buttons */}
-                          <div className="flex gap-2 mt-1 pt-1.5 border-t border-slate-800 select-none">
+                          <div className="flex flex-wrap sm:flex-nowrap gap-2 mt-1 pt-1.5 border-t border-slate-800 select-none">
                             <Button 
                               type="button"
                               variant="outline"
@@ -12314,7 +12371,7 @@ function AdminPageContent() {
                                 setIsDraftPreview(true);
                                 setShowReceipt(true);
                               }}
-                              className="flex-1 h-9 rounded-xl text-xs font-bold border border-slate-700 bg-slate-800/90 text-slate-200 hover:bg-slate-750 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
+                              className="flex-1 min-w-[130px] sm:min-w-0 h-9 rounded-xl text-xs font-bold border border-slate-700 bg-slate-800/90 text-slate-200 hover:bg-slate-750 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
                               title={currentLanguage === "en" ? "Preview Proforma Receipt before recording sale" : "ดูตัวอย่างใบรับเงินชั่วคราวก่อนบันทึกการขาย"}
                             >
                               <Eye size={12} />
@@ -12340,7 +12397,7 @@ function AdminPageContent() {
                                 (paymentChannel === "Split Payment" && splitPayments.length < 2)
                               }
                               onClick={() => handleCreate(true)}
-                              className={`flex-[1.4] h-9 rounded-xl text-xs font-extrabold transition-all shadow-md border-none text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                              className={`flex-[1.4] min-w-[130px] sm:min-w-0 h-9 rounded-xl text-xs font-extrabold transition-all shadow-md border-none text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                                 isPaidJob || isCancelledJob || !(isAdmin || isBranchManager)
                                   ? 'bg-slate-700 text-slate-300'
                                   : isWalletInsufficient || (paymentChannel === "Deduct Member" && isCustomerWalletExpired) || isSplitAmountInvalid
@@ -12400,7 +12457,7 @@ function AdminPageContent() {
   <>
                     {/* COL 3: Logistics & Photos */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-1.5 bg-white p-2 rounded-xl border border-slate-200 shadow-sm overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "items" ? "flex" : "hidden md:flex"} flex-col gap-1.5 bg-white p-2 rounded-xl border border-slate-200 shadow-sm xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -12580,7 +12637,7 @@ function AdminPageContent() {
 
                     {/* COL 4: Fulfillment & Summary */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "pay" ? "flex" : "hidden md:flex"} flex-col gap-2 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.2, duration: 0.3 }}
@@ -12926,9 +12983,17 @@ function AdminPageContent() {
   </>
 )}
                     {/* COL 5: Customer Live Chat (WhatsApp / LINE OA / Social Inbox) */}
-                    {modalLayoutCols === "5" && (
+                    {(modalLayoutCols === "5" || mobileEditSection === "chat") && (
                       <motion.div
-                        className="col-span-1 flex flex-col min-w-0 h-full overflow-hidden"
+                        className={`col-span-1 ${
+                          modalLayoutCols === "5"
+                            ? mobileEditSection === "chat"
+                              ? "flex"
+                              : "hidden md:flex"
+                            : mobileEditSection === "chat"
+                              ? "flex md:hidden"
+                              : "hidden"
+                        } flex-col min-w-0 min-h-[320px] h-[calc(100dvh-275px)] md:h-[520px] xl:h-full xl:min-h-0 overflow-hidden`}
                         initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
                         transition={{ delay: 0.22, duration: 0.3 }}
@@ -12962,8 +13027,8 @@ function AdminPageContent() {
                 </div>
                 
                 {!showJobLogs && (
-                  <DialogFooter className="mx-0 mb-0 mt-0 px-5 py-3.5 border-t border-slate-200/90 bg-slate-50/60 shrink-0">
-                    <div className="flex flex-col w-full gap-2.5">
+                  <DialogFooter className="mx-0 mb-0 mt-0 px-3 py-2.5 sm:px-5 sm:py-3.5 border-t border-slate-200/90 bg-slate-50/60 shrink-0">
+                    <div className="flex flex-col w-full gap-2 sm:gap-2.5">
                       {saveError && !isSubmitting && (
                         <div className="w-full p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs animate-in fade-in">
                           <AlertCircle size={16} className="text-rose-600 mt-0.5 shrink-0" />
@@ -12982,16 +13047,16 @@ function AdminPageContent() {
                           </Button>
                         </div>
                       )}
-                      <div className="flex items-center justify-between gap-3 w-full flex-wrap">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 w-full">
                         {/* Left: Complete Handover, Rewash, Unlock Paid & Refund Action Buttons */}
-                        <div className="flex items-center gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto sm:overflow-visible flex-nowrap sm:flex-wrap w-full sm:w-auto pb-0.5 sm:pb-0 hide-scrollbar empty:hidden">
                           {editingJobId && activeJob && !isRewashOrNoChargeJob(activeJob) && (
                             <Button
                               type="button"
                               variant="outline"
                               size="sm"
                               onClick={() => handleStartRewashFromJob(activeJob)}
-                              className="h-9.5 px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-cyan-400 bg-cyan-50 text-cyan-800 hover:bg-cyan-100 hover:text-cyan-900"
+                              className="h-8 sm:h-9.5 px-3 sm:px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-cyan-400 bg-cyan-50 text-cyan-800 hover:bg-cyan-100 hover:text-cyan-900 shrink-0 whitespace-nowrap"
                               title="เปิดออเดอร์ใหม่สำหรับซักซ้ำ / เคลมฟรี (฿0 ไม่คิดค่าใช้จ่ายลูกค้า และไม่คิดค่าคอมไรเดอร์) โดยคัดลอกข้อมูลลูกค้าและรายการผ้าจากออเดอร์นี้"
                             >
                               <RotateCcw size={14} className="text-cyan-700" />
@@ -13004,7 +13069,7 @@ function AdminPageContent() {
                               variant="outline"
                               size="sm"
                               onClick={() => handleOpenSplitDelivery(activeJob)}
-                              className="h-9.5 px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-purple-400 bg-purple-50 text-purple-800 hover:bg-purple-100 hover:text-purple-900"
+                              className="h-8 sm:h-9.5 px-3 sm:px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-purple-400 bg-purple-50 text-purple-800 hover:bg-purple-100 hover:text-purple-900 shrink-0 whitespace-nowrap"
                               title="แยกส่งสินค้าบางชิ้นในรอบที่ 2 (เช่น เสื้อผ้าส่งวันนี้ รองเท้าส่งอีก 2-3 วันข้างหน้า) โดยเปิดออเดอร์จัดส่งรอบที่ 2 (฿0 Pre-paid) ให้อัตโนมัติ"
                             >
                               <Split size={14} className="text-purple-700" />
@@ -13018,7 +13083,7 @@ function AdminPageContent() {
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className={`h-9.5 px-4 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border ${
+                                className={`h-8 sm:h-9.5 px-3 sm:px-4 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border shrink-0 whitespace-nowrap ${
                                   isPaid
                                     ? "border-emerald-500 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"
                                     : "border-slate-300 bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -13049,7 +13114,7 @@ function AdminPageContent() {
                             );
                           })()}
                           {editingJobId && activeJob?.refundId && (
-                            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold border border-rose-200">
+                            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold border border-rose-200 shrink-0 whitespace-nowrap">
                               <span className="w-2 h-2 rounded-full bg-rose-500" />
                               <span>บิลนี้ผ่านการ Refund & Reissue แล้ว</span>
                             </div>
@@ -13057,17 +13122,17 @@ function AdminPageContent() {
                         </div>
 
                         {/* Right: Cancel and Save Changes */}
-                        <div className="flex items-center gap-2.5 ml-auto">
+                        <div className="flex items-center gap-2 sm:gap-2.5 w-full sm:w-auto sm:ml-auto">
                           <Button 
                             variant="outline" 
-                            className="px-5 h-9.5 rounded-xl font-bold border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer" 
+                            className="flex-1 sm:flex-none px-5 h-9.5 rounded-xl font-bold border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer" 
                             onClick={() => { setDialogOpen(false); resetDialogForm(); }} 
                             disabled={isSubmitting}
                           >
                             Cancel
                           </Button>
                           <Button 
-                            className="px-6 h-9.5 rounded-xl font-extrabold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer" 
+                            className="flex-1 sm:flex-none px-6 h-9.5 rounded-xl font-extrabold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer" 
                             onClick={() => handleCreate(false)}
                             disabled={isSubmitting || isDetailLoading || !customerName || (isPickup && !pickupLoc) || (isDelivery && !deliveryLoc)}
                           >
