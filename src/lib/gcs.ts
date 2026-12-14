@@ -141,6 +141,52 @@ export async function uploadBufferToGcs(
 }
 
 /**
+ * Directly download a GCS object as a Buffer when credentials are available.
+ * Returns null if urlOrPath does not belong to this GCS bucket, credentials are missing, or download fails.
+ */
+export async function downloadBufferFromGcs(urlOrPath: string): Promise<Buffer | null> {
+  try {
+    const trimmed = (urlOrPath || '').trim();
+    const prefix = `https://storage.googleapis.com/${bucketName}/`;
+    if (!trimmed.startsWith(prefix)) {
+      return null;
+    }
+
+    const canUseAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.K_SERVICE);
+    if (!hasExplicitGcsCredentials && !canUseAdc) {
+      return null;
+    }
+
+    const rawPath = trimmed.slice(prefix.length).split(/[?#]/)[0];
+    const gcsKey = decodeURIComponent(rawPath);
+    if (!gcsKey || gcsKey.includes('..')) {
+      return null;
+    }
+
+    const file = storage.bucket(bucketName).file(gcsKey);
+    let lastErr: any = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const [buf] = await file.download();
+        return buf;
+      } catch (dlErr: any) {
+        lastErr = dlErr;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+    }
+    if (lastErr) {
+      console.warn('[GCS Buffer Download] Failed:', lastErr?.message || lastErr);
+    }
+    return null;
+  } catch (err: any) {
+    console.warn('[GCS Buffer Download] Error:', err?.message || err);
+    return null;
+  }
+}
+
+/**
  * Generate a V4 signed URL for uploading a file to GCS
  * @param filePath The destination path in GCS
  * @param contentType The MIME type of the file to be uploaded

@@ -441,6 +441,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const [openWaWebOnSend, setOpenWaWebOnSend] = useState(false);
   const [sendingMsg, setSendingMsg] = useState(false);
   const sendingMsgRef = useRef(false);
+  const [retryingMsgId, setRetryingMsgId] = useState<string | null>(null);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
 
   // Auto-resize composer textarea so users can always see multi-line or long messages
@@ -1074,14 +1075,18 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 JSON.stringify(incomingMsg.attachments || null);
               if (
                 existing.status === incomingMsg.status &&
-                existing.externalError === incomingMsg.externalError &&
+                (existing.externalError || '') === (incomingMsg.externalError || '') &&
                 existing.text === incomingMsg.text &&
                 sameAttachments
               ) {
                 return prev;
               }
               const next = [...prev];
-              next[existingIdx] = { ...existing, ...incomingMsg };
+              next[existingIdx] = {
+                ...existing,
+                ...incomingMsg,
+                externalError: incomingMsg.externalError ?? undefined,
+              };
               return next;
             }
             if (incomingMsg.direction === 'inbound') {
@@ -2301,6 +2306,66 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     return { phone, custName, addr, room, isBooking };
   }, [activeConversation, activeMessages]);
 
+  const handleRetryFailedMessage = useCallback(
+    async (failedMsg: SocialMessage) => {
+      if (!activeConversation || sendingMsgRef.current || retryingMsgId) return;
+      const attachmentsToRetry = Array.isArray(failedMsg.attachments) ? failedMsg.attachments : [];
+      const syntheticTexts = new Set([
+        '📷 [Sent Photo / Attachment]',
+        '📷 [Sent a photo]',
+        '🎥 [Sent a video]',
+      ]);
+      const rawText = (failedMsg.text || '').trim();
+      const isSyntheticPlaceholder =
+        attachmentsToRetry.length > 0 &&
+        (syntheticTexts.has(rawText) || rawText.startsWith('📎 [Sent a file:'));
+      const textToRetry = isSyntheticPlaceholder ? '' : rawText;
+
+      if (!textToRetry && attachmentsToRetry.length === 0) return;
+
+      setRetryingMsgId(failedMsg.id);
+      try {
+        const res = await sendSocialMessageAction({
+          conversationId: activeConversation.id,
+          text: textToRetry,
+          attachments: attachmentsToRetry.length > 0 ? attachmentsToRetry : undefined,
+        });
+        if (!res.success) {
+          toast.error(res.error || 'ส่งซ้ำไม่สำเร็จ');
+          return;
+        }
+        if (res.message) {
+          const savedMsg = res.message as SocialMessage;
+          setMessages((prev) => {
+            const withoutDup = prev.filter((m) => m.id !== savedMsg.id);
+            return [...withoutDup, savedMsg];
+          });
+        }
+        if (res.conversation) {
+          const savedConv = res.conversation as SocialConversation;
+          setConversations((prev) => {
+            const filtered = prev.filter((c) => c.id !== savedConv.id);
+            return [savedConv, ...filtered];
+          });
+        }
+        if (res.message?.status === 'failed') {
+          toast.error(
+            `ส่งไม่สำเร็จ: ${res.message.externalError || 'กรุณาตรวจสอบการเชื่อมต่อแล้วลองส่งซ้ำ'}`
+          );
+        } else if (res.message?.externalError) {
+          toast.warning(`⚠️ ${res.message.externalError}`);
+        } else {
+          toast.success('ส่งข้อความซ้ำสำเร็จแล้ว');
+        }
+      } catch (err: any) {
+        toast.error(err?.message || 'ส่งซ้ำไม่สำเร็จ');
+      } finally {
+        setRetryingMsgId(null);
+      }
+    },
+    [activeConversation?.id, retryingMsgId]
+  );
+
     // Also memoize active chat message bubbles isolated from composerText keystrokes for 0ms typing!
   const memoizedMessageBubbles = useMemo(() => {
     if (!activeConversation || activeMessages.length === 0) return null;
@@ -2535,8 +2600,19 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 )}
 
                 {isOutbound && msg.status === 'failed' && (
-                  <div className="text-[11px] font-bold text-rose-600 pt-2">
-                    ⚠️ Failed to send email{msg.externalError ? `: ${msg.externalError}` : ''}
+                  <div className="flex items-center gap-2 pt-2 text-[11px] font-bold text-rose-600 flex-wrap">
+                    <span>
+                      ⚠️ Failed to send email{msg.externalError ? `: ${msg.externalError}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={sendingMsg || Boolean(retryingMsgId)}
+                      onClick={() => void handleRetryFailedMessage(msg)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 text-[10px] font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw size={10} className={retryingMsgId === msg.id ? 'animate-spin' : ''} />
+                      <span>ส่งซ้ำ</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -2797,15 +2873,29 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
             </div>
 
             {isOutbound && msg.status === 'failed' && (
-              <div className="flex items-center gap-1 mt-1 px-1 text-[10px] text-rose-600 font-bold">
-                ⚠️ Failed{msg.externalError ? `: ${msg.externalError}` : ''}
+              <div className="flex items-center gap-2 mt-1 px-1 text-[10px] text-rose-600 font-bold flex-wrap justify-end">
+                <span>⚠️ Failed{msg.externalError ? `: ${msg.externalError}` : ''}</span>
+                <button
+                  type="button"
+                  disabled={sendingMsg || Boolean(retryingMsgId)}
+                  onClick={() => void handleRetryFailedMessage(msg)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 text-[10px] font-extrabold cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw size={9} className={retryingMsgId === msg.id ? 'animate-spin' : ''} />
+                  <span>ส่งซ้ำ</span>
+                </button>
+              </div>
+            )}
+            {isOutbound && msg.status !== 'failed' && msg.externalError && (
+              <div className="flex items-center gap-1 mt-1 px-1 text-[10px] text-amber-600 font-bold">
+                ⏳ {msg.externalError}
               </div>
             )}
           </div>
         </React.Fragment>
       );
     });
-  }, [activeMessages, activeConversation?.id, activeConversation?.channel, activeConversation?.contactName, linkedCustomer?.name, fontScale, expandedEmailSigIds, config?.email?.emailAddress]);
+  }, [activeMessages, activeConversation?.id, activeConversation?.channel, activeConversation?.contactName, linkedCustomer?.name, fontScale, expandedEmailSigIds, config?.email?.emailAddress, sendingMsg, retryingMsgId, handleRetryFailedMessage]);
 
   // Pre-indexed O(1) Jobs lookup maps (eliminates linear scan over all jobs on every thread switch!)
   const jobsIndex = useMemo(() => {

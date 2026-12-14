@@ -581,15 +581,34 @@ export async function getCustomerJobChatThreadsAction(input: {
       return conv;
     });
 
-    // Auto-backfill customerId in DB if matched by phone/LINE and not yet linked
+    // Auto-backfill customerId in DB ONLY when matched reliably by LINE ID or phone (never name-only match)
     if (custId && rows.some((r) => !r.customerId)) {
-      const unlinkedIds = rows.filter((r) => !r.customerId).map((r) => r.id);
-      void prisma.socialConversation
-        .updateMany({
-          where: { id: { in: unlinkedIds }, customerId: null },
-          data: { customerId: custId },
+      const phoneKeyArr = Array.from(phoneCandidates);
+      const unlinkedIds = rows
+        .filter((r) => {
+          if (r.customerId) return false;
+          if (lineUid && r.externalContactId === lineUid) return true;
+          const rowPhone = r.contactPhone || '';
+          const rowExt = r.externalContactId || '';
+          const rowPhoneDigits = rowPhone.replace(/\D/g, '');
+          const rowExtDigits = rowExt.replace(/\D/g, '');
+          return phoneKeyArr.some(
+            (pk) =>
+              rowPhone.includes(pk) ||
+              rowExt.includes(pk) ||
+              (rowPhoneDigits.length >= 7 && rowPhoneDigits.includes(pk)) ||
+              (rowExtDigits.length >= 7 && rowExtDigits.includes(pk))
+          );
         })
-        .catch(() => {});
+        .map((r) => r.id);
+      if (unlinkedIds.length > 0) {
+        void prisma.socialConversation
+          .updateMany({
+            where: { id: { in: unlinkedIds }, customerId: null },
+            data: { customerId: custId },
+          })
+          .catch(() => {});
+      }
     }
 
     const preferred =

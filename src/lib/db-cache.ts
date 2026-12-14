@@ -410,6 +410,8 @@ const SAFE_UI_SETTING_EXACT_KEYS = new Set<string>([
   'service_item_images',
   'service_category_reference_images',
   'custom_checklist_garments',
+  'checklist_custom_garments',
+  'checklist_custom_brands',
   'enableItemCountQc',
 ]);
 

@@ -88,6 +88,7 @@ export async function dispatchOutboundSocialMessageInternal(
     }
 
     const nowIso = new Date().toISOString();
+    const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
     // Format text with reply quote if replying to a specific message
     const outboundTextWithQuote =
@@ -148,9 +149,15 @@ export async function dispatchOutboundSocialMessageInternal(
     // 1. Real LINE OA API Delivery (@thatlaundryshop & @050ehvzb)
     if (conv.channel === 'line') {
       deliveryMethod = 'line_api';
-      if (isValidLineTargetId(conv.externalContactId)) {
+      if (!isValidLineTargetId(conv.externalContactId)) {
+        status = 'failed';
+        externalError = 'Invalid LINE target ID';
+      } else {
         const lineSettings = await getStoredLineOaSettings(conv.brand);
-        if (lineSettings.channelAccessToken) {
+        if (!lineSettings.channelAccessToken) {
+          status = 'failed';
+          externalError = 'LINE OA Channel Access Token is not configured';
+        } else {
           const lineMsgs: LineMessageObject[] = [];
           const fallbackVideoLinks = resolvedVideoAttachments
             .filter((v) => !v.previewUrl)
@@ -191,6 +198,9 @@ export async function dispatchOutboundSocialMessageInternal(
               status = 'failed';
               externalError = pushRes.error;
             }
+          } else {
+            status = 'failed';
+            externalError = 'Could not resolve attachment URL for LINE delivery';
           }
         }
       }
@@ -224,6 +234,7 @@ export async function dispatchOutboundSocialMessageInternal(
           countryCode: cc,
           text: outboundTextWithQuote,
           attachments,
+          messageId,
         });
         if (qrRes.ok) {
           deliveryMethod = 'whatsapp_gateway_api';
@@ -319,10 +330,13 @@ export async function dispatchOutboundSocialMessageInternal(
           status = externalError ? 'failed' : 'delivered';
         }
       }
-      // Mode C: Live WhatsApp Web / Native App Bridge
+      // Mode C: Live WhatsApp Web / Native App Bridge (no live API delivered it automatically)
       else if (status !== 'delivered' && !hasQrLinked) {
         deliveryMethod = 'whatsapp_web_bridge';
-        status = externalError ? 'failed' : 'delivered';
+        status = 'failed';
+        externalError =
+          externalError ||
+          'WhatsApp QR และ Cloud API ไม่ได้เชื่อมต่อ (ยังไม่ได้ส่งถึงลูกค้า — กรุณาส่งผ่านปุ่ม WA)';
       }
     }
     // 3. Facebook Messenger & Instagram Direct Live Delivery via Meta Graph API
@@ -493,7 +507,7 @@ export async function dispatchOutboundSocialMessageInternal(
     }
 
     const newMsg: SocialMessage = {
-      id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: messageId,
       conversationId: conv.id,
       channel: conv.channel,
       direction: 'outbound',

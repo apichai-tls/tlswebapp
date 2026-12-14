@@ -6,7 +6,7 @@ import { Client as PgClient } from 'pg';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import { prisma } from '@/lib/prisma';
-import { uploadBufferToGcs } from '@/lib/gcs';
+import { uploadBufferToGcs, downloadBufferFromGcs } from '@/lib/gcs';
 import {
   isLiveMessagingDisabled,
   getLiveMessagingDisabledReason,
@@ -58,7 +58,7 @@ interface GlobalWhatsAppSingleton {
   relayPgClient: PgClient | null;
   relayKeepaliveTimer: ReturnType<typeof setInterval> | null;
   relayConnectingPromise: Promise<void> | null;
-  pendingRelayWaiters: Map<string, (res: { ok: boolean; error?: string }) => void>;
+  pendingRelayWaiters: Map<string, (res: WhatsAppQrSendResult) => void>;
   cachedLease: (SocketLeaseRecord & { checkedAtMs: number }) | null;
   cachedWaVersion: [number, number, number] | null;
   cachedWaVersionAtMs: number;
@@ -1917,7 +1917,11 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
             const waiter = s.pendingRelayWaiters.get(String(parsed.requestId));
             if (waiter) {
               s.pendingRelayWaiters.delete(String(parsed.requestId));
-              waiter({ ok: Boolean(parsed.ok), error: parsed.error || undefined });
+              waiter({
+                ok: Boolean(parsed.ok),
+                error: parsed.error || undefined,
+                ...(parsed.uncertain ? { uncertain: true } : {}),
+              });
             }
             return;
           }
@@ -1961,15 +1965,25 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
               update: { value: resJson },
               create: { key: resKey, value: resJson },
             });
+            const cleanupResTimer = setTimeout(() => {
+              void prisma.setting.deleteMany({ where: { key: resKey } }).catch(() => {});
+            }, 60_000);
+            (cleanupResTimer as any)?.unref?.();
+
             const ackPayload = JSON.stringify({
               kind: 'ack',
               requestId: reqId,
               ok: sendRes.ok,
               error: sendRes.error,
+              ...(sendRes.uncertain ? { uncertain: true } : {}),
             });
             await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${ackPayload})`.catch(
               () => {}
             );
+
+            if (sendParams?.messageId && !sendRes.uncertain) {
+              void reconcileLateWhatsAppQrRelayResult(String(sendParams.messageId), sendRes);
+            }
           }
         } catch (err) {
           console.warn('[WhatsApp QR Relay] Notification handler error:', err);
@@ -2026,15 +2040,84 @@ export interface WhatsAppQrSendResult {
   uncertain?: boolean;
 }
 
+async function reconcileLateWhatsAppQrRelayResult(
+  messageId: string,
+  sendRes: { ok: boolean; error?: string }
+): Promise<void> {
+  try {
+    const cleanId = (messageId || '').trim();
+    if (!cleanId) return;
+
+    const retryDelays = [0, 1500, 3500];
+    let row: any = null;
+    for (const delayMs of retryDelays) {
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      row = await prisma.socialMessage
+        .findUnique({ where: { id: cleanId } })
+        .catch(() => null);
+      if (row) break;
+    }
+
+    if (!row) return;
+    if (
+      row.deliveryMethod !== 'whatsapp_gateway_api' ||
+      row.status !== 'sent' ||
+      !row.externalError
+    ) {
+      return;
+    }
+
+    const updatedRow = await prisma.socialMessage.update({
+      where: { id: cleanId },
+      data: sendRes.ok
+        ? { status: 'delivered', externalError: null }
+        : {
+            status: 'failed',
+            externalError: sendRes.error || 'WhatsApp QR send failed',
+          },
+    });
+
+    const {
+      mapDbRowToMessage,
+      findSocialConversationById,
+      bumpSocialStoreVersion,
+    } = await import('@/lib/social-inbox-internal');
+    const updatedMsg = mapDbRowToMessage(updatedRow);
+    const conv = await findSocialConversationById(updatedMsg.conversationId).catch(() => null);
+    const version = await bumpSocialStoreVersion().catch(() => undefined);
+
+    try {
+      const { publishOrderEvent } = await import('@/lib/realtime-bus');
+      await publishOrderEvent({
+        type: 'social.updated',
+        jobId: `__SOCIAL_QR_RECONCILE_${updatedMsg.id}_${updatedMsg.status}`,
+        updatedAt: new Date(),
+        socialPayload: {
+          kind: 'message',
+          conversation: conv ?? undefined,
+          message: updatedMsg,
+          version,
+        },
+      });
+    } catch {}
+  } catch (err) {
+    console.warn('[WhatsApp QR Relay] Late reconciliation error:', err);
+  }
+}
+
 async function relayWhatsAppQrSendToActiveInstance(
   params: {
     phone: string;
     countryCode?: string;
     text?: string;
     attachments?: SocialMessageAttachment[];
+    messageId?: string;
   },
   targetInstanceId: string,
-  timeoutMs = 4500
+  timeoutMs = 4000,
+  hasAttachments = false
 ): Promise<WhatsAppQrSendResult> {
   const s = getSingleton();
   const requestId = crypto.randomUUID();
@@ -2088,7 +2171,8 @@ async function relayWhatsAppQrSendToActiveInstance(
     }
 
     // The holder already claimed the message and is sending it (e.g. large attachment upload).
-    const late = await waitForResult(15_000);
+    const lateWaitMs = hasAttachments ? 25_000 : 15_000;
+    const late = await waitForResult(lateWaitMs);
     if (late) return late;
     return {
       ok: false,
@@ -2151,12 +2235,32 @@ async function ensureWhatsAppQrReadyForSend(timeoutMs = 12000): Promise<boolean>
   return Boolean(s.state.status === 'connected' && s.sock);
 }
 
+async function sendBaileysMessageWithTimeout(
+  sock: any,
+  jid: string,
+  payload: any,
+  timeoutMs = 25_000
+): Promise<any> {
+  return await Promise.race([
+    sock.sendMessage(jid, payload),
+    new Promise((_, reject) => {
+      const t = setTimeout(() => {
+        const err = new Error(`WhatsApp QR sendMessage timed out after ${timeoutMs}ms`);
+        (err as any).isSendTimeout = true;
+        reject(err);
+      }, timeoutMs);
+      (t as any)?.unref?.();
+    }),
+  ]);
+}
+
 async function executeLocalWhatsAppQrSend(params: {
   phone: string;
   countryCode?: string;
   text?: string;
   attachments?: SocialMessageAttachment[];
-}): Promise<{ ok: boolean; error?: string }> {
+  messageId?: string;
+}): Promise<WhatsAppQrSendResult> {
   const s = getSingleton();
   if (!s.sock || s.state.status !== 'connected') {
     return { ok: false, error: 'WhatsApp QR session is not connected on this instance' };
@@ -2201,78 +2305,110 @@ async function executeLocalWhatsAppQrSend(params: {
         ];
         const found = candidates.find((p) => fs.existsSync(p));
         if (found) return fs.promises.readFile(found);
-      } else if (urlStr.startsWith('http://') || urlStr.startsWith('https://')) {
-        const res = await fetch(urlStr);
-        if (res.ok) return Buffer.from(await res.arrayBuffer());
+      } else {
+        if (urlStr.startsWith('https://storage.googleapis.com/')) {
+          const gcsBuf = await downloadBufferFromGcs(urlStr).catch(() => null);
+          if (gcsBuf) return gcsBuf;
+        }
+        if (urlStr.startsWith('http://') || urlStr.startsWith('https://')) {
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const res = await fetch(urlStr, {
+                signal: AbortSignal.timeout(15_000),
+              });
+              if (res.ok) {
+                return Buffer.from(await res.arrayBuffer());
+              }
+              if (res.status < 500) break;
+            } catch {
+              // retry once on transient network / timeout error
+            }
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          }
+        }
       }
       return null;
     };
 
     if (imageAtts.length > 0 || videoAtts.length > 0 || fileAtts.length > 0) {
+      // Pre-load all attachment buffers BEFORE sending any text so a failed download never sends partial text
+      const loadedImages: Array<{ att: SocialMessageAttachment; buf: Buffer }> = [];
+      for (const att of imageAtts) {
+        const buf = await loadAttachmentBuffer((att.url || '').trim());
+        if (buf) loadedImages.push({ att, buf });
+      }
+      const loadedVideos: Array<{ att: SocialMessageAttachment; buf: Buffer }> = [];
+      for (const att of videoAtts) {
+        const buf = await loadAttachmentBuffer((att.url || '').trim());
+        if (buf) loadedVideos.push({ att, buf });
+      }
+      const loadedFiles: Array<{ att: SocialMessageAttachment; buf: Buffer }> = [];
+      for (const att of fileAtts) {
+        const buf = await loadAttachmentBuffer((att.url || '').trim());
+        if (buf) loadedFiles.push({ att, buf });
+      }
+
+      if (loadedImages.length === 0 && loadedVideos.length === 0 && loadedFiles.length === 0) {
+        return {
+          ok: false,
+          error: 'Failed to download attachment image/file for WhatsApp QR',
+        };
+      }
+
       let captionSent = false;
       let sentMediaCount = 0;
-      for (let i = 0; i < imageAtts.length; i++) {
-        const att = imageAtts[i];
-        const imgBuffer = await loadAttachmentBuffer((att.url || '').trim());
-        if (imgBuffer) {
-          const caption = !captionSent && text ? text : undefined;
-          if (caption) captionSent = true;
-          const sent = await s.sock.sendMessage(jid, {
-            image: imgBuffer,
-            ...(caption ? { caption } : {}),
-          });
-          sentMediaCount++;
-          if (sent?.key?.id) {
-            s.sentMessageIds.add(String(sent.key.id));
-          }
+      for (const { buf } of loadedImages) {
+        const caption = !captionSent && text ? text : undefined;
+        if (caption) captionSent = true;
+        const sent = await sendBaileysMessageWithTimeout(s.sock, jid, {
+          image: buf,
+          ...(caption ? { caption } : {}),
+        });
+        sentMediaCount++;
+        if (sent?.key?.id) {
+          s.sentMessageIds.add(String(sent.key.id));
         }
       }
-      for (let i = 0; i < videoAtts.length; i++) {
-        const att = videoAtts[i];
-        const vidBuffer = await loadAttachmentBuffer((att.url || '').trim());
-        if (vidBuffer) {
-          const caption = !captionSent && text ? text : undefined;
-          if (caption) captionSent = true;
-          const sent = await s.sock.sendMessage(jid, {
-            video: vidBuffer,
-            mimetype: 'video/mp4',
-            ...(caption ? { caption } : {}),
-          });
-          sentMediaCount++;
-          if (sent?.key?.id) {
-            s.sentMessageIds.add(String(sent.key.id));
-          }
+      for (const { buf } of loadedVideos) {
+        const caption = !captionSent && text ? text : undefined;
+        if (caption) captionSent = true;
+        const sent = await sendBaileysMessageWithTimeout(s.sock, jid, {
+          video: buf,
+          mimetype: 'video/mp4',
+          ...(caption ? { caption } : {}),
+        });
+        sentMediaCount++;
+        if (sent?.key?.id) {
+          s.sentMessageIds.add(String(sent.key.id));
         }
       }
-      for (let i = 0; i < fileAtts.length; i++) {
-        const att = fileAtts[i];
-        const docBuffer = await loadAttachmentBuffer((att.url || '').trim());
-        if (docBuffer) {
-          const caption = !captionSent && text ? text : undefined;
-          if (caption) captionSent = true;
-          const fileName = att.name || 'document.pdf';
-          const lowerName = fileName.toLowerCase();
-          const mimetype = lowerName.endsWith('.pdf')
-            ? 'application/pdf'
-            : lowerName.endsWith('.xlsx')
-            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-            : lowerName.endsWith('.csv')
-            ? 'text/csv'
-            : 'application/octet-stream';
-          const sent = await s.sock.sendMessage(jid, {
-            document: docBuffer,
-            mimetype,
-            fileName,
-            ...(caption ? { caption } : {}),
-          });
-          sentMediaCount++;
-          if (sent?.key?.id) {
-            s.sentMessageIds.add(String(sent.key.id));
-          }
+      for (const { att, buf } of loadedFiles) {
+        const caption = !captionSent && text ? text : undefined;
+        if (caption) captionSent = true;
+        const fileName = att.name || 'document.pdf';
+        const lowerName = fileName.toLowerCase();
+        const mimetype = lowerName.endsWith('.pdf')
+          ? 'application/pdf'
+          : lowerName.endsWith('.xlsx')
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : lowerName.endsWith('.csv')
+          ? 'text/csv'
+          : 'application/octet-stream';
+        const sent = await sendBaileysMessageWithTimeout(s.sock, jid, {
+          document: buf,
+          mimetype,
+          fileName,
+          ...(caption ? { caption } : {}),
+        });
+        sentMediaCount++;
+        if (sent?.key?.id) {
+          s.sentMessageIds.add(String(sent.key.id));
         }
       }
       if (!captionSent && text) {
-        const sent = await s.sock.sendMessage(jid, { text });
+        const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
         if (sent?.key?.id) s.sentMessageIds.add(String(sent.key.id));
       }
       if (sentMediaCount === 0) {
@@ -2285,7 +2421,7 @@ async function executeLocalWhatsAppQrSend(params: {
     }
 
     if (text) {
-      const sent = await s.sock.sendMessage(jid, { text });
+      const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
       if (sent?.key?.id) {
         s.sentMessageIds.add(String(sent.key.id));
       }
@@ -2295,6 +2431,13 @@ async function executeLocalWhatsAppQrSend(params: {
     return { ok: false, error: 'Nothing to send' };
   } catch (err: any) {
     console.warn('[WhatsApp QR Bridge] Send error:', err);
+    if (err?.isSendTimeout) {
+      return {
+        ok: false,
+        uncertain: true,
+        error: 'ส่งผ่าน WhatsApp QR แล้ว แต่ยังไม่ได้รับผลยืนยัน (ไม่ส่งซ้ำทาง Cloud API เพื่อกันลูกค้าได้ข้อความซ้ำ)',
+      };
+    }
     return { ok: false, error: err?.message || 'WhatsApp direct send failed' };
   }
 }
@@ -2304,6 +2447,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
   countryCode?: string;
   text?: string;
   attachments?: SocialMessageAttachment[];
+  messageId?: string;
 }): Promise<WhatsAppQrSendResult> {
   if (isLiveMessagingDisabled()) {
     return { ok: false, error: getLiveMessagingDisabledReason('WhatsApp') };
@@ -2318,7 +2462,8 @@ export async function sendDirectWhatsAppQrMessage(params: {
   // 2. Multi-instance non-stealing path: relay via PG LISTEN/NOTIFY to whichever instance holds the live socket!
   const lease = await readSocketLeaseFromDb(2000);
   if (isAnotherInstanceActivelyHoldingLease(lease)) {
-    return relayWhatsAppQrSendToActiveInstance(params, lease!.instanceId, 3500);
+    const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
+    return relayWhatsAppQrSendToActiveInstance(params, lease!.instanceId, 4000, hasAttachments);
   }
 
   // 3. No active holder anywhere: reclaim socket locally and send

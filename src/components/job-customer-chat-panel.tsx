@@ -18,6 +18,9 @@ import {
   Sparkles,
   ExternalLink,
   X,
+  AlertCircle,
+  Clock,
+  RotateCcw,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -129,6 +132,7 @@ export function JobCustomerChatPanel({
   const [messages, setMessages] = useState<SocialMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [retryingMsgId, setRetryingMsgId] = useState<string | null>(null);
   const [isStartingWa, setIsStartingWa] = useState(false);
   const [composerText, setComposerText] = useState('');
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -170,6 +174,7 @@ export function JobCustomerChatPanel({
       : 'text-[13.5px] leading-snug';
 
   const activeConvIdRef = useRef<string | null>(null);
+  const sendingRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -217,7 +222,12 @@ export function JobCustomerChatPanel({
         if (res.success) {
           setConversations(res.conversations);
           setActiveConversationId(res.activeConversationId ?? null);
-          setMessages(res.messages);
+          setMessages((prev) => {
+            const inFlightTemp = prev.filter(
+              (m) => m.id.startsWith('temp_') && m.conversationId === res.activeConversationId
+            );
+            return inFlightTemp.length > 0 ? [...res.messages, ...inFlightTemp] : res.messages;
+          });
           // Do NOT auto-mark conversations as read on initial panel open;
           // staff must explicitly click a thread or send a reply so shop staff viewing Edit Job never clear Unread badges accidentally.
         }
@@ -273,7 +283,11 @@ export function JobCustomerChatPanel({
           const idx = prev.findIndex((m) => m.id === incomingMsg.id);
           if (idx >= 0) {
             const copy = [...prev];
-            copy[idx] = { ...copy[idx], ...incomingMsg };
+            copy[idx] = {
+              ...copy[idx],
+              ...incomingMsg,
+              externalError: incomingMsg.externalError ?? undefined,
+            };
             return copy;
           }
           return [...prev, incomingMsg].sort(
@@ -530,10 +544,11 @@ export function JobCustomerChatPanel({
   };
 
   const handleSend = async () => {
-    if (!activeConversation) return;
+    if (!activeConversation || sendingRef.current) return;
     const text = composerText.trim();
     if (!text && pendingAttachments.length === 0) return;
 
+    sendingRef.current = true;
     const attachmentsToSend = [...pendingAttachments];
     setComposerText('');
     setPendingAttachments([]);
@@ -579,9 +594,11 @@ export function JobCustomerChatPanel({
       }
 
       if (res.message) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === tempId ? (res.message as SocialMessage) : m))
-        );
+        const savedMsg = res.message as SocialMessage;
+        setMessages((prev) => {
+          const withoutTempAndDup = prev.filter((m) => m.id !== tempId && m.id !== savedMsg.id);
+          return [...withoutTempAndDup, savedMsg];
+        });
       }
       if (res.conversation) {
         setConversations((prev) =>
@@ -591,8 +608,12 @@ export function JobCustomerChatPanel({
         );
       }
 
-      if ((res as any).deliveryWarning) {
-        toast.warning((res as any).deliveryWarning);
+      if (res.message?.status === 'failed') {
+        toast.error(
+          `ส่งไม่สำเร็จ: ${res.message.externalError || 'กรุณาตรวจสอบการเชื่อมต่อแล้วลองส่งซ้ำ'}`
+        );
+      } else if (res.message?.externalError) {
+        toast.warning(`⚠️ ${res.message.externalError}`);
       }
     } catch (err: any) {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -600,7 +621,68 @@ export function JobCustomerChatPanel({
       setPendingAttachments(attachmentsToSend);
       toast.error(err?.message || 'Failed to send message');
     } finally {
+      sendingRef.current = false;
       setIsSending(false);
+    }
+  };
+
+  const handleRetryMessage = async (failedMsg: SocialMessage) => {
+    if (!activeConversation || isSending || retryingMsgId) return;
+    const attachmentsToRetry = Array.isArray(failedMsg.attachments) ? failedMsg.attachments : [];
+    const syntheticTexts = new Set([
+      '📷 [Sent Photo / Attachment]',
+      '📷 [Sent a photo]',
+      '🎥 [Sent a video]',
+    ]);
+    const rawText = (failedMsg.text || '').trim();
+    const isSyntheticPlaceholder =
+      attachmentsToRetry.length > 0 &&
+      (syntheticTexts.has(rawText) || rawText.startsWith('📎 [Sent a file:'));
+    const textToRetry = isSyntheticPlaceholder ? '' : rawText;
+
+    if (!textToRetry && attachmentsToRetry.length === 0) return;
+
+    setRetryingMsgId(failedMsg.id);
+    try {
+      const res = await sendSocialMessageAction({
+        conversationId: activeConversation.id,
+        text: textToRetry,
+        attachments: attachmentsToRetry.length > 0 ? attachmentsToRetry : undefined,
+      });
+      if (!res.success) {
+        toast.error(res.error || 'ส่งซ้ำไม่สำเร็จ');
+        return;
+      }
+      if (res.message) {
+        const sentMsg = res.message as SocialMessage;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === sentMsg.id)) {
+            return prev.map((m) => (m.id === sentMsg.id ? sentMsg : m));
+          }
+          return [...prev, sentMsg];
+        });
+        scrollToBottom('smooth');
+      }
+      if (res.conversation) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === activeConversation.id ? (res.conversation as SocialConversation) : c
+          )
+        );
+      }
+      if (res.message?.status === 'failed') {
+        toast.error(
+          `ส่งไม่สำเร็จ: ${res.message.externalError || 'กรุณาตรวจสอบการเชื่อมต่อแล้วลองส่งซ้ำ'}`
+        );
+      } else if (res.message?.externalError) {
+        toast.warning(`⚠️ ${res.message.externalError}`);
+      } else {
+        toast.success('ส่งข้อความซ้ำสำเร็จแล้ว');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'ส่งซ้ำไม่สำเร็จ');
+    } finally {
+      setRetryingMsgId(null);
     }
   };
 
@@ -900,6 +982,8 @@ export function JobCustomerChatPanel({
         ) : (
           messages.map((msg) => {
             const isOut = msg.direction === 'outbound';
+            const isFailed = isOut && msg.status === 'failed';
+            const isUncertain = isOut && msg.status === 'sent' && Boolean(msg.externalError);
             let timeLabel = '';
             try {
               timeLabel = format(new Date(msg.createdAt), 'dd/MM HH:mm');
@@ -912,9 +996,11 @@ export function JobCustomerChatPanel({
               >
                 <div
                   className={`max-w-[90%] rounded-2xl px-3 py-2 shadow-2xs ${
-                    isOut
-                      ? `${channelMeta.bubbleOutClass} rounded-br-xs`
-                      : 'bg-white border border-slate-200/90 text-slate-800 rounded-bl-xs'
+                    isFailed
+                      ? 'bg-rose-50 border border-rose-300 text-rose-950 rounded-br-xs'
+                      : isOut
+                        ? `${channelMeta.bubbleOutClass} rounded-br-xs`
+                        : 'bg-white border border-slate-200/90 text-slate-800 rounded-bl-xs'
                   }`}
                 >
                   {msg.attachments && msg.attachments.length > 0 && (
@@ -950,7 +1036,11 @@ export function JobCustomerChatPanel({
                             target="_blank"
                             rel="noreferrer"
                             className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold underline ${
-                              isOut ? 'bg-black/15 text-white' : 'bg-slate-100 text-indigo-700'
+                              isFailed
+                                ? 'bg-rose-100 text-rose-900'
+                                : isOut
+                                  ? 'bg-black/15 text-white'
+                                  : 'bg-slate-100 text-indigo-700'
                             }`}
                           >
                             <FileText size={12} className="shrink-0" />
@@ -972,7 +1062,7 @@ export function JobCustomerChatPanel({
 
                   <div
                     className={`flex items-center justify-end gap-1 mt-1 text-[11px] ${
-                      isOut ? 'text-white/85' : 'text-slate-400'
+                      isFailed ? 'text-rose-700' : isOut ? 'text-white/85' : 'text-slate-400'
                     }`}
                   >
                     {isOut && msg.senderName && (
@@ -983,10 +1073,14 @@ export function JobCustomerChatPanel({
                     <span>{timeLabel}</span>
                     {isOut && (
                       <span>
-                        {msg.status === 'read' ? (
+                        {msg.status === 'failed' ? (
+                          <AlertCircle size={13} className="text-rose-600 inline" />
+                        ) : msg.status === 'read' ? (
                           <CheckCheck size={13} className="text-sky-200 inline" />
                         ) : msg.status === 'delivered' ? (
                           <CheckCheck size={13} className="inline" />
+                        ) : isUncertain ? (
+                          <Clock size={13} className="text-amber-200 inline" />
                         ) : (
                           <Check size={13} className="inline" />
                         )}
@@ -994,6 +1088,34 @@ export function JobCustomerChatPanel({
                     )}
                   </div>
                 </div>
+
+                {isFailed ? (
+                  <div className="mt-1 px-1 flex items-center gap-2 text-[11px] text-rose-600 font-bold max-w-[90%] flex-wrap justify-end">
+                    <span className="break-words">
+                      ⚠️ ส่งไม่สำเร็จ{msg.externalError ? `: ${msg.externalError}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSending || Boolean(retryingMsgId)}
+                      onClick={() => void handleRetryMessage(msg)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 text-[10.5px] font-extrabold shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {retryingMsgId === msg.id ? (
+                        <Loader2 size={10} className="animate-spin" />
+                      ) : (
+                        <RotateCcw size={10} />
+                      )}
+                      <span>ส่งซ้ำ</span>
+                    </button>
+                  </div>
+                ) : (
+                  isOut &&
+                  msg.externalError && (
+                    <div className="mt-1 px-1 text-[11px] text-amber-700 font-semibold max-w-[90%] text-right break-words">
+                      ⏳ {msg.externalError}
+                    </div>
+                  )
+                )}
               </div>
             );
           })
