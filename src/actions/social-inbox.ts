@@ -34,6 +34,7 @@ import {
   getStoredLineOaSettings,
   getLineContactsFromDb,
   getLineContactsFromLiveDbOrSetting,
+  sendLineMessageSavingQuota,
 } from '@/lib/line-internal';
 import {
   markGmailEmailsAsReadBySender,
@@ -1721,15 +1722,16 @@ export async function createMultiChannelChatAction(input: {
       if (input.channel === 'line' && isValidLineTargetId(conversation.externalContactId)) {
         const lineSettings = await getStoredLineOaSettings(conversation.brand);
         if (lineSettings.channelAccessToken) {
-          const pushRes = await sendLinePushMessage(
-            lineSettings.channelAccessToken,
-            conversation.externalContactId,
-            [{ type: 'text', text: msgText }]
-          );
-          deliveryMethod = 'line_api';
+          const pushRes = await sendLineMessageSavingQuota({
+            channelAccessToken: lineSettings.channelAccessToken,
+            to: conversation.externalContactId,
+            messages: [{ type: 'text', text: msgText }],
+          });
+          deliveryMethod = pushRes.usedReplyApi ? 'line_reply_api' : 'line_api';
           if (pushRes.ok) {
             status = 'delivered';
           } else {
+            status = 'failed';
             externalError = pushRes.error;
           }
         }

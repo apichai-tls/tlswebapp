@@ -10,6 +10,7 @@ import {
   getLineBotInfo,
   getLineUserProfile,
   sendLinePushMessage,
+  sendLineReplyMessage,
   isValidLineGroupId,
   isValidLineRoomId,
   isValidLineTargetId,
@@ -180,6 +181,92 @@ let cachedEnrichedContactsAt = 0;
 export function invalidateLineContactsCache(): void {
   cachedEnrichedContacts = null;
   cachedEnrichedContactsAt = 0;
+}
+
+const LINE_REPLY_TOKEN_KEY_PREFIX = "TLS_LINE_REPLY_TOKEN:";
+const LINE_REPLY_TOKEN_TTL_MS = 19 * 60 * 1000;
+
+export async function saveLineReplyToken(
+  targetId: string,
+  replyToken?: string | null
+): Promise<void> {
+  const cleanTarget = String(targetId || "").trim();
+  const cleanToken = String(replyToken || "").trim();
+  if (!isValidLineTargetId(cleanTarget) || !cleanToken || /^(0+|f+)$/i.test(cleanToken)) {
+    return;
+  }
+  const now = Date.now();
+  const key = `${LINE_REPLY_TOKEN_KEY_PREFIX}${cleanTarget}`;
+  const value = JSON.stringify({
+    token: cleanToken,
+    receivedAtMs: now,
+    expiresAtMs: now + LINE_REPLY_TOKEN_TTL_MS,
+  });
+  await prisma.setting.upsert({
+    where: { key },
+    update: { value },
+    create: { key, value },
+  });
+}
+
+export async function claimLineReplyToken(targetId: string): Promise<string | null> {
+  const cleanTarget = String(targetId || "").trim();
+  if (!isValidLineTargetId(cleanTarget)) return null;
+
+  const key = `${LINE_REPLY_TOKEN_KEY_PREFIX}${cleanTarget}`;
+  const row = await prisma.setting.findUnique({ where: { key } }).catch(() => null);
+  if (!row?.value) return null;
+
+  let parsed: { token?: string; expiresAtMs?: number } | null = null;
+  try {
+    parsed = JSON.parse(row.value);
+  } catch {
+    parsed = null;
+  }
+
+  const token = String(parsed?.token || "").trim();
+  const expiresAtMs = Number(parsed?.expiresAtMs || 0);
+  if (!token || !expiresAtMs || Date.now() >= expiresAtMs) {
+    await prisma.setting.deleteMany({ where: { key } }).catch(() => {});
+    return null;
+  }
+
+  // Atomic single-use claim so concurrent requests never double-spend the same replyToken
+  const claimed = await prisma.setting
+    .deleteMany({ where: { key, value: row.value } })
+    .catch(() => ({ count: 0 }));
+
+  return claimed.count === 1 ? token : null;
+}
+
+export async function sendLineMessageSavingQuota(opts: {
+  channelAccessToken: string;
+  to: string;
+  messages: LineMessageObject[];
+}): Promise<{ ok: boolean; usedReplyApi: boolean; error?: string }> {
+  if (isLiveMessagingDisabled()) {
+    const res = await sendLinePushMessage(opts.channelAccessToken, opts.to, opts.messages);
+    return { ok: res.ok, usedReplyApi: false, error: res.error };
+  }
+
+  const replyToken = await claimLineReplyToken(opts.to).catch(() => null);
+  if (replyToken) {
+    const replyRes = await sendLineReplyMessage(
+      opts.channelAccessToken,
+      replyToken,
+      opts.messages
+    );
+    if (replyRes.ok) {
+      return { ok: true, usedReplyApi: true };
+    }
+    console.info(
+      "[LINE Quota Saver] Reply API failed, falling back to Push API:",
+      replyRes.error
+    );
+  }
+
+  const pushRes = await sendLinePushMessage(opts.channelAccessToken, opts.to, opts.messages);
+  return { ok: pushRes.ok, usedReplyApi: false, error: pushRes.error };
 }
 
 const globalForLineContactSchema = globalThis as unknown as {
@@ -1097,11 +1184,11 @@ export async function sendDeliveryProofViaLineInternal(params: {
       });
     }
 
-    const pushRes = await sendLinePushMessage(
-      settings.channelAccessToken,
-      lineUserId,
-      messages
-    );
+    const pushRes = await sendLineMessageSavingQuota({
+      channelAccessToken: settings.channelAccessToken,
+      to: lineUserId,
+      messages,
+    });
 
     if (!pushRes.ok) {
       return {
@@ -1143,6 +1230,7 @@ export async function sendDeliveryProofViaLineInternal(params: {
         details: JSON.stringify({
           lineUserId,
           photoCount: httpsPhotos.length,
+          usedReplyApi: pushRes.usedReplyApi,
           sentBy: params.actorName || "LINE OA Auto",
           sentAt: nowIso,
         }),

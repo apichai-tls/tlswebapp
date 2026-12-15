@@ -13,10 +13,12 @@ import {
 } from '@/lib/social-helpers';
 import {
   isValidLineTargetId,
-  sendLinePushMessage,
   LineMessageObject,
 } from '@/lib/line';
-import { getStoredLineOaSettings } from '@/lib/line-internal';
+import {
+  getStoredLineOaSettings,
+  sendLineMessageSavingQuota,
+} from '@/lib/line-internal';
 import { sendGmailReply } from '@/lib/gmail-inbox';
 import {
   isSafeExternalHttpUrl,
@@ -187,12 +189,13 @@ export async function dispatchOutboundSocialMessageInternal(
             });
           }
           if (lineMsgs.length > 0) {
-            const pushRes = await sendLinePushMessage(
-              lineSettings.channelAccessToken,
-              conv.externalContactId,
-              lineMsgs
-            );
+            const pushRes = await sendLineMessageSavingQuota({
+              channelAccessToken: lineSettings.channelAccessToken,
+              to: conv.externalContactId,
+              messages: lineMsgs,
+            });
             if (pushRes.ok) {
+              deliveryMethod = pushRes.usedReplyApi ? 'line_reply_api' : 'line_api';
               status = 'delivered';
             } else {
               status = 'failed';

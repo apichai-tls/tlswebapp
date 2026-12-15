@@ -2022,6 +2022,9 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                     <span className="text-[11px] text-slate-500 block leading-relaxed">
                       As soon as a rider uploads a delivery photo, the system automatically pushes the photo + delivery notification to the customer&apos;s LINE and marks the order as &ldquo;Photo Sent ✓&rdquo;.
                     </span>
+                    <span className="text-[11px] text-emerald-700 font-semibold block mt-1 leading-relaxed">
+                      💡 Quota Saver: Uses free Reply API automatically if the customer messaged within ~19 mins; disable this toggle if you want to strictly avoid LINE Push quota usage.
+                    </span>
                   </div>
                 </label>
               </div>

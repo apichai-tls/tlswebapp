@@ -243,3 +243,58 @@ export function getChannelColorClasses(channel: SocialChannel): {
       };
   }
 }
+
+export const LINE_REPLY_TOKEN_WINDOW_MS = 19 * 60 * 1000;
+
+export interface LineReplyQuotaStatus {
+  mode: 'free_reply' | 'paid_push';
+  remainingMinutes: number;
+  isGroup: boolean;
+}
+
+const FOLLOWER_ONLY_TEXTS = new Set([
+  'Connected via LINE Official Account (@thatlaundryshop)',
+  '[Followed LINE OA]',
+]);
+
+export function getLineReplyQuotaStatus(
+  conv:
+    | {
+        channel?: string;
+        externalContactId?: string;
+        lastMessageDirection?: string;
+        lastMessageAt?: string;
+        lastMessageText?: string;
+      }
+    | null
+    | undefined,
+  nowMs = Date.now()
+): LineReplyQuotaStatus | null {
+  if (!conv || conv.channel !== 'line') return null;
+
+  const isGroup = /^[CR][0-9a-f]{32}$/i.test(conv.externalContactId || '');
+  const isInbound = conv.lastMessageDirection === 'inbound';
+  const lastText = (conv.lastMessageText || '').trim();
+  const isFollowerPlaceholder = FOLLOWER_ONLY_TEXTS.has(lastText);
+
+  if (isInbound && !isFollowerPlaceholder && conv.lastMessageAt) {
+    const lastAtMs = new Date(conv.lastMessageAt).getTime();
+    if (!Number.isNaN(lastAtMs)) {
+      const elapsedMs = nowMs - lastAtMs;
+      if (elapsedMs >= -60_000 && elapsedMs < LINE_REPLY_TOKEN_WINDOW_MS) {
+        const remainingMs = Math.max(1, LINE_REPLY_TOKEN_WINDOW_MS - Math.max(0, elapsedMs));
+        return {
+          mode: 'free_reply',
+          remainingMinutes: Math.max(1, Math.ceil(remainingMs / 60_000)),
+          isGroup,
+        };
+      }
+    }
+  }
+
+  return {
+    mode: 'paid_push',
+    remainingMinutes: 0,
+    isGroup,
+  };
+}

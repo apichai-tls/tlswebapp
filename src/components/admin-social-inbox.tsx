@@ -98,6 +98,7 @@ import {
   normalizePhoneKey,
   getChannelColorClasses,
   isWhatsAppNonPhoneId,
+  getLineReplyQuotaStatus,
 } from '@/lib/social-helpers';
 import {
   getSocialInboxFastAction,
@@ -1272,6 +1273,19 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === selectedConvId) || null,
     [conversations, selectedConvId]
+  );
+
+  const [lineQuotaTickMs, setLineQuotaTickMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (activeConversation?.channel !== 'line') return;
+    setLineQuotaTickMs(Date.now());
+    const t = setInterval(() => setLineQuotaTickMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, [activeConversation?.id, activeConversation?.channel, activeConversation?.lastMessageAt]);
+
+  const lineQuotaStatus = useMemo(
+    () => getLineReplyQuotaStatus(activeConversation, lineQuotaTickMs),
+    [activeConversation, lineQuotaTickMs]
   );
 
   const activeMessages = useMemo(() => {
@@ -2820,11 +2834,18 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                           ? 'Read by customer'
                           : msg.deliveryMethod === 'whatsapp_cloud_api'
                           ? 'Delivered via Official WhatsApp Cloud API'
+                          : msg.deliveryMethod === 'line_reply_api'
+                          ? 'Delivered FREE via LINE Reply API (0 quota)'
                           : msg.deliveryMethod === 'line_api'
                           ? 'Delivered via Official LINE OA API'
                           : 'Delivered'
                       }
                     >
+                      {msg.deliveryMethod === 'line_reply_api' && (
+                        <span className="px-1 rounded bg-emerald-100 text-emerald-800 border border-emerald-300/80 text-[8.5px] font-black leading-tight mr-0.5">
+                          FREE
+                        </span>
+                      )}
                       <CheckCheck
                         size={12}
                         className={
@@ -5214,6 +5235,24 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                             Desktop/Mobile App
                           </button>
                         </div>
+                      )}
+
+                      {activeConversation.channel === 'line' && lineQuotaStatus && (
+                        lineQuotaStatus.mode === 'free_reply' ? (
+                          <div
+                            className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10.5px] font-bold shrink-0"
+                            title="ตอบกลับได้ฟรี (0 โควต้า LINE) ด้วย Reply Token ที่เพิ่งได้รับจากลูกค้า — แนบรูปและข้อความรวมส่งได้สูงสุด 5 ชิ้นในรอบเดียว"
+                          >
+                            <span>🟢 ตอบฟรี (~{lineQuotaStatus.remainingMinutes}น. • ส่งรวมได้ 5 ชิ้น)</span>
+                          </div>
+                        ) : (
+                          <div
+                            className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-bold shrink-0"
+                            title="Reply Token หมดอายุหรือส่งเป็นฝ่ายทักก่อน — ระบบจะส่งแบบ Push (เสียโควต้า LINE) แนะนำให้พิมพ์ข้อความและแนบรูปรวมส่งในครั้งเดียวเพื่อไม่เสียโควต้าซ้ำ"
+                          >
+                            <span>⚡ Push 1 โควต้า{lineQuotaStatus.isGroup ? '×สมาชิกกลุ่ม' : ''} • รวมรูปส่งทีเดียว</span>
+                          </div>
+                        )
                       )}
                     </div>
 

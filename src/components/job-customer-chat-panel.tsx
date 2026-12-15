@@ -28,7 +28,7 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { getClientAuthHeaders } from '@/lib/client-auth';
 import { compressRiderImage } from '@/lib/rider-image-upload';
-import { isWhatsAppNonPhoneId } from '@/lib/social-helpers';
+import { isWhatsAppNonPhoneId, getLineReplyQuotaStatus } from '@/lib/social-helpers';
 import {
   getCustomerJobChatThreadsAction,
   getConversationMessagesAction,
@@ -184,6 +184,16 @@ export function JobCustomerChatPanel({
 
   const activeConversation =
     conversations.find((c) => c.id === activeConversationId) || conversations[0] || null;
+
+  const [lineQuotaTickMs, setLineQuotaTickMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (activeConversation?.channel !== 'line') return;
+    setLineQuotaTickMs(Date.now());
+    const t = setInterval(() => setLineQuotaTickMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, [activeConversation?.id, activeConversation?.channel, activeConversation?.lastMessageAt]);
+
+  const lineQuotaStatus = getLineReplyQuotaStatus(activeConversation, lineQuotaTickMs);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     setTimeout(() => {
@@ -1071,6 +1081,14 @@ export function JobCustomerChatPanel({
                       </span>
                     )}
                     <span>{timeLabel}</span>
+                    {isOut && !isFailed && msg.deliveryMethod === 'line_reply_api' && (
+                      <span
+                        className="px-1 rounded bg-white/25 text-white text-[9px] font-black leading-tight"
+                        title="ส่งฟรี 0 โควต้า (LINE Reply API)"
+                      >
+                        FREE
+                      </span>
+                    )}
                     {isOut && (
                       <span>
                         {msg.status === 'failed' ? (
@@ -1323,6 +1341,23 @@ export function JobCustomerChatPanel({
                   )}
                   <span>Photo / File</span>
                 </Button>
+                {activeConversation.channel === 'line' && lineQuotaStatus && (
+                  lineQuotaStatus.mode === 'free_reply' ? (
+                    <span
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold shrink-0"
+                      title="ตอบกลับได้ฟรี (0 โควต้า LINE) ด้วย Reply Token จากข้อความล่าสุดของลูกค้า"
+                    >
+                      🟢 ตอบฟรี (~{lineQuotaStatus.remainingMinutes}น.)
+                    </span>
+                  ) : (
+                    <span
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold shrink-0"
+                      title="Reply Token หมดอายุ — ใช้ Push API (รวมรูปและข้อความส่งพร้อมกันในครั้งเดียวเพื่อประหยัดโควต้า)"
+                    >
+                      ⚡ Push (รวมรูปส่งทีเดียว)
+                    </span>
+                  )
+                )}
                 <span className="text-[10px] text-slate-400 truncate hidden xl:inline">
                   Enter to send • Shift+Enter new line
                 </span>

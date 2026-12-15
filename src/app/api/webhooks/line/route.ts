@@ -21,6 +21,7 @@ import {
   invalidateLineContactsCache,
   getLineContactsByUserIdsFromDb,
   upsertLineContactInDb,
+  saveLineReplyToken,
   TLS_CHANNEL_SECRET,
 } from "@/lib/line-internal";
 import { recordInboundSocialMessageInternal } from "@/lib/social-inbox-internal";
@@ -388,6 +389,10 @@ export async function POST(req: NextRequest) {
         const inboundAttachments = await extractLineInboundAttachments(event, targetGroupId);
         const rawBodyText = messageText || formatNonTextLineBody(true);
 
+        if (event?.replyToken) {
+          await saveLineReplyToken(targetGroupId, String(event.replyToken)).catch(() => {});
+        }
+
         await recordInboundSocialMessageInternal({
           channel: "line",
           externalContactId: targetGroupId,
@@ -521,6 +526,10 @@ export async function POST(req: NextRequest) {
       await upsertLineContactInDb(updatedRecord).catch((err) => {
         console.warn("[LINE Webhook] Failed to upsert LineContact row:", err);
       });
+
+      if (event?.replyToken) {
+        await saveLineReplyToken(userId, String(event.replyToken)).catch(() => {});
+      }
 
       if (messageText || event.type === "follow" || isSupportedLineMessageType) {
         const inboundAttachments = await extractLineInboundAttachments(event, userId);

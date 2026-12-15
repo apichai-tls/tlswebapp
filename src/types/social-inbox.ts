@@ -40,6 +40,7 @@ export interface SocialMessage {
   status: SocialMessageStatus;
   deliveryMethod?:
     | 'line_api'
+    | 'line_reply_api'
     | 'whatsapp_cloud_api'
     | 'whatsapp_gateway_api'
     | 'whatsapp_web_bridge'
