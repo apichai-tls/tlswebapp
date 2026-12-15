@@ -1737,8 +1737,10 @@ export const api = {
     const db = initDb();
     
     // Copy the exact logic from store.ts for creating a new job
-    const pDate = jobDetails.pickupScheduledAt || jobDetails.scheduledAt || new Date();
-    const dDate = jobDetails.deliveryScheduledAt || new Date(pDate.getTime() + 86400000); // +1 day default
+    const rawPDate = jobDetails.pickupScheduledAt || jobDetails.scheduledAt || new Date();
+    const pDate = rawPDate instanceof Date ? rawPDate : new Date(rawPDate);
+    const rawDDate = jobDetails.deliveryScheduledAt || new Date(pDate.getTime() + 86400000); // +1 day default
+    const dDate = rawDDate instanceof Date ? rawDDate : new Date(rawDDate);
     const pRider = jobDetails.pickupRiderId;
     const dRider = jobDetails.deliveryRiderId;
 
@@ -1819,14 +1821,72 @@ export const api = {
       }
     };
 
-    const savedJobInDb = await withActionTimeout(
-      dbActions.addJobAction({
-        ...newJob,
-        actorId: jobDetails.actorId,
-        actorName: jobDetails.actorName,
-      }),
-      25000
-    );
+    const effectiveClientRequestId =
+      typeof (jobDetails as any).clientRequestId === 'string' && (jobDetails as any).clientRequestId.trim()
+        ? (jobDetails as any).clientRequestId.trim()
+        : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `req-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+
+    const parsedClientUser = typeof window !== 'undefined' ? getClientAuthUser() : null;
+    const actionPayload: Record<string, any> = {
+      ...newJob,
+      clientRequestId: effectiveClientRequestId,
+      brand: (jobDetails as any).brand,
+      billNo: (jobDetails as any).billNo,
+      proofImageUrl: (jobDetails as any).proofImageUrl,
+      pickupProofImageUrl: (jobDetails as any).pickupProofImageUrl,
+      deliveryProofImageUrl: (jobDetails as any).deliveryProofImageUrl,
+      proformaNumber: (jobDetails as any).proformaNumber,
+      proformaReceiptNumber: (jobDetails as any).proformaReceiptNumber,
+      proformaRevision: (jobDetails as any).proformaRevision,
+      proformaCartHash: (jobDetails as any).proformaCartHash,
+      autoAssignProforma: (jobDetails as any).autoAssignProforma,
+      actorId: (jobDetails as any).actorId ?? parsedClientUser?.id,
+      actorName: (jobDetails as any).actorName ?? (parsedClientUser?.name || parsedClientUser?.email),
+      actorRole: (jobDetails as any).actorRole ?? parsedClientUser?.role,
+    };
+
+    const invokeAddJobWithFallback = async (payload: Record<string, any>) => {
+      try {
+        const actionRes = await withActionTimeout(
+          dbActions.addJobAction({ ...payload, __returnErrorObject: true }),
+          25000
+        );
+        // Server Action reached the server and returned either the created job or an intentional validation error.
+        return actionRes;
+      } catch (actionErr: any) {
+        if (typeof window === 'undefined') {
+          throw actionErr;
+        }
+        // Fallback to REST POST when Server Action transport fails (e.g. deployment skew / stale client build).
+        try {
+          const resp = await authFetch('/api/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => null);
+          if (data) return data;
+        } catch {}
+
+        return {
+          __actionError: true,
+          error: actionErr?.message || 'เกิดข้อผิดพลาดในการสร้างงานใหม่',
+        };
+      }
+    };
+
+    const savedJobInDb = await invokeAddJobWithFallback(actionPayload);
+    if (
+      (savedJobInDb as any)?.__actionError ||
+      (!(savedJobInDb as any)?.id && (savedJobInDb as any)?.error)
+    ) {
+      throw new Error((savedJobInDb as any).error || 'เกิดข้อผิดพลาดในการสร้างงานใหม่');
+    }
+    if (!savedJobInDb || !(savedJobInDb as any).id) {
+      throw new Error('ไม่ได้รับข้อมูลออเดอร์ที่สร้างจากเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง');
+    }
 
     const autoCust = (savedJobInDb as any)?.autoCreatedCustomer;
     if (autoCust && autoCust.id) {

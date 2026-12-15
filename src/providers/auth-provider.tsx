@@ -309,6 +309,15 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         const serverBuildTime = data?.buildTime;
         if (!serverBuildTime) return;
 
+        if (CURRENT_BUILD_TIME && CURRENT_BUILD_TIME !== 'dev-local' && serverBuildTime !== CURRENT_BUILD_TIME) {
+          (window as any).__tlsVersionOutdated = true;
+          window.dispatchEvent(
+            new CustomEvent('tls:version-outdated', {
+              detail: { clientBuildTime: CURRENT_BUILD_TIME, serverBuildTime },
+            })
+          );
+        }
+
         const savedBuildTime = localStorage.getItem('authBuildTime') || CURRENT_BUILD_TIME;
         if (savedBuildTime && serverBuildTime !== savedBuildTime) {
           if (localStorage.getItem('authRememberMe') === 'true') {

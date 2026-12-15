@@ -1868,6 +1868,24 @@ async function validateWinterBeddingPromoForJob(
 }
 
 export async function addJobAction(data: any) {
+  const returnErrorObject = Boolean(data && data.__returnErrorObject);
+  if (data && '__returnErrorObject' in data) {
+    delete data.__returnErrorObject;
+  }
+  try {
+    return await addJobActionInternal(data);
+  } catch (err: any) {
+    if (returnErrorObject) {
+      return {
+        __actionError: true,
+        error: err?.message || 'เกิดข้อผิดพลาดในการสร้างงานใหม่',
+      } as any;
+    }
+    throw err;
+  }
+}
+
+async function addJobActionInternal(data: any) {
   const authUser = await assertServerActionAuthorized({
     requireWrite: true,
     forbidRoles: ['rider'],
@@ -1891,6 +1909,12 @@ export async function addJobAction(data: any) {
       return existingCreation.promise;
     }
   }
+
+  const toValidDateOrUndefined = (v: any): Date | undefined => {
+    if (!v) return undefined;
+    const d = v instanceof Date ? v : new Date(v);
+    return isNaN(d.getTime()) ? undefined : d;
+  };
 
   const runCreate = async () => {
     const year = new Date().getFullYear().toString(); // 4-digit year, auto-changes each year
@@ -2018,7 +2042,7 @@ export async function addJobAction(data: any) {
             ...pfParsed.obj,
             notes: pfParsed.notes,
             ...(pfParsed.payments.length > 0 || Array.isArray(pfParsed.obj.payments) ? { payments: pfParsed.payments } : {}),
-            proformaIssuedAt: (data.createdAt ? new Date(data.createdAt) : new Date()).toISOString(),
+            proformaIssuedAt: (toValidDateOrUndefined(data.createdAt) || new Date()).toISOString(),
           });
         }
       }
@@ -2086,7 +2110,10 @@ export async function addJobAction(data: any) {
           ? data.dropoffLocation
           : fallbackLocation;
       const fallbackScheduledAt =
-        data.scheduledAt || data.pickupScheduledAt || data.deliveryScheduledAt || new Date();
+        toValidDateOrUndefined(data.scheduledAt) ||
+        toValidDateOrUndefined(data.pickupScheduledAt) ||
+        toValidDateOrUndefined(data.deliveryScheduledAt) ||
+        new Date();
 
       if (resolvedCreateAdminNotesJson) {
         try {
@@ -2315,10 +2342,12 @@ export async function addJobAction(data: any) {
           distance: Math.max(0, Number.isFinite(Number(data.distance ?? data.deliveryDistance ?? data.pickupDistance)) ? Number(data.distance ?? data.deliveryDistance ?? data.pickupDistance) : 0),
           fee: Math.max(0, Number.isFinite(Number(data.fee)) ? Number(data.fee) : 0),
           status: data.status || 'pending',
-          createdAt: data.createdAt,
+          createdAt: toValidDateOrUndefined(data.createdAt),
           scheduledAt: fallbackScheduledAt,
-          completedAt: data.completedAt,
+          completedAt: toValidDateOrUndefined(data.completedAt),
           proofImageUrl: data.proofImageUrl,
+          pickupProofImageUrl: data.pickupProofImageUrl ?? undefined,
+          deliveryProofImageUrl: data.deliveryProofImageUrl ?? undefined,
           riderId: data.riderId,
           bagImageUrl: data.bagImageUrl,
           billImageUrl: data.billImageUrl,
@@ -2339,10 +2368,10 @@ export async function addJobAction(data: any) {
           deliveryDistance: data.deliveryDistance !== undefined && data.deliveryDistance !== null ? Math.max(0, Number.isFinite(Number(data.deliveryDistance)) ? Number(data.deliveryDistance) : 0) : null,
           pickupCommission: isThirdPartyRiderId(data.pickupRiderId) ? 0 : (data.pickupCommission !== undefined && data.pickupCommission !== null ? Math.max(0, Number.isFinite(Number(data.pickupCommission)) ? Number(data.pickupCommission) : 0) : null),
           deliveryCommission: isThirdPartyRiderId(data.deliveryRiderId) ? 0 : (data.deliveryCommission !== undefined && data.deliveryCommission !== null ? Math.max(0, Number.isFinite(Number(data.deliveryCommission)) ? Number(data.deliveryCommission) : 0) : null),
-          pickupScheduledAt: data.pickupScheduledAt,
-          pickupScheduledEndAt: data.pickupScheduledEndAt,
-          deliveryScheduledAt: data.deliveryScheduledAt,
-          deliveryScheduledEndAt: data.deliveryScheduledEndAt,
+          pickupScheduledAt: toValidDateOrUndefined(data.pickupScheduledAt),
+          pickupScheduledEndAt: toValidDateOrUndefined(data.pickupScheduledEndAt),
+          deliveryScheduledAt: toValidDateOrUndefined(data.deliveryScheduledAt),
+          deliveryScheduledEndAt: toValidDateOrUndefined(data.deliveryScheduledEndAt),
           pickupRiderId: data.pickupRiderId,
           deliveryRiderId: data.deliveryRiderId,
           itemsJson: data.items ? JSON.stringify(data.items) : null,
@@ -2378,7 +2407,7 @@ export async function addJobAction(data: any) {
       }
 
       return jobRow;
-    });
+    }, { maxWait: 10000, timeout: 15000 });
 
     if ((createdJob.pickupRiderId || createdJob.deliveryRiderId) && (createdJob.isPaid || createdJob.isShopPaid)) {
       await syncRiderCommissionsForJob(createdJob.id, createdJob, true);

@@ -505,6 +505,15 @@ function AdminPageContent() {
     itemCount: number;
   } | null>(null);
   const [isVersionOutdated, setIsVersionOutdated] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if ((window as any).__tlsVersionOutdated) {
+      setIsVersionOutdated(true);
+    }
+    const onVersionOutdated = () => setIsVersionOutdated(true);
+    window.addEventListener("tls:version-outdated", onVersionOutdated);
+    return () => window.removeEventListener("tls:version-outdated", onVersionOutdated);
+  }, []);
   const [saveError, setSaveError] = useState<string | null>(null);
   const clientBuildTime = process.env.NEXT_PUBLIC_BUILD_TIME;
   const dialogOpenRef = useRef(dialogOpen);
@@ -7818,7 +7827,13 @@ function AdminPageContent() {
               </div>
               <button 
                 type="button"
-                onClick={() => { Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); }); }}
+                onClick={() => {
+                  if (typeof window !== "undefined" && localStorage.getItem("authRememberMe") === "true") {
+                    window.location.reload();
+                  } else {
+                    Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); });
+                  }
+                }}
                 className="bg-slate-900 text-white px-3 py-1 rounded text-xs font-bold hover:bg-slate-800 transition shrink-0 cursor-pointer"
               >
                 รีเฟรชเดี๋ยวนี้ (Refresh)
@@ -8049,7 +8064,13 @@ function AdminPageContent() {
                         </div>
                         <button 
                           type="button"
-                          onClick={() => { Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); }); }}
+                          onClick={() => {
+                            if (typeof window !== "undefined" && localStorage.getItem("authRememberMe") === "true") {
+                              window.location.reload();
+                            } else {
+                              Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); });
+                            }
+                          }}
                           className="bg-slate-900 text-white px-2.5 py-1 rounded text-[11px] font-bold hover:bg-slate-800 transition shrink-0 cursor-pointer"
                         >
                           รีเฟรชหน้าจอเดี๋ยวนี้ (Refresh)
