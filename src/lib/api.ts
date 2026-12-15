@@ -2646,15 +2646,33 @@ export const api = {
     return initDb().settings;
   },
 
+  hydrateSettingLocal(key: string, value: string): void {
+    const db = initDb();
+    db.settings = { ...db.settings, [key]: value };
+  },
+
   async updateSetting(key: string, value: string, options?: { baseValue?: string }): Promise<Record<string, string>> {
     const db = initDb();
-    const prevValue = options?.baseValue !== undefined ? options.baseValue : db.settings[key];
+    const hadKey = Object.prototype.hasOwnProperty.call(db.settings, key);
+    const snapshotVal = db.settings[key];
+    const prevValue = options?.baseValue !== undefined ? options.baseValue : snapshotVal;
     db.settings = { ...db.settings, [key]: value };
-    const res = await dbActions.updateSettingAction(key, value, prevValue !== undefined ? { baseValue: prevValue } : undefined);
-    if (res && typeof res.value === "string") {
-      db.settings = { ...db.settings, [key]: res.value };
+    try {
+      const res = await dbActions.updateSettingAction(key, value, prevValue !== undefined ? { baseValue: prevValue } : undefined);
+      if (res && typeof res.value === "string") {
+        db.settings = { ...db.settings, [key]: res.value };
+      }
+      return db.settings;
+    } catch (err) {
+      if (hadKey) {
+        db.settings = { ...db.settings, [key]: snapshotVal };
+      } else {
+        const next = { ...db.settings };
+        delete next[key];
+        db.settings = next;
+      }
+      throw err;
     }
-    return db.settings;
   },
 
   async updateSettingsBatch(entries: Record<string, string>): Promise<Record<string, string>> {

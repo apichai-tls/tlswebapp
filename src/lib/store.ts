@@ -1009,8 +1009,15 @@ export const settingsStore = {
   getSnapshot(): Record<string, string> {
     return api.sync.getSettings();
   },
-  async updateSetting(key: string, value: string) {
-    await api.updateSetting(key, value);
+  async updateSetting(key: string, value: string, options?: { baseValue?: string }) {
+    try {
+      await api.updateSetting(key, value, options);
+    } finally {
+      emitSettingsChange();
+    }
+  },
+  hydrateSettingLocal(key: string, value: string) {
+    api.hydrateSettingLocal(key, value);
     emitSettingsChange();
   },
   async updateSettingsBatch(entries: Record<string, string>) {

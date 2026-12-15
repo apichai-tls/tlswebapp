@@ -14007,6 +14007,7 @@ function AdminPageContent() {
                 jobs={jobs}
                 shops={shopLocations}
                 actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
+                defaultBranchId={user?.branchId}
                 onOpenOrderDialog={stableHandleEditFullJob}
               />
             ) : (

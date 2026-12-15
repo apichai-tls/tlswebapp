@@ -130,7 +130,17 @@ export function filterPayloadForUser(payload: any, user: ServerAuthUser): any {
       customers: filteredCustomers,
       riders: filteredRiders,
       openShifts: filteredOpenShifts,
-      settings: safeSettings,
+      settings: (() => {
+        const filteredJobIds = new Set(filteredJobs.map((j: any) => String(j.id)));
+        const scoped: Record<string, string> = {};
+        for (const [k, v] of Object.entries(safeSettings)) {
+          if (k.startsWith('job_checklist:') && !filteredJobIds.has(k.slice('job_checklist:'.length))) {
+            continue;
+          }
+          scoped[k] = v;
+        }
+        return scoped;
+      })(),
     };
     if ('cashierShifts' in payload) {
       result.cashierShifts = filteredCashierShifts;
@@ -142,10 +152,18 @@ export function filterPayloadForUser(payload: any, user: ServerAuthUser): any {
   const filteredOpenShifts = canAccessShifts(user)
     ? (payload.openShifts || []).filter((s: any) => canAccessShifts(user, s.branchId))
     : [];
+  const fullJobIds = new Set((payload.jobs || []).map((j: any) => String(j.id)));
+  const scopedFullSettings: Record<string, string> = {};
+  for (const [k, v] of Object.entries(safeSettings)) {
+    if (k.startsWith('job_checklist:') && !fullJobIds.has(k.slice('job_checklist:'.length))) {
+      continue;
+    }
+    scopedFullSettings[k] = v;
+  }
   const result: any = {
     ...payload,
     openShifts: filteredOpenShifts,
-    settings: safeSettings,
+    settings: scopedFullSettings,
   };
   if ('cashierShifts' in payload) {
     result.cashierShifts = canAccessShifts(user)
@@ -455,11 +473,14 @@ export async function GET(request?: NextRequest) {
         };
       });
 
+      const loadedJobIds = new Set<string>(jobs.map((j: any) => String(j.id)));
       const settings: Record<string, string> = {};
       settingsRaw.forEach((s: any) => {
-        if (isSafeUiPollSettingKey(s.key)) {
-          settings[s.key] = s.value;
+        if (!isSafeUiPollSettingKey(s.key)) return;
+        if (s.key.startsWith('job_checklist:') && !loadedJobIds.has(s.key.slice('job_checklist:'.length))) {
+          return;
         }
+        settings[s.key] = s.value;
       });
 
       const formattedCustomers = customers.map((c: any) => sanitizeCustomerRecord(c));

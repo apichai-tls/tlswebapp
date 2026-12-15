@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useState, useEffect, useMemo, useSyncExternalStore } from "react";
+import React, { Suspense, useState, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { ProtectedRoute } from "@/components/protected-route";
 import { useJobs } from "@/lib/use-jobs";
@@ -11,6 +11,7 @@ import { FitScreenToggle } from "@/components/fit-screen-toggle";
 import {
   LaundryChecklistWorkspace,
   parseJobChecklist,
+  resolveEffectiveChecklistStage,
   getStageMeta,
   detectJobRequiresIroning,
   useChecklistStaffDirectory,
@@ -120,7 +121,23 @@ export function ItemCheckDepartmentStation({
   const [selectedStageTab, setSelectedStageTab] = useState<
     "all" | "recheck" | "checker" | "washing" | "ironing" | "packing" | "ready"
   >(() => (deptMeta ? deptMeta.defaultTab : "all"));
-  const [branchFilter, setBranchFilter] = useState<string>("all");
+  const [branchFilter, setBranchFilter] = useState<string>(() =>
+    user?.branchId && user.branchId !== "all" ? user.branchId : "all"
+  );
+  const hasManualBranchRef = useRef(false);
+  const workspaceFlushRef = useRef<(() => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    if (
+      !hasManualBranchRef.current &&
+      user?.branchId &&
+      user.branchId !== "all" &&
+      shops.some((s) => s.id === user.branchId)
+    ) {
+      setBranchFilter(user.branchId);
+    }
+  }, [user?.branchId, shops]);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [startingJobId, setStartingJobId] = useState<string | null>(null);
@@ -153,15 +170,7 @@ export function ItemCheckDepartmentStation({
       })
       .map((job) => {
         const checklist = parseJobChecklist(job, settings);
-        const effectiveStage: ChecklistStage =
-          checklist?.stage ||
-          (job.subStatus === "ready"
-            ? "ready_for_delivery"
-            : job.subStatus === "iron"
-            ? "ironing"
-            : job.subStatus === "wash"
-            ? "washing"
-            : "checking");
+        const effectiveStage: ChecklistStage = resolveEffectiveChecklistStage(job, checklist);
         return { job, checklist, effectiveStage };
       });
   }, [jobs, settings]);
@@ -411,7 +420,10 @@ export function ItemCheckDepartmentStation({
           job={selectedJob}
           actorName={activeOperator.name}
           isStandalonePage={true}
-          onBackToQueue={() => handleSelectJob(null)}
+          flushRef={workspaceFlushRef}
+          onBackToQueue={() => {
+            void workspaceFlushRef.current?.().finally(() => handleSelectJob(null));
+          }}
         />
       ) : (
         <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
@@ -517,7 +529,10 @@ export function ItemCheckDepartmentStation({
 
               <select
                 value={branchFilter}
-                onChange={(e) => setBranchFilter(e.target.value)}
+                onChange={(e) => {
+                  hasManualBranchRef.current = true;
+                  setBranchFilter(e.target.value);
+                }}
                 className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700"
               >
                 <option value="all">All Branches</option>

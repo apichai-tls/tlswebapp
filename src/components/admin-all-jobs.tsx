@@ -544,7 +544,11 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const riders = useRiders();
   const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
   const realtimeState = useSyncExternalStore(realtimeStore.subscribe, realtimeStore.getSnapshot, realtimeStore.getSnapshot);
-  const [quickChecklistJob, setQuickChecklistJob] = useState<Job | null>(null);
+  const [quickChecklistJobId, setQuickChecklistJobId] = useState<string | null>(null);
+  const quickChecklistJob = useMemo(
+    () => (quickChecklistJobId ? jobs.find((j) => j.id === quickChecklistJobId) || null : null),
+    [jobs, quickChecklistJobId]
+  );
   const [viewMode, setViewMode] = useState<"list" | "kanban" | "topup">("kanban");
   const [pendingBeamTopUpCount, setPendingBeamTopUpCount] = useState<number>(0);
   // Screen Layout Fit & Zoom scaling for different device screens
@@ -3621,7 +3625,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setQuickChecklistJob(job);
+                                    setQuickChecklistJobId(job.id);
                                   }}
                                   title={`${sMeta.label} (${sMeta.labelTh}) • ${pcs} pcs${activeStaff ? ` • Managed by: ${activeStaff}` : ""} — Click to open Item Checklist`}
                                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-black border cursor-pointer transition-transform hover:scale-105 ${sMeta.badgeClass}`}
@@ -4751,7 +4755,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        setQuickChecklistJob(job);
+                                        setQuickChecklistJobId(job.id);
                                       }}
                                       title={`${sMeta.label} (${sMeta.labelTh}) • ${pcs} pcs${activeStaff ? ` • Managed by: ${activeStaff}` : ""} — Click to open Item Checklist`}
                                       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9.5px] font-black border cursor-pointer transition-transform hover:scale-105 ${sMeta.badgeClass}`}
@@ -6392,9 +6396,10 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       <LaundryChecklistDialog
         open={Boolean(quickChecklistJob)}
         onOpenChange={(v) => {
-          if (!v) setQuickChecklistJob(null);
+          if (!v) setQuickChecklistJobId(null);
         }}
         job={quickChecklistJob}
+        actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
       />
     </div>
   );

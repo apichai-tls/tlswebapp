@@ -5598,6 +5598,43 @@ function isAdminOnlySettingKey(key: string): boolean {
   return false;
 }
 
+function sanitizeChecklistBlobUrls(obj: any): any {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (!Array.isArray(obj.items)) return obj;
+  return {
+    ...obj,
+    items: obj.items.map((it: any) => {
+      if (!it || typeof it !== 'object') return it;
+      const cleanPhotos = Array.isArray(it.photos)
+        ? it.photos.filter((u: unknown) => typeof u === 'string' && !u.startsWith('blob:'))
+        : it.photos;
+      const cleanPieceDetails = Array.isArray(it.pieceDetails)
+        ? it.pieceDetails.map((p: any) =>
+            p && typeof p === 'object' && Array.isArray(p.photos)
+              ? { ...p, photos: p.photos.filter((u: unknown) => typeof u === 'string' && !u.startsWith('blob:')) }
+              : p
+          )
+        : it.pieceDetails;
+      return {
+        ...it,
+        ...(cleanPhotos !== undefined ? { photos: cleanPhotos } : {}),
+        ...(cleanPieceDetails !== undefined ? { pieceDetails: cleanPieceDetails } : {}),
+      };
+    }),
+  };
+}
+
+export async function getJobChecklistSettingAction(jobId: string): Promise<string | null> {
+  await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+  const trimmedId = String(jobId || '').trim();
+  if (!trimmedId) return null;
+  const row = await prisma.setting.findUnique({
+    where: { key: `job_checklist:${trimmedId}` },
+    select: { value: true },
+  });
+  return row?.value ?? null;
+}
+
 export async function updateSettingAction(key: string, value: string, options?: { baseValue?: string }) {
   const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
   if (isBlockedInternalSettingKey(key)) {
@@ -5621,16 +5658,104 @@ export async function updateSettingAction(key: string, value: string, options?: 
     ? await prisma.setting.findUnique({ where: { key }, select: { value: true } })
     : null;
 
+  const isJobChecklistKey = key.startsWith('job_checklist:');
+  let checklistAuditMeta: {
+    jobId: string;
+    prevStage: string | null;
+    nextStage: string | null;
+    totalPieces: number;
+    latestAction: string | null;
+  } | null = null;
+
   const result = await withSettingUpdateLock(key, async () => {
     return prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`setting:${key}`}))`;
       let finalValue = value;
-      if (options?.baseValue !== undefined) {
+
+      if (isJobChecklistKey) {
+        const existing = await tx.setting.findUnique({ where: { key } });
+        let existingObj: any = null;
+        let incomingObj: any = null;
+        let baseObj: any = null;
+        try { existingObj = existing?.value ? JSON.parse(existing.value) : null; } catch {}
+        try { incomingObj = value ? JSON.parse(value) : null; } catch {}
+        try { baseObj = options?.baseValue ? JSON.parse(options.baseValue) : null; } catch {}
+
+        if (incomingObj && typeof incomingObj === 'object') {
+          incomingObj = sanitizeChecklistBlobUrls(incomingObj);
+
+          // Guard: prevent accidental empty wipe of an already-counted active department checklist
+          if (
+            existingObj &&
+            Array.isArray(existingObj.items) &&
+            existingObj.items.length > 0 &&
+            Array.isArray(incomingObj.items) &&
+            incomingObj.items.length === 0 &&
+            incomingObj.stage !== 'checking' &&
+            incomingObj.stage !== 'recheck_required'
+          ) {
+            incomingObj.items = existingObj.items;
+          }
+
+          // OCC: check if another staff member modified this checklist concurrently
+          if (
+            options?.baseValue !== undefined &&
+            existingObj?.updatedAt &&
+            existingObj.updatedAt !== baseObj?.updatedAt
+          ) {
+            if (existingObj.stage !== incomingObj.stage) {
+              const actor = existingObj.history?.[0]?.actorName || 'another staff member';
+              throw new Error(
+                `CONFLICT: Checklist was already updated to "${existingObj.stage}" by ${actor}. Please refresh.`
+              );
+            }
+
+            // Same stage concurrent edit: 3-way merge garment lines & deduplicate history
+            const mergedItemsJson = mergeIdKeyedJsonArray(
+              JSON.stringify(Array.isArray(baseObj?.items) ? baseObj.items : []),
+              JSON.stringify(Array.isArray(existingObj.items) ? existingObj.items : []),
+              JSON.stringify(Array.isArray(incomingObj.items) ? incomingObj.items : [])
+            );
+            try {
+              const mergedItems = JSON.parse(mergedItemsJson);
+              if (Array.isArray(mergedItems)) {
+                incomingObj.items = mergedItems;
+              }
+            } catch {}
+
+            const histMap = new Map<string, any>();
+            for (const h of [
+              ...(Array.isArray(incomingObj.history) ? incomingObj.history : []),
+              ...(Array.isArray(existingObj.history) ? existingObj.history : []),
+            ]) {
+              if (h && h.id && !histMap.has(String(h.id))) {
+                histMap.set(String(h.id), h);
+              }
+            }
+            incomingObj.history = Array.from(histMap.values()).sort((a, b) =>
+              String(b?.timestamp || '').localeCompare(String(a?.timestamp || ''))
+            );
+          }
+
+          finalValue = JSON.stringify(incomingObj);
+          const totalPieces = Array.isArray(incomingObj.items)
+            ? incomingObj.items.reduce((s: number, it: any) => s + (Number(it?.checkerQty) || 0), 0)
+            : 0;
+          checklistAuditMeta = {
+            jobId: key.slice('job_checklist:'.length),
+            prevStage: existingObj?.stage || null,
+            nextStage: incomingObj.stage || null,
+            totalPieces,
+            latestAction: incomingObj.history?.[0]?.action || null,
+          };
+        }
+      } else if (options?.baseValue !== undefined) {
         const existing = await tx.setting.findUnique({ where: { key } });
         if (existing?.value) {
           finalValue = mergeIdKeyedJsonArray(options.baseValue, existing.value, value);
         }
       }
+
       return tx.setting.upsert({
         where: { key },
         update: { value: finalValue },
@@ -5640,6 +5765,38 @@ export async function updateSettingAction(key: string, value: string, options?: 
   });
 
   patchSettingsInCache({ [key]: result.value });
+
+  if (
+    isJobChecklistKey &&
+    checklistAuditMeta &&
+    (checklistAuditMeta as any).nextStage &&
+    (checklistAuditMeta as any).prevStage !== (checklistAuditMeta as any).nextStage
+  ) {
+    const meta = checklistAuditMeta as {
+      jobId: string;
+      prevStage: string | null;
+      nextStage: string | null;
+      totalPieces: number;
+      latestAction: string | null;
+    };
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: 'job',
+          entityId: meta.jobId,
+          action: 'checklist_stage',
+          userId: authUser.id,
+          userName: authUser.name || authUser.email,
+          details: JSON.stringify({
+            fromStage: meta.prevStage,
+            toStage: meta.nextStage,
+            totalPieces: meta.totalPieces,
+            latestAction: meta.latestAction,
+          }),
+        },
+      })
+      .catch(() => {});
+  }
 
   if (isCommissionKey) {
     const rate = parseFloat(value);
