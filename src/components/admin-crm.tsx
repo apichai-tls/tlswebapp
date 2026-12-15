@@ -308,6 +308,12 @@ export const AdminCRM = memo(function AdminCRM({
     }
   };
 
+  const isTopUpRejected = (tx: any) =>
+    ["REJECTED", "VOID", "CANCELLED"].includes(String(tx?.status || "").toUpperCase());
+
+  const cleanRejectReason = (reason: unknown) =>
+    String(reason || "").replace(/\s*\[Task:\s*[^\]]+\]\s*/gi, "").trim();
+
   const handleExportTopupHistoryCsv = () => {
     if (filteredTopUpTxs.length === 0) {
       toast.error("ไม่มีรายการเติมเงินให้ส่งออก");
@@ -315,11 +321,15 @@ export const AdminCRM = memo(function AdminCRM({
     }
 
     let csvContent = "data:text/csv;charset=utf-8,\uFEFF";
-    csvContent += "Receipt No,Date & Time,Customer Name,Member ID,Phone,Branch,Package,Paid Amount (THB),Bonus Amount (THB),Total Credit (THB),Payment Channel,Created By\n";
+    csvContent += "Receipt No,Date & Time,Status,Customer Name,Member ID,Phone,Branch,Package,Paid Amount (THB),Bonus Amount (THB),Total Credit (THB),Payment Channel,Created By,Reject Reason\n";
 
     filteredTopUpTxs.forEach((tx) => {
       let meta: any = {};
       try { meta = JSON.parse(tx.description || "{}"); } catch {}
+      const rejected = isTopUpRejected(tx);
+      const statusLabel = rejected
+        ? String(tx.status || "REJECTED").toUpperCase()
+        : String(tx.status || "COMPLETED").toUpperCase();
       const dateStr = tx.createdAt ? format(new Date(tx.createdAt), "yyyy-MM-dd HH:mm:ss") : "";
       const receiptNo = tx.id || "";
       const custName = tx.Customer?.name || "";
@@ -334,13 +344,14 @@ export const AdminCRM = memo(function AdminCRM({
         branchName = shop ? getCleanBranchName(shop.name) : branchId;
       }
       const packageName = meta.packageName || "Member Top-Up";
-      const paid = tx.amount || 0;
-      const bonus = meta.bonusAmount || 0;
-      const totalCredit = meta.totalCredit || (Number(tx.amount || 0) + Number(bonus || 0));
+      const paid = rejected ? 0 : (tx.amount || 0);
+      const bonus = rejected ? 0 : (meta.bonusAmount || 0);
+      const totalCredit = rejected ? 0 : (meta.totalCredit || (Number(tx.amount || 0) + Number(meta.bonusAmount || 0)));
       const channel = meta.paymentChannel || "Transfer";
       const createdBy = meta.createdBy || "";
+      const rejectReason = rejected ? cleanRejectReason(tx.rejectReason) : "";
 
-      csvContent += `"${receiptNo}","${dateStr}","${custName.replace(/"/g, '""')}","${memberId}","${phone}","${branchName.replace(/"/g, '""')}","${packageName.replace(/"/g, '""')}",${paid},${bonus},${totalCredit},"${channel}","${createdBy.replace(/"/g, '""')}"\n`;
+      csvContent += `"${receiptNo}","${dateStr}","${statusLabel}","${custName.replace(/"/g, '""')}","${memberId}","${phone}","${branchName.replace(/"/g, '""')}","${packageName.replace(/"/g, '""')}",${paid},${bonus},${totalCredit},"${channel}","${createdBy.replace(/"/g, '""')}","${rejectReason.replace(/"/g, '""')}"\n`;
     });
 
     const encodedUri = encodeURI(csvContent);
@@ -524,7 +535,7 @@ export const AdminCRM = memo(function AdminCRM({
 
   const fetchTopUps = () => {
     setIsLoadingTopUps(true);
-    getTopUpTransactionsAction()
+    getTopUpTransactionsAction({ includeRejected: true })
       .then(txs => setAllTopUpTxs(txs || []))
       .catch(e => console.error("Failed to load top-up transactions:", e))
       .finally(() => setIsLoadingTopUps(false));
@@ -1164,11 +1175,18 @@ export const AdminCRM = memo(function AdminCRM({
 
   // Top-Up History Summary Metrics
   const topUpSummary = useMemo(() => {
+    let count = 0;
+    let rejectedCount = 0;
     let totalPaid = 0;
     let totalBonus = 0;
     let totalCredit = 0;
 
     for (const tx of filteredTopUpTxs) {
+      if (isTopUpRejected(tx)) {
+        rejectedCount++;
+        continue;
+      }
+      count++;
       totalPaid += Number(tx.amount || 0);
       let meta: any = {};
       try { meta = JSON.parse(tx.description || "{}"); } catch {}
@@ -1179,7 +1197,8 @@ export const AdminCRM = memo(function AdminCRM({
     }
 
     return {
-      count: filteredTopUpTxs.length,
+      count,
+      rejectedCount,
       totalPaid,
       totalBonus,
       totalCredit,
@@ -1950,7 +1969,7 @@ export const AdminCRM = memo(function AdminCRM({
               <Receipt size={13} className={activeTab === "topup_history" ? "text-white" : "text-emerald-600"} />
               <span>Top-up History</span>
               <span className={`text-[10px] font-black px-1.5 py-0.1 rounded-full ${activeTab === "topup_history" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-600"}`}>
-                {allTopUpTxs.length}
+                {allTopUpTxs.filter((tx) => !isTopUpRejected(tx)).length}
               </span>
             </button>
 
@@ -2770,11 +2789,16 @@ export const AdminCRM = memo(function AdminCRM({
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
                     <Receipt size={12} className="text-slate-500" /> รายการทั้งหมด
                   </span>
-                  <div className="flex items-baseline gap-1 mt-1">
+                  <div className="flex items-baseline gap-1 mt-1 flex-wrap">
                     <span className="text-base sm:text-lg font-black text-slate-800">
                       {topUpSummary.count.toLocaleString()}
                     </span>
                     <span className="text-[11px] font-bold text-slate-400">รายการ</span>
+                    {topUpSummary.rejectedCount > 0 && (
+                      <span className="text-[10px] font-bold text-rose-600">
+                        (ไม่รวม {topUpSummary.rejectedCount} ใบที่ Reject)
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -2855,6 +2879,8 @@ export const AdminCRM = memo(function AdminCRM({
                     paginatedTopUpTxs.map((tx, index) => {
                       let meta: any = {};
                       try { meta = JSON.parse(tx.description || "{}"); } catch {}
+                      const rejected = isTopUpRejected(tx);
+                      const rejectReasonText = cleanRejectReason(tx.rejectReason);
                       const customerName = tx.Customer?.name || "Customer";
                       const customerPhone = tx.Customer?.phone || "-";
                       const slipUrl = meta.slipImageUrl || meta.receiptData?.slipImageUrl || null;
@@ -2874,15 +2900,43 @@ export const AdminCRM = memo(function AdminCRM({
                           animate={{ opacity: 1, x: 0 }}
                           exit={{ opacity: 0, scale: 0.95 }}
                           transition={{ delay: index * 0.02 }}
-                          className="border-b border-slate-100 hover:bg-emerald-50/20 transition-colors"
+                          className={
+                            rejected
+                              ? "border-b border-rose-100 bg-rose-50/40 hover:bg-rose-50/70 transition-colors"
+                              : "border-b border-slate-100 hover:bg-emerald-50/20 transition-colors"
+                          }
                         >
                           <TableCell className="pl-6 py-4 text-xs font-bold text-slate-600 whitespace-nowrap">
                             {format(new Date(tx.createdAt), 'dd/MM/yyyy HH:mm')}
                           </TableCell>
                           <TableCell className="py-4">
-                            <Badge variant="outline" className="font-mono font-bold text-emerald-700 bg-emerald-50 border-emerald-200 text-xs">
-                              {tx.id}
-                            </Badge>
+                            <div className="flex flex-col gap-1 items-start">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <Badge
+                                  variant="outline"
+                                  className={
+                                    rejected
+                                      ? "font-mono font-bold text-rose-700 bg-rose-50 border-rose-200 text-xs line-through"
+                                      : "font-mono font-bold text-emerald-700 bg-emerald-50 border-emerald-200 text-xs"
+                                  }
+                                >
+                                  {tx.id}
+                                </Badge>
+                                {rejected && (
+                                  <Badge className="bg-rose-600 hover:bg-rose-600 text-white border-none text-[9px] font-extrabold px-1.5 py-0 h-4 uppercase tracking-wide">
+                                    {String(tx.status || "REJECTED").toUpperCase()}
+                                  </Badge>
+                                )}
+                              </div>
+                              {rejected && (rejectReasonText || tx.rejectedBy) && (
+                                <span
+                                  className="text-[10px] font-medium text-rose-600 max-w-[200px] truncate"
+                                  title={[rejectReasonText ? `เหตุผล: ${rejectReasonText}` : "", tx.rejectedBy ? `โดย: ${tx.rejectedBy}` : ""].filter(Boolean).join(" • ")}
+                                >
+                                  {rejectReasonText ? `เหตุผล: ${rejectReasonText}` : `โดย ${tx.rejectedBy}`}
+                                </span>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell className="py-4">
                             <div className="flex flex-col">
@@ -2915,19 +2969,25 @@ export const AdminCRM = memo(function AdminCRM({
                               )}
                             </div>
                           </TableCell>
-                          <TableCell className="py-4 text-right font-bold text-slate-800 text-xs">
+                          <TableCell className={`py-4 text-right font-bold text-xs ${rejected ? "text-rose-400 line-through" : "text-slate-800"}`}>
                             ฿{tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                           </TableCell>
                           <TableCell className="py-4 text-right text-xs">
                             {(meta.bonusAmount || 0) > 0 ? (
-                              <Badge className="bg-emerald-100 text-emerald-800 border-none font-bold text-[10px]">
+                              <Badge
+                                className={
+                                  rejected
+                                    ? "bg-rose-100 text-rose-500 border-none font-bold text-[10px] line-through"
+                                    : "bg-emerald-100 text-emerald-800 border-none font-bold text-[10px]"
+                                }
+                              >
                                 + ฿{meta.bonusAmount.toLocaleString()}
                               </Badge>
                             ) : (
                               <span className="text-slate-400 text-xs">-</span>
                             )}
                           </TableCell>
-                          <TableCell className="py-4 text-right font-black text-emerald-600 text-sm">
+                          <TableCell className={`py-4 text-right font-black text-sm ${rejected ? "text-rose-400 line-through" : "text-emerald-600"}`}>
                             ฿{(meta.totalCredit || tx.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                           </TableCell>
                           <TableCell className="py-4 text-center">
@@ -2979,7 +3039,11 @@ export const AdminCRM = memo(function AdminCRM({
                               type="button"
                               size="sm"
                               variant="outline"
-                              className="h-8 px-3 text-xs font-bold text-emerald-700 border-emerald-200 hover:bg-emerald-50 gap-1.5 rounded-xl shadow-sm cursor-pointer"
+                              className={
+                                rejected
+                                  ? "h-8 px-3 text-xs font-bold text-rose-600 border-rose-200 hover:bg-rose-50 gap-1.5 rounded-xl shadow-sm cursor-pointer"
+                                  : "h-8 px-3 text-xs font-bold text-emerald-700 border-emerald-200 hover:bg-emerald-50 gap-1.5 rounded-xl shadow-sm cursor-pointer"
+                              }
                               onClick={() => {
                                 if (meta.receiptData) {
                                   setPreviewReceipt(meta.receiptData);
@@ -2988,7 +3052,7 @@ export const AdminCRM = memo(function AdminCRM({
                                     id: tx.id,
                                     receiptNumber: tx.id,
                                     isDraft: false,
-                                    status: "completed",
+                                    status: rejected ? "cancelled" : "completed",
                                     createdAt: new Date(tx.createdAt),
                                     customerName,
                                     customerPhone,
@@ -3002,7 +3066,7 @@ export const AdminCRM = memo(function AdminCRM({
                                     vatType: "none",
                                     vatRate: 0,
                                     paymentChannel: meta.paymentChannel || "Transfer",
-                                    isPaid: true,
+                                    isPaid: !rejected,
                                     proformaId: undefined,
                                     adminNotesJson: null,
                                     deliveryScheduledAt: null,

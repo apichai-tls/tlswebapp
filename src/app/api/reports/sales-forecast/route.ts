@@ -120,6 +120,7 @@ export async function GET(request: NextRequest) {
       prisma.transaction.findMany({
         where: {
           type: "TOPUP",
+          status: { notIn: ["REJECTED", "VOID", "CANCELLED", "rejected", "void", "cancelled"] },
           createdAt: {
             gte: trainStart,
             lte: trainEnd,

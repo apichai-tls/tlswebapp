@@ -463,6 +463,7 @@ export async function GET(request: NextRequest) {
       prisma.transaction.findMany({
         where: {
           type: "TOPUP",
+          status: { notIn: ["REJECTED", "VOID", "CANCELLED", "rejected", "void", "cancelled"] },
           createdAt: { gte: startDate, lte: endDate },
         },
         select: {
@@ -521,6 +522,7 @@ export async function GET(request: NextRequest) {
         prisma.transaction.findMany({
           where: {
             type: "TOPUP",
+            status: { notIn: ["REJECTED", "VOID", "CANCELLED", "rejected", "void", "cancelled"] },
             memberId: { in: idsArr },
             createdAt: { lt: startDate },
           },

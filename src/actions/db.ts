@@ -6993,10 +6993,13 @@ export async function getTopUpTransactionsAction(
     startDate?: string;
     endDate?: string;
     branchId?: string;
+    includeRejected?: boolean;
   }
 ) {
   const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
   let requestedCustomerId: string | undefined;
+  const includeRejected =
+    typeof filterOrCustomerId === 'object' && Boolean(filterOrCustomerId?.includeRejected);
   if (typeof filterOrCustomerId === 'string') {
     requestedCustomerId = filterOrCustomerId;
   } else if (filterOrCustomerId && typeof filterOrCustomerId === 'object') {
@@ -7061,9 +7064,47 @@ export async function getTopUpTransactionsAction(
       orderBy: { createdAt: 'desc' },
     });
 
-    const mapped = list
-      .filter(t => canAccessCustomerRecords(authUser, t.Customer?.branchId))
-      .map(t => {
+    const isRejectedStatus = (status: unknown) =>
+      ['REJECTED', 'VOID', 'CANCELLED'].includes(String(status || '').toUpperCase());
+
+    const accessible = list.filter(
+      (t) =>
+        canAccessCustomerRecords(authUser, t.Customer?.branchId) &&
+        (includeRejected || !isRejectedStatus(t.status))
+    );
+
+    const rejectInfoMap = new Map<
+      string,
+      { rejectReason: string | null; approvedByName: string | null; approvedAt: Date | null }
+    >();
+    if (includeRejected) {
+      const rejectedIds = accessible.filter((t) => isRejectedStatus(t.status)).map((t) => t.id);
+      if (rejectedIds.length > 0) {
+        const walletRejects = await prisma.walletTransaction.findMany({
+          where: {
+            type: 'TOPUP',
+            referenceId: { in: rejectedIds },
+          },
+          select: {
+            referenceId: true,
+            rejectReason: true,
+            approvedByName: true,
+            approvedAt: true,
+          },
+        });
+        for (const wt of walletRejects) {
+          if (wt.referenceId && !rejectInfoMap.has(wt.referenceId)) {
+            rejectInfoMap.set(wt.referenceId, {
+              rejectReason: wt.rejectReason || null,
+              approvedByName: wt.approvedByName || null,
+              approvedAt: wt.approvedAt || null,
+            });
+          }
+        }
+      }
+    }
+
+    const mapped = accessible.map(t => {
         let meta: any = {};
         try {
           meta = JSON.parse(t.description || "{}");
@@ -7071,6 +7112,7 @@ export async function getTopUpTransactionsAction(
 
         // Approach 3: Resolve branch from meta.branchId -> Customer.branchId -> Customer's latest Job.branchId -> null
         const resolvedBranchId = meta.branchId || t.Customer?.branchId || t.Customer?.jobs?.[0]?.branchId || null;
+        const rejectInfo = isRejectedStatus(t.status) ? rejectInfoMap.get(t.id) : undefined;
 
         return {
           ...t,
@@ -7087,6 +7129,9 @@ export async function getTopUpTransactionsAction(
           createdBy: meta.createdBy || 'Staff',
           branchId: resolvedBranchId,
           slipImageUrl: meta.slipImageUrl || null,
+          rejectReason: rejectInfo?.rejectReason || null,
+          rejectedBy: rejectInfo?.approvedByName || null,
+          rejectedAt: rejectInfo?.approvedAt ? rejectInfo.approvedAt.toISOString() : null,
         };
       });
 
