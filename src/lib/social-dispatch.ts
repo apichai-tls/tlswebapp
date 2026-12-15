@@ -229,9 +229,37 @@ export async function dispatchOutboundSocialMessageInternal(
         whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetRaw, waBody, cc);
       }
 
-      // Priority 1: Built-in Direct WhatsApp QR Link
+      const CLOUD_FREE_WINDOW_MS = 23 * 60 * 60 * 1000;
+      const nonEmptyAttCount = attachments.filter((a) => Boolean(a?.url)).length;
+      const resolvedCloudAttCount =
+        resolvedImageUrls.length + resolvedVideoAttachments.length + resolvedFileAttachments.length;
+      const allAttachmentsResolvedForCloud =
+        nonEmptyAttCount === 0 || resolvedCloudAttCount >= nonEmptyAttCount;
+      const canUseCloudApi = Boolean(!targetIsLid && waCreds.isConfigured);
+
+      let isWithinFreeCloudWindow = false;
+      if (canUseCloudApi && allAttachmentsResolvedForCloud) {
+        const latestInbound = await prisma.socialMessage
+          .findFirst({
+            where: { conversationId: conv.id, direction: 'inbound' },
+            orderBy: { createdAt: 'desc' },
+            select: { createdAt: true },
+          })
+          .catch(() => null);
+        isWithinFreeCloudWindow = Boolean(
+          latestInbound?.createdAt &&
+            Date.now() - latestInbound.createdAt.getTime() < CLOUD_FREE_WINDOW_MS
+        );
+      }
+      const preferCloudApiFirst = Boolean(
+        canUseCloudApi && allAttachmentsResolvedForCloud && isWithinFreeCloudWindow
+      );
+
       let waQrSendUncertain = false;
-      if (hasQrLinked) {
+      let waDelivered = false;
+
+      const tryWaQr = async (): Promise<boolean> => {
+        if (!hasQrLinked) return false;
         const qrRes = await sendDirectWhatsAppQrMessage({
           phone: targetRaw,
           countryCode: cc,
@@ -239,23 +267,20 @@ export async function dispatchOutboundSocialMessageInternal(
           attachments,
           messageId,
         });
+        deliveryMethod = 'whatsapp_gateway_api';
         if (qrRes.ok) {
-          deliveryMethod = 'whatsapp_gateway_api';
-          status = 'delivered';
           externalError = undefined;
-        } else {
-          deliveryMethod = 'whatsapp_gateway_api';
-          externalError = qrRes.error || 'WhatsApp QR send failed';
-          if (qrRes.uncertain) {
-            waQrSendUncertain = true;
-          } else if (targetIsLid || !waCreds.isConfigured) {
-            status = 'failed';
-          }
+          return true;
         }
-      }
+        externalError = qrRes.error || 'WhatsApp QR send failed';
+        if (qrRes.uncertain) {
+          waQrSendUncertain = true;
+        }
+        return false;
+      };
 
-      // Priority 2: Official Meta WhatsApp Business Cloud API
-      if (status !== 'delivered' && !waQrSendUncertain && !targetIsLid && waCreds.isConfigured) {
+      const tryCloudApi = async (allowTemplateFallback: boolean): Promise<boolean> => {
+        if (!canUseCloudApi) return false;
         deliveryMethod = 'whatsapp_cloud_api';
         const targetReplyMsg = input.replyTo?.messageId
           ? await prisma.socialMessage.findUnique({
@@ -278,22 +303,59 @@ export async function dispatchOutboundSocialMessageInternal(
           videoAttachments: resolvedVideoAttachments,
           fileAttachments: resolvedFileAttachments,
           replyToExternalMessageId: replyWamid,
+          allowTemplateFallback,
         });
 
         if (cloudSend.delivered) {
-          status = 'delivered';
           externalMessageId = cloudSend.externalMessageId;
           externalError = cloudSend.error || undefined;
-        } else {
-          externalError = cloudSend.error;
-          deliveryMethod = 'whatsapp_web_bridge';
+          return true;
+        }
+        externalError = cloudSend.error;
+        return false;
+      };
+
+      if (preferCloudApiFirst) {
+        // Priority 1 (within free 24h Customer Service Window): Meta Cloud API (zero E2EE desync, auto-syncs to WA App)
+        waDelivered = await tryCloudApi(!hasQrLinked);
+        // Priority 2: Direct WhatsApp QR fallback (skip paid template when free QR is linked)
+        if (!waDelivered && hasQrLinked) {
+          waDelivered = await tryWaQr();
+        }
+        if (waDelivered) {
+          status = 'delivered';
+        } else if (!waQrSendUncertain) {
+          deliveryMethod = hasQrLinked ? 'whatsapp_gateway_api' : 'whatsapp_web_bridge';
           status = 'failed';
         }
+      } else {
+        // Priority 1 (outside 24h window, @lid, or unconfigured Cloud API): Built-in Direct WhatsApp QR Link
+        if (hasQrLinked) {
+          waDelivered = await tryWaQr();
+          if (waDelivered) {
+            status = 'delivered';
+          } else if (!waQrSendUncertain && !canUseCloudApi) {
+            status = 'failed';
+          }
+        }
+        // Priority 2: Official Meta WhatsApp Business Cloud API
+        if (!waDelivered && !waQrSendUncertain && canUseCloudApi) {
+          waDelivered = await tryCloudApi(true);
+          if (waDelivered) {
+            status = 'delivered';
+          } else {
+            deliveryMethod = 'whatsapp_web_bridge';
+            status = 'failed';
+          }
+        }
       }
+
       // Mode B: Custom WhatsApp QR / REST Gateway API
-      else if (
-        status !== 'delivered' &&
+      if (
+        !preferCloudApiFirst &&
+        !waDelivered &&
         !waQrSendUncertain &&
+        !canUseCloudApi &&
         config.whatsapp.mode === 'gateway_api' &&
         config.whatsapp.gatewayUrl?.trim() &&
         isSafeExternalHttpUrl(config.whatsapp.gatewayUrl)
@@ -334,7 +396,7 @@ export async function dispatchOutboundSocialMessageInternal(
         }
       }
       // Mode C: Live WhatsApp Web / Native App Bridge (no live API delivered it automatically)
-      else if (status !== 'delivered' && !hasQrLinked) {
+      else if (!waDelivered && !hasQrLinked && !preferCloudApiFirst && !canUseCloudApi) {
         deliveryMethod = 'whatsapp_web_bridge';
         status = 'failed';
         externalError =

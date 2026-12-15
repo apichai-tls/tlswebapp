@@ -352,7 +352,7 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
       return { success: false, reason: resolved.reason };
     }
 
-    const { targetE164, job, customer, brand, rawPhotos, defaultCountryCode } = resolved;
+    const { targetE164, conversation, job, customer, brand, rawPhotos, defaultCountryCode } = resolved;
 
     const resolvedPhotos = await Promise.all(
       rawPhotos.slice(0, 4).map((u) => resolvePublicHttpsMediaUrl(u))
@@ -405,14 +405,52 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
     const waCreds = resolveWhatsAppCloudCredentials(socialConfig.whatsapp);
     const waQr = await getWhatsAppQrStatusAsync(true);
 
+    const hasQrLinked = waQr.status === 'connected' || waQr.status === 'connecting';
+    const CLOUD_FREE_WINDOW_MS = 23 * 60 * 60 * 1000;
+    let isWithinFreeCloudWindow = false;
+    if (waCreds.isConfigured) {
+      const latestInbound = await prisma.socialMessage
+        .findFirst({
+          where: { conversationId: conversation.id, direction: 'inbound' },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        })
+        .catch(() => null);
+      isWithinFreeCloudWindow = Boolean(
+        latestInbound?.createdAt &&
+          Date.now() - latestInbound.createdAt.getTime() < CLOUD_FREE_WINDOW_MS
+      );
+    }
+
     let delivered = false;
     let deliveryMethod: 'whatsapp_gateway_api' | 'whatsapp_cloud_api' = 'whatsapp_gateway_api';
     let externalMessageId: string | undefined;
     let lastError: string | undefined;
     let waQrUncertain = false;
 
-    // Priority 1: Direct WhatsApp QR Bridge (appears natively in WA Web / Business App)
-    if (waQr.status === 'connected' || waQr.status === 'connecting') {
+    const trySendCloud = async (allowTemplateFallback: boolean) => {
+      if (!waCreds.isConfigured) return false;
+      const cloudRes = await sendWhatsAppCloudApiMessage({
+        phoneNumberId: waCreds.phoneNumberId,
+        accessToken: waCreds.accessToken,
+        toPhoneE164: targetE164,
+        customerName: customerDisplayName,
+        text: textMessage,
+        resolvedImageUrls: httpsPhotos,
+        allowTemplateFallback,
+      });
+      if (cloudRes.delivered) {
+        delivered = true;
+        deliveryMethod = 'whatsapp_cloud_api';
+        externalMessageId = cloudRes.externalMessageId;
+        return true;
+      }
+      lastError = cloudRes.error || lastError;
+      return false;
+    };
+
+    const trySendQr = async () => {
+      if (!hasQrLinked) return false;
       const qrRes = await sendDirectWhatsAppQrMessage({
         phone: targetE164,
         countryCode: defaultCountryCode,
@@ -427,30 +465,30 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
       if (qrRes.ok) {
         delivered = true;
         deliveryMethod = 'whatsapp_gateway_api';
-      } else {
-        lastError = qrRes.error;
-        if (qrRes.uncertain) {
-          waQrUncertain = true;
-        }
+        return true;
       }
-    }
+      lastError = qrRes.error || lastError;
+      if (qrRes.uncertain) {
+        waQrUncertain = true;
+      }
+      return false;
+    };
 
-    // Priority 2: Meta Cloud API fallback (only if QR didn't deliver and isn't uncertain)
-    if (!delivered && !waQrUncertain && waCreds.isConfigured) {
-      const cloudRes = await sendWhatsAppCloudApiMessage({
-        phoneNumberId: waCreds.phoneNumberId,
-        accessToken: waCreds.accessToken,
-        toPhoneE164: targetE164,
-        customerName: customerDisplayName,
-        text: textMessage,
-        resolvedImageUrls: httpsPhotos,
-      });
-      if (cloudRes.delivered) {
-        delivered = true;
-        deliveryMethod = 'whatsapp_cloud_api';
-        externalMessageId = cloudRes.externalMessageId;
-      } else {
-        lastError = cloudRes.error || lastError;
+    if (waCreds.isConfigured && isWithinFreeCloudWindow) {
+      // Priority 1 (inside free 24h window): Meta Cloud API (zero E2EE desync, auto-syncs to WA App)
+      await trySendCloud(!hasQrLinked);
+      // Priority 2: Direct WhatsApp QR fallback
+      if (!delivered && hasQrLinked) {
+        await trySendQr();
+      }
+    } else {
+      // Priority 1 (outside 24h window or Cloud API unconfigured): Direct WhatsApp QR Bridge
+      if (hasQrLinked) {
+        await trySendQr();
+      }
+      // Priority 2: Meta Cloud API fallback (only if QR didn't deliver and isn't uncertain)
+      if (!delivered && !waQrUncertain && waCreds.isConfigured) {
+        await trySendCloud(true);
       }
     }
 

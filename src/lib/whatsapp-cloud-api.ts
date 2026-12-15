@@ -335,6 +335,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
   videoAttachments?: Array<{ url: string; name?: string }>;
   fileAttachments?: Array<{ url: string; name?: string }>;
   replyToExternalMessageId?: string;
+  allowTemplateFallback?: boolean;
 }): Promise<{
   delivered: boolean;
   externalMessageId?: string;
@@ -536,7 +537,7 @@ export async function sendWhatsAppCloudApiMessage(opts: {
     }
 
     // Automatic Utility Template Fallback ONLY when Meta blocks a manual CSO message due to >24h window (error 131047 / re-engagement)
-    if (!delivered && lastError) {
+    if (!delivered && lastError && opts.allowTemplateFallback !== false) {
       const cleanCustomerName =
         (opts.customerName || 'Customer')
           .replace(/[\r\n\t]+/g, ' ')
