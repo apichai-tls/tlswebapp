@@ -42,6 +42,9 @@ interface GlobalWhatsAppSingleton {
   state: WhatsAppQrState;
   startingPromise: Promise<WhatsAppQrState> | null;
   sentMessageIds: Set<string>;
+  sentMessagesById: Map<string, { message: any; savedAtMs: number }>;
+  recentSentDirty: boolean;
+  recentSentHydrated: boolean;
   lastInboundKeys: Map<string, any>;
   lidToPhoneMap: Map<string, string>;
   lidToExternalIdMap: Map<string, string>;
@@ -52,6 +55,10 @@ interface GlobalWhatsAppSingleton {
   replacedByAnotherInstance: boolean;
   resolvedAuthDir: string | null;
   backupTimer: ReturnType<typeof setTimeout> | null;
+  backupScheduledForMs: number;
+  backupInFlight: Promise<void> | null;
+  backupPendingAgain: boolean;
+  isShuttingDown: boolean;
   leaseHeartbeatTimer: ReturnType<typeof setInterval> | null;
   watchdogTimer: ReturnType<typeof setInterval> | null;
   sigtermRegistered: boolean;
@@ -72,12 +79,19 @@ interface GlobalWhatsAppSingleton {
 }
 
 const DB_AUTH_BACKUP_KEY = 'whatsapp_baileys_auth_backup';
+const DB_RECENT_SENT_MSGS_KEY = 'whatsapp_qr_recent_sent_msgs';
 const DB_SOCKET_LEASE_KEY = 'whatsapp_qr_socket_lease';
 const DB_PENDING_QR_KEY = 'whatsapp_qr_pending_qr';
 const PG_QR_RELAY_CHANNEL = 'tls_wa_qr_relay';
 const SOCKET_LEASE_TTL_MS = 65_000;
 const PENDING_QR_TTL_MS = 65_000;
 const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const SENT_MESSAGE_CACHE_MAX = 1000;
+const SENT_MESSAGE_ID_DEDUP_MAX = 2000;
+const DB_RECENT_SENT_MAX_ITEMS = 60;
+const DB_RECENT_SENT_MAX_ENTRY_BYTES = 8 * 1024;
+const DB_RECENT_SENT_MAX_TOTAL_BYTES = 150 * 1024;
+const DB_RECENT_SENT_TTL_MS = 24 * 60 * 60 * 1000;
 
 const globalForWa = globalThis as unknown as {
   __tlsWhatsAppQrSingleton?: GlobalWhatsAppSingleton;
@@ -98,6 +112,9 @@ function getSingleton(): GlobalWhatsAppSingleton {
       },
       startingPromise: null,
       sentMessageIds: new Set<string>(),
+      sentMessagesById: new Map<string, { message: any; savedAtMs: number }>(),
+      recentSentDirty: false,
+      recentSentHydrated: false,
       lastInboundKeys: new Map<string, any>(),
       lidToPhoneMap: new Map<string, string>(),
       lidToExternalIdMap: new Map<string, string>(),
@@ -108,6 +125,10 @@ function getSingleton(): GlobalWhatsAppSingleton {
       replacedByAnotherInstance: false,
       resolvedAuthDir: null,
       backupTimer: null,
+      backupScheduledForMs: 0,
+      backupInFlight: null,
+      backupPendingAgain: false,
+      isShuttingDown: false,
       leaseHeartbeatTimer: null,
       watchdogTimer: null,
       sigtermRegistered: false,
@@ -124,11 +145,18 @@ function getSingleton(): GlobalWhatsAppSingleton {
   }
   const inst = globalForWa.__tlsWhatsAppQrSingleton;
   if (!inst.instanceId) inst.instanceId = crypto.randomUUID();
+  if (!inst.sentMessagesById) inst.sentMessagesById = new Map();
+  if (inst.recentSentDirty === undefined) inst.recentSentDirty = false;
+  if (inst.recentSentHydrated === undefined) inst.recentSentHydrated = false;
   if (!inst.lidToPhoneMap) inst.lidToPhoneMap = new Map<string, string>();
   if (!inst.lidToExternalIdMap) inst.lidToExternalIdMap = new Map<string, string>();
   if (!inst.externalIdToLidMap) inst.externalIdToLidMap = new Map<string, string>();
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
+  if (inst.backupScheduledForMs === undefined) inst.backupScheduledForMs = 0;
+  if (inst.backupInFlight === undefined) inst.backupInFlight = null;
+  if (inst.backupPendingAgain === undefined) inst.backupPendingAgain = false;
+  if (inst.isShuttingDown === undefined) inst.isShuttingDown = false;
   if (inst.sigtermRegistered === undefined) inst.sigtermRegistered = false;
   if (inst.cachedWaVersionAtMs === undefined) inst.cachedWaVersionAtMs = 0;
   if (inst.consecutiveCloseFailures === undefined) inst.consecutiveCloseFailures = 0;
@@ -256,6 +284,15 @@ function startLeaseHeartbeat(): void {
   s.leaseHeartbeatTimer = t;
 }
 
+function cancelPendingBackupTimer(): void {
+  const s = getSingleton();
+  if (s.backupTimer) {
+    clearTimeout(s.backupTimer);
+    s.backupTimer = null;
+  }
+  s.backupScheduledForMs = 0;
+}
+
 function ensureSigtermHandoffRegistered(): void {
   if (isLiveMessagingDisabled()) return;
   if (typeof process === 'undefined' || typeof process.once !== 'function') return;
@@ -263,35 +300,65 @@ function ensureSigtermHandoffRegistered(): void {
   if (s.sigtermRegistered) return;
   s.sigtermRegistered = true;
 
-  process.once('SIGTERM', () => {
-    void (async () => {
-      try {
-        stopLeaseHeartbeat();
-        if (s.watchdogTimer) {
-          clearInterval(s.watchdogTimer);
-          s.watchdogTimer = null;
+  const runGracefulShutdown = async (): Promise<void> => {
+    if (s.isShuttingDown) return;
+    s.isShuttingDown = true;
+    try {
+      stopLeaseHeartbeat();
+      if (s.watchdogTimer) {
+        clearInterval(s.watchdogTimer);
+        s.watchdogTimer = null;
+      }
+      cancelPendingBackupTimer();
+      if (s.sock && s.state.status === 'connected') {
+        try {
+          s.sock?.end?.(undefined);
+        } catch {}
+        s.sock = null;
+        // Allow any in-flight useMultiFileAuthState file mutex writes to flush to disk
+        await new Promise<void>((r) => setTimeout(r, 150));
+        const authDir = s.resolvedAuthDir || (await resolveWritableAuthDir().catch(() => null));
+        if (authDir) {
+          await Promise.race([
+            backupAuthDirToDbNow(authDir),
+            new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+          ]);
         }
-        if (s.backupTimer) {
-          clearTimeout(s.backupTimer);
-          s.backupTimer = null;
-        }
-        if (s.sock && s.state.status === 'connected') {
-          const authDir = s.resolvedAuthDir || (await resolveWritableAuthDir().catch(() => null));
-          if (authDir) {
-            await Promise.race([
-              backupAuthDirToDbNow(authDir),
-              new Promise<void>((resolve) => setTimeout(resolve, 4000)),
-            ]);
-          }
-          try {
-            s.sock?.end?.(undefined);
-          } catch {}
-          s.sock = null;
-        }
-        await releaseSocketLeaseInDb();
-      } catch {}
-    })();
-  });
+      } else if (s.backupInFlight) {
+        await Promise.race([
+          s.backupInFlight,
+          new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+        ]);
+      }
+      await releaseSocketLeaseInDb();
+    } catch {}
+  };
+
+  if (process.env.NEXT_MANUAL_SIG_HANDLE) {
+    const g = globalThis as unknown as {
+      __tlsGracefulShutdownHooks?: Map<string, () => Promise<void>>;
+      __tlsGracefulShutdownRegistered?: boolean;
+    };
+    if (!g.__tlsGracefulShutdownHooks) {
+      g.__tlsGracefulShutdownHooks = new Map();
+    }
+    g.__tlsGracefulShutdownHooks.set('whatsapp-qr', runGracefulShutdown);
+
+    if (!g.__tlsGracefulShutdownRegistered) {
+      g.__tlsGracefulShutdownRegistered = true;
+      const fallbackExit = (exitCode: number) => {
+        void runGracefulShutdown().finally(() => {
+          process.exit(exitCode);
+        });
+      };
+      process.once('SIGTERM', () => fallbackExit(143));
+      process.once('SIGINT', () => fallbackExit(130));
+    }
+  } else {
+    process.once('SIGTERM', () => {
+      void runGracefulShutdown();
+    });
+  }
 }
 
 function ensureQrWatchdogStarted(): void {
@@ -300,7 +367,7 @@ function ensureQrWatchdogStarted(): void {
   const s = getSingleton();
   if (s.watchdogTimer) return;
   const t = setInterval(async () => {
-    if (isLiveMessagingDisabled()) return;
+    if (isLiveMessagingDisabled() || s.isShuttingDown) return;
     try {
       if (s.sock && s.state.status === 'connected') {
         await writeSocketLeaseToDb(s.state.connectedPhone);
@@ -314,6 +381,7 @@ function ensureQrWatchdogStarted(): void {
       const lease = await readSocketLeaseFromDb(0);
       if (isAnotherInstanceActivelyHoldingLease(lease)) {
         s.replacedByAnotherInstance = true;
+        cancelPendingBackupTimer();
         return;
       }
       // No active socket holder across any Cloud Run instance — reclaim & reconnect.
@@ -357,6 +425,131 @@ async function resolveWritableAuthDir(): Promise<string> {
   }
 }
 
+function isTrackedAuthFileName(name: string): boolean {
+  if (!name || !name.endsWith('.json') || name.includes('/') || name.includes('\\')) {
+    return false;
+  }
+  return (
+    name === 'creds.json' ||
+    name.startsWith('app-state-sync-') ||
+    name.startsWith('session-') ||
+    name.startsWith('lid-mapping-') ||
+    name.startsWith('pre-key-') ||
+    name.startsWith('sender-key-') ||
+    name.startsWith('device-list-') ||
+    name.startsWith('tctoken-') ||
+    name.startsWith('identity-key-')
+  );
+}
+
+function rememberOutboundMessageForRetry(msgId: string, message: any): void {
+  if (!msgId || !message) return;
+  const s = getSingleton();
+  s.sentMessagesById.delete(msgId);
+  s.sentMessagesById.set(msgId, { message, savedAtMs: Date.now() });
+  while (s.sentMessagesById.size > SENT_MESSAGE_CACHE_MAX) {
+    const oldest = s.sentMessagesById.keys().next().value;
+    if (oldest !== undefined) s.sentMessagesById.delete(oldest);
+    else break;
+  }
+  s.recentSentDirty = true;
+}
+
+function rememberSentBaileysMessage(sent: any): void {
+  const id = sent?.key?.id ? String(sent.key.id) : '';
+  if (!id) return;
+  const s = getSingleton();
+  s.sentMessageIds.add(id);
+  while (s.sentMessageIds.size > SENT_MESSAGE_ID_DEDUP_MAX) {
+    const oldest = s.sentMessageIds.values().next().value;
+    if (oldest !== undefined) s.sentMessageIds.delete(oldest);
+    else break;
+  }
+  if (sent?.message) {
+    rememberOutboundMessageForRetry(id, sent.message);
+  }
+}
+
+async function persistRecentSentMessagesToDb(bufferJson?: any): Promise<void> {
+  const s = getSingleton();
+  if (!s.recentSentDirty) return;
+  try {
+    let resolvedBufferJson = bufferJson;
+    if (!resolvedBufferJson) {
+      const baileys: any = await import('@whiskeysockets/baileys');
+      resolvedBufferJson = baileys.BufferJSON || baileys.default?.BufferJSON;
+    }
+    const cutoffMs = Date.now() - DB_RECENT_SENT_TTL_MS;
+    const recentEntries = Array.from(s.sentMessagesById.entries())
+      .filter(([, entry]) => entry.savedAtMs >= cutoffMs)
+      .slice(-DB_RECENT_SENT_MAX_ITEMS);
+
+    // Keep newest messages first within the byte budget, then preserve chronological order
+    const serializedItems: string[] = [];
+    let totalBytes = 2;
+    for (let i = recentEntries.length - 1; i >= 0; i--) {
+      const [id, entry] = recentEntries[i];
+      const itemJson = JSON.stringify(
+        { id, savedAtMs: entry.savedAtMs, message: entry.message },
+        resolvedBufferJson?.replacer
+      );
+      if (itemJson.length > DB_RECENT_SENT_MAX_ENTRY_BYTES) continue;
+      const commaByte = serializedItems.length > 0 ? 1 : 0;
+      if (totalBytes + commaByte + itemJson.length > DB_RECENT_SENT_MAX_TOTAL_BYTES) break;
+      serializedItems.push(itemJson);
+      totalBytes += commaByte + itemJson.length;
+    }
+    serializedItems.reverse();
+    const payload = `[${serializedItems.join(',')}]`;
+
+    s.recentSentDirty = false;
+    await prisma.setting.upsert({
+      where: { key: DB_RECENT_SENT_MSGS_KEY },
+      update: { value: payload },
+      create: { key: DB_RECENT_SENT_MSGS_KEY, value: payload },
+    });
+  } catch (err) {
+    s.recentSentDirty = true;
+    console.warn('[WhatsApp QR Bridge] Failed to persist recent sent messages:', err);
+  }
+}
+
+async function hydrateRecentSentMessagesFromDb(
+  bufferJson?: any,
+  forceRefresh = false
+): Promise<void> {
+  const s = getSingleton();
+  if (s.recentSentHydrated && !forceRefresh) return;
+  s.recentSentHydrated = true;
+  try {
+    const row = await prisma.setting.findUnique({ where: { key: DB_RECENT_SENT_MSGS_KEY } });
+    if (!row?.value) return;
+    let resolvedBufferJson = bufferJson;
+    if (!resolvedBufferJson) {
+      const baileys: any = await import('@whiskeysockets/baileys');
+      resolvedBufferJson = baileys.BufferJSON || baileys.default?.BufferJSON;
+    }
+    const parsed = JSON.parse(row.value, resolvedBufferJson?.reviver);
+    if (!Array.isArray(parsed)) return;
+    const cutoffMs = Date.now() - DB_RECENT_SENT_TTL_MS;
+    for (const item of parsed) {
+      const id = item?.id ? String(item.id) : '';
+      const savedAtMs = Number(item?.savedAtMs) || 0;
+      if (!id || !item?.message || savedAtMs < cutoffMs) continue;
+      if (!s.sentMessagesById.has(id)) {
+        s.sentMessagesById.set(id, { message: item.message, savedAtMs });
+        while (s.sentMessagesById.size > SENT_MESSAGE_CACHE_MAX) {
+          const oldest = s.sentMessagesById.keys().next().value;
+          if (oldest !== undefined) s.sentMessagesById.delete(oldest);
+          else break;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[WhatsApp QR Bridge] Failed to hydrate recent sent messages:', err);
+  }
+}
+
 export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false): Promise<boolean> {
   try {
     const credsPath = path.join(authDir, 'creds.json');
@@ -372,14 +565,24 @@ export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb 
     }
 
     await fs.promises.mkdir(authDir, { recursive: true });
+    const BATCH_SIZE = 256;
+    if (forceFromDb) {
+      const existingEntries = await fs.promises.readdir(authDir).catch(() => [] as string[]);
+      const staleEntries = existingEntries.filter(
+        (name) => name !== 'creds.json' && isTrackedAuthFileName(name) && !(name in filesMap)
+      );
+      for (let i = 0; i < staleEntries.length; i += BATCH_SIZE) {
+        await Promise.all(
+          staleEntries
+            .slice(i, i + BATCH_SIZE)
+            .map((name) => fs.promises.unlink(path.join(authDir, name)).catch(() => {}))
+        );
+      }
+    }
+
     const otherEntries = Object.entries(filesMap).filter(
-      ([fileName]) =>
-        fileName !== 'creds.json' &&
-        fileName.endsWith('.json') &&
-        !fileName.includes('/') &&
-        !fileName.includes('\\')
+      ([fileName]) => fileName !== 'creds.json' && isTrackedAuthFileName(fileName)
     );
-    const BATCH_SIZE = 64;
     for (let i = 0; i < otherEntries.length; i += BATCH_SIZE) {
       await Promise.all(
         otherEntries.slice(i, i + BATCH_SIZE).map(([fileName, fileContent]) =>
@@ -396,61 +599,115 @@ export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb 
   }
 }
 
-export async function backupAuthDirToDbNow(authDir: string): Promise<void> {
+async function readValidJsonFile(filePath: string): Promise<string | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const raw = await fs.promises.readFile(filePath, 'utf8').catch(() => null);
+    if (raw === null) return null;
+    if (raw.trim().length > 0) {
+      try {
+        JSON.parse(raw);
+        return raw;
+      } catch {
+        // Possible mid-write truncation from non-atomic fs.writeFile; retry once after a brief delay
+      }
+    }
+    if (attempt === 0) {
+      await new Promise<void>((r) => setTimeout(r, 50));
+    }
+  }
+  return null;
+}
+
+async function performBackupAuthDirToDbNow(authDir: string): Promise<void> {
+  if (getSingleton().replacedByAnotherInstance) return;
   try {
-    if (!fs.existsSync(path.join(authDir, 'creds.json'))) return;
+    const credsPath = path.join(authDir, 'creds.json');
+    if (!fs.existsSync(credsPath)) return;
+    const validCreds = await readValidJsonFile(credsPath);
+    if (!validCreds) {
+      console.warn('[WhatsApp QR Bridge] Skipping DB auth backup: creds.json failed JSON validation');
+      return;
+    }
     const entries = await fs.promises.readdir(authDir);
-    const matchingEntries = entries.filter(
-      (name) =>
-        name.endsWith('.json') &&
-        (name === 'creds.json' ||
-          name.startsWith('app-state-sync-') ||
-          name.startsWith('session-') ||
-          name.startsWith('lid-mapping-') ||
-          name.startsWith('pre-key-') ||
-          name.startsWith('sender-key-'))
-    );
-    const filesMap: Record<string, string> = {};
-    const BATCH_SIZE = 64;
+    const matchingEntries = entries.filter((name) => name !== 'creds.json' && isTrackedAuthFileName(name));
+    const filesMap: Record<string, string> = { 'creds.json': validCreds };
+    const BATCH_SIZE = 256;
     for (let i = 0; i < matchingEntries.length; i += BATCH_SIZE) {
       const chunk = matchingEntries.slice(i, i + BATCH_SIZE);
       const contents = await Promise.all(
-        chunk.map((name) => fs.promises.readFile(path.join(authDir, name), 'utf8'))
+        chunk.map((name) => readValidJsonFile(path.join(authDir, name)))
       );
       chunk.forEach((name, idx) => {
-        filesMap[name] = contents[idx];
+        if (contents[idx] !== null) {
+          filesMap[name] = contents[idx] as string;
+        }
       });
     }
-    if (filesMap['creds.json']) {
-      await prisma.setting.upsert({
-        where: { key: DB_AUTH_BACKUP_KEY },
-        update: { value: JSON.stringify(filesMap) },
-        create: { key: DB_AUTH_BACKUP_KEY, value: JSON.stringify(filesMap) },
-      });
-    }
+    if (getSingleton().replacedByAnotherInstance) return;
+    await prisma.setting.upsert({
+      where: { key: DB_AUTH_BACKUP_KEY },
+      update: { value: JSON.stringify(filesMap) },
+      create: { key: DB_AUTH_BACKUP_KEY, value: JSON.stringify(filesMap) },
+    });
+    await persistRecentSentMessagesToDb().catch(() => {});
   } catch (err) {
     console.warn('[WhatsApp QR Bridge] Failed to backup auth to DB:', err);
   }
 }
 
+export async function backupAuthDirToDbNow(authDir: string): Promise<void> {
+  const s = getSingleton();
+  if (s.backupInFlight) {
+    s.backupPendingAgain = true;
+    await s.backupInFlight;
+    if (!s.backupPendingAgain) return;
+  }
+  s.backupPendingAgain = false;
+  const run = performBackupAuthDirToDbNow(authDir);
+  s.backupInFlight = run;
+  try {
+    await run;
+  } finally {
+    if (s.backupInFlight === run) {
+      s.backupInFlight = null;
+    }
+  }
+  if (s.backupPendingAgain) {
+    s.backupPendingAgain = false;
+    await backupAuthDirToDbNow(authDir);
+  }
+}
+
 function scheduleBackupAuthDirToDb(authDir: string, delayMs = 45000): void {
   const s = getSingleton();
-  if (s.backupTimer) {
-    if (delayMs > 5000) {
-      // Already scheduled; don't reset or spam DB writes on every message ratchet update
-      return;
-    }
-    clearTimeout(s.backupTimer);
+  if (s.replacedByAnotherInstance || s.isShuttingDown) return;
+  const targetMs = Date.now() + delayMs;
+  if (s.backupTimer && s.backupScheduledForMs > 0 && s.backupScheduledForMs <= targetMs) {
+    // Already scheduled for an earlier or equal deadline; keep it to avoid starvation or DB spam
+    return;
   }
-  s.backupTimer = setTimeout(async () => {
+  if (s.backupTimer) {
+    clearTimeout(s.backupTimer);
     s.backupTimer = null;
+  }
+  s.backupScheduledForMs = targetMs;
+  const t = setTimeout(async () => {
+    s.backupTimer = null;
+    s.backupScheduledForMs = 0;
     await backupAuthDirToDbNow(authDir);
   }, delayMs);
+  (t as any)?.unref?.();
+  s.backupTimer = t;
 }
 
 async function clearAuthFromDiskAndDb(): Promise<void> {
   const s = getSingleton();
+  cancelPendingBackupTimer();
   s.cachedCredsMeta = null;
+  s.sentMessagesById.clear();
+  s.sentMessageIds.clear();
+  s.recentSentDirty = false;
+  s.recentSentHydrated = false;
   const candidates = [
     s.resolvedAuthDir,
     path.resolve(process.cwd(), 'storage', 'whatsapp-auth'),
@@ -464,7 +721,9 @@ async function clearAuthFromDiskAndDb(): Promise<void> {
   }
 
   try {
-    await prisma.setting.deleteMany({ where: { key: DB_AUTH_BACKUP_KEY } });
+    await prisma.setting.deleteMany({
+      where: { key: { in: [DB_AUTH_BACKUP_KEY, DB_RECENT_SENT_MSGS_KEY] } },
+    });
   } catch {}
 }
 
@@ -677,12 +936,14 @@ export function getWhatsAppQrStatus(): WhatsAppQrState {
           const lease = await readSocketLeaseFromDb(5000);
           if (isAnotherInstanceActivelyHoldingLease(lease)) {
             s.replacedByAnotherInstance = true;
+            cancelPendingBackupTimer();
             return;
           }
+          const lastHolderWasOther = Boolean(lease?.instanceId && lease.instanceId !== s.instanceId);
           const authDir = await resolveWritableAuthDir();
-          const hasCreds = await restoreAuthDirFromDbIfNeeded(authDir);
+          const hasCreds = await restoreAuthDirFromDbIfNeeded(authDir, lastHolderWasOther);
           if (hasCreds && s.state.status === 'disconnected' && !s.replacedByAnotherInstance) {
-            await startWhatsAppQrConnection(false);
+            await startWhatsAppQrConnection(false, lastHolderWasOther);
           }
         } catch {}
       })();
@@ -780,6 +1041,7 @@ export async function getWhatsAppQrStatusAsync(allowAutoStart = false): Promise<
     const lease = await readSocketLeaseFromDb(5000);
     if (isAnotherInstanceActivelyHoldingLease(lease)) {
       s.replacedByAnotherInstance = true;
+      cancelPendingBackupTimer();
       return {
         status: 'connected',
         qrDataUrl: null,
@@ -837,6 +1099,9 @@ export async function startWhatsAppQrConnection(
     };
   }
   const s = getSingleton();
+  if (s.isShuttingDown) {
+    return { ...s.state };
+  }
 
   if (resetAuth) {
     await disconnectWhatsAppQrSession(true);
@@ -856,6 +1121,8 @@ export async function startWhatsAppQrConnection(
       const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
       const useMultiFileAuthState =
         baileys.useMultiFileAuthState || baileys.default?.useMultiFileAuthState;
+      const makeCacheableSignalKeyStore =
+        baileys.makeCacheableSignalKeyStore || baileys.default?.makeCacheableSignalKeyStore;
       const fetchLatestWaWebVersion =
         baileys.fetchLatestWaWebVersion || baileys.default?.fetchLatestWaWebVersion;
       const fetchLatestBaileysVersion =
@@ -863,13 +1130,51 @@ export async function startWhatsAppQrConnection(
       const DisconnectReason = baileys.DisconnectReason || baileys.default?.DisconnectReason || {};
       const downloadMediaMessage =
         baileys.downloadMediaMessage || baileys.default?.downloadMediaMessage;
+      const proto = baileys.proto || baileys.default?.proto;
+      const BufferJSON = baileys.BufferJSON || baileys.default?.BufferJSON;
+
+      await hydrateRecentSentMessagesFromDb(BufferJSON, forceRefreshFromDb);
 
       const authDir = await resolveWritableAuthDir();
       if (!resetAuth) {
         await restoreAuthDirFromDbIfNeeded(authDir, forceRefreshFromDb);
       }
 
-      const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
+      const logger = pino({ level: 'silent' });
+      const { state: rawAuthState, saveCreds } = await useMultiFileAuthState(authDir);
+      const CRITICAL_SIGNAL_CATEGORIES = new Set([
+        'session',
+        'pre-key',
+        'identity-key',
+        'sender-key',
+        'lid-mapping',
+        'device-list',
+      ]);
+      const trackedKeyStore = {
+        get: rawAuthState.keys.get.bind(rawAuthState.keys),
+        set: async (data: any) => {
+          await rawAuthState.keys.set(data);
+          if (!data || typeof data !== 'object') return;
+          const categories = Object.keys(data).filter(
+            (cat) => data[cat] && Object.keys(data[cat]).length > 0
+          );
+          if (categories.some((cat) => CRITICAL_SIGNAL_CATEGORIES.has(cat))) {
+            scheduleBackupAuthDirToDb(authDir, 15_000);
+          } else if (categories.length > 0) {
+            scheduleBackupAuthDirToDb(authDir, 45_000);
+          }
+        },
+        ...(typeof rawAuthState.keys.clear === 'function'
+          ? { clear: rawAuthState.keys.clear.bind(rawAuthState.keys) }
+          : {}),
+      };
+      const authState = {
+        creds: rawAuthState.creds,
+        keys:
+          typeof makeCacheableSignalKeyStore === 'function'
+            ? makeCacheableSignalKeyStore(trackedKeyStore as any, logger)
+            : trackedKeyStore,
+      };
 
       if (s.cachedWaVersion && Date.now() - s.cachedWaVersionAtMs > WA_VERSION_CACHE_TTL_MS) {
         s.cachedWaVersion = null;
@@ -918,7 +1223,6 @@ export async function startWhatsAppQrConnection(
         updatedAt: new Date().toISOString(),
       };
 
-      const logger = pino({ level: 'silent' });
       const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: authState,
@@ -928,6 +1232,19 @@ export async function startWhatsAppQrConnection(
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => true,
         markOnlineOnConnect: false,
+        getMessage: async (key: any) => {
+          const id = key?.id ? String(key.id) : '';
+          if (!id) return undefined;
+          const cached = s.sentMessagesById.get(id);
+          if (!cached?.message) return undefined;
+          try {
+            return proto?.Message?.fromObject
+              ? proto.Message.fromObject(cached.message)
+              : cached.message;
+          } catch {
+            return cached.message;
+          }
+        },
       });
 
       s.sock = sock;
@@ -1000,6 +1317,11 @@ export async function startWhatsAppQrConnection(
         }
 
         if (connection === 'close') {
+          if (s.isShuttingDown) {
+            stopLeaseHeartbeat();
+            s.sock = null;
+            return;
+          }
           const statusCode =
             (lastDisconnect?.error as any)?.output?.statusCode ||
             (lastDisconnect?.error as any)?.statusCode;
@@ -1012,6 +1334,7 @@ export async function startWhatsAppQrConnection(
             const freshLease = await readSocketLeaseFromDb(0);
             if (isAnotherInstanceActivelyHoldingLease(freshLease)) {
               s.replacedByAnotherInstance = true;
+              cancelPendingBackupTimer();
               s.state = {
                 ...s.state,
                 status: 'connected',
@@ -1021,6 +1344,7 @@ export async function startWhatsAppQrConnection(
               };
             } else {
               s.replacedByAnotherInstance = false;
+              cancelPendingBackupTimer();
               await releaseSocketLeaseInDb();
               await clearPendingQrInDb();
               await clearAuthFromDiskAndDb();
@@ -1037,6 +1361,7 @@ export async function startWhatsAppQrConnection(
             // Another Cloud Run instance took over the WhatsApp socket — do NOT ping-pong in a 2.5s loop!
             // Watchdog monitors DB_SOCKET_LEASE_KEY every 30s and automatically reclaims if that instance scales down.
             s.replacedByAnotherInstance = true;
+            cancelPendingBackupTimer();
             s.state = {
               ...s.state,
               status: 'connected',
@@ -1084,9 +1409,11 @@ export async function startWhatsAppQrConnection(
               setTimeout(() => {
                 void (async () => {
                   try {
+                    if (s.isShuttingDown) return;
                     const freshLease = await readSocketLeaseFromDb(0);
                     if (isAnotherInstanceActivelyHoldingLease(freshLease)) {
                       s.replacedByAnotherInstance = true;
+                      cancelPendingBackupTimer();
                       s.state = {
                         ...s.state,
                         status: 'connected',
@@ -1141,6 +1468,9 @@ export async function startWhatsAppQrConnection(
         }
 
         const msgId = String(m.key.id || '');
+        if (!opts.isHistorySync && m.key.fromMe && msgId && m.message && !s.sentMessagesById.has(msgId)) {
+          rememberOutboundMessageForRetry(msgId, m.message);
+        }
         if (msgId && s.sentMessageIds.has(msgId)) {
           // Already recorded when sent from Omnichannel Live Chat Hub
           return;
@@ -1839,6 +2169,7 @@ export async function disconnectWhatsAppQrSession(clearFiles = true): Promise<Wh
   }
   const s = getSingleton();
   s.consecutiveCloseFailures = 0;
+  cancelPendingBackupTimer();
   stopLeaseHeartbeat();
   cleanupRelayPgClient();
   await releaseSocketLeaseInDb();
@@ -2367,9 +2698,7 @@ async function executeLocalWhatsAppQrSend(params: {
           ...(caption ? { caption } : {}),
         });
         sentMediaCount++;
-        if (sent?.key?.id) {
-          s.sentMessageIds.add(String(sent.key.id));
-        }
+        rememberSentBaileysMessage(sent);
       }
       for (const { buf } of loadedVideos) {
         const caption = !captionSent && text ? text : undefined;
@@ -2380,9 +2709,7 @@ async function executeLocalWhatsAppQrSend(params: {
           ...(caption ? { caption } : {}),
         });
         sentMediaCount++;
-        if (sent?.key?.id) {
-          s.sentMessageIds.add(String(sent.key.id));
-        }
+        rememberSentBaileysMessage(sent);
       }
       for (const { att, buf } of loadedFiles) {
         const caption = !captionSent && text ? text : undefined;
@@ -2403,13 +2730,11 @@ async function executeLocalWhatsAppQrSend(params: {
           ...(caption ? { caption } : {}),
         });
         sentMediaCount++;
-        if (sent?.key?.id) {
-          s.sentMessageIds.add(String(sent.key.id));
-        }
+        rememberSentBaileysMessage(sent);
       }
       if (!captionSent && text) {
         const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
-        if (sent?.key?.id) s.sentMessageIds.add(String(sent.key.id));
+        rememberSentBaileysMessage(sent);
       }
       if (sentMediaCount === 0) {
         return {
@@ -2422,9 +2747,7 @@ async function executeLocalWhatsAppQrSend(params: {
 
     if (text) {
       const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
-      if (sent?.key?.id) {
-        s.sentMessageIds.add(String(sent.key.id));
-      }
+      rememberSentBaileysMessage(sent);
       return { ok: true };
     }
 

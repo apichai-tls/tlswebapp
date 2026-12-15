@@ -5530,7 +5530,19 @@ const BLOCKED_CLIENT_SETTING_KEYS = new Set([
   'auth_session_revocations',
   'rider_daily_reset_date',
   'whatsapp_baileys_auth_backup',
+  'whatsapp_qr_recent_sent_msgs',
+  'whatsapp_qr_socket_lease',
+  'whatsapp_qr_pending_qr',
 ]);
+
+function isBlockedInternalSettingKey(key: string): boolean {
+  return (
+    BLOCKED_CLIENT_SETTING_KEYS.has(key) ||
+    key.startsWith('rider_gps_at:') ||
+    key.startsWith('wa_qr_relay_') ||
+    key.startsWith('TLS_LINE_REPLY_TOKEN:')
+  );
+}
 
 function isAdminOnlySettingKey(key: string): boolean {
   if (!key) return true;
@@ -5559,7 +5571,7 @@ function isAdminOnlySettingKey(key: string): boolean {
 
 export async function updateSettingAction(key: string, value: string, options?: { baseValue?: string }) {
   const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
-  if (BLOCKED_CLIENT_SETTING_KEYS.has(key) || key.startsWith('rider_gps_at:')) {
+  if (isBlockedInternalSettingKey(key)) {
     throw new Error('Forbidden: Protected internal system setting cannot be modified directly');
   }
   if (isAdminOnlySettingKey(key) && !isAdminOrSuperadmin(authUser)) {
@@ -5743,7 +5755,7 @@ export async function updateSettingsBatchAction(entries: Record<string, string>)
 
   for (const [key, rawVal] of Object.entries(entries || {})) {
     if (!key) continue;
-    if (BLOCKED_CLIENT_SETTING_KEYS.has(key) || key.startsWith('rider_gps_at:')) {
+    if (isBlockedInternalSettingKey(key)) {
       throw new Error(`Forbidden: Protected internal system setting (${key})`);
     }
     if (isAdminOnlySettingKey(key) && !isAdminOrSuperadmin(authUser)) {
