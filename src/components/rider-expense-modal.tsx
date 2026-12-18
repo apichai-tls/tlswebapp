@@ -141,16 +141,17 @@ export function RiderExpenseModal({
   }, [open, riderId, ownPlate, managers.length, categories, orderedVehiclePlates]);
 
   const handleUploadReceiptFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    const fileList = files ? Array.from(files) : [];
+    if (fileList.length === 0) return;
     setIsUploading(true);
     try {
       const uploaded: string[] = [];
-      for (let i = 0; i < files.length; i++) {
-        const raw = files[i];
+      for (let i = 0; i < fileList.length; i++) {
+        const raw = fileList[i];
         let uploadFile: File = raw;
         try {
           const compressed = await compressRiderImage(raw, {
-            fileName: `receipt-${Date.now()}-${i}`,
+            fileName: `expense-${Date.now()}-${i}`,
           });
           uploadFile = compressed.file;
           URL.revokeObjectURL(compressed.previewUrl);
@@ -158,7 +159,7 @@ export function RiderExpenseModal({
           // fallback to original file
         }
 
-        const subType = `petty-cash-receipt-${Date.now()}-${i}`;
+        const subType = "receipts";
         let publicUrl = "";
         try {
           const urlRes = await fetch("/api/upload-url", {

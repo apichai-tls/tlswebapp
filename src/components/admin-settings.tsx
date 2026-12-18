@@ -643,21 +643,28 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
     try {
       let publicUrl = "";
       try {
+        const contentType = file.type || "image/png";
         const res = await fetch("/api/upload-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             entityType: "system",
             entityId: "wise_qr",
+            subType: "qr_wise",
             fileName: file.name,
-            mimeType: file.type,
-            fileSize: file.size,
+            contentType,
           }),
         });
         if (res.ok) {
           const { uploadUrl, publicUrl: gcsUrl } = await res.json();
-          await fetch(uploadUrl, { method: "PUT", body: file, headers: { "Content-Type": file.type } });
-          publicUrl = gcsUrl;
+          const putRes = await fetch(uploadUrl, {
+            method: "PUT",
+            body: file,
+            headers: { "Content-Type": contentType },
+          });
+          if (putRes.ok && gcsUrl) {
+            publicUrl = gcsUrl;
+          }
         }
       } catch {
         // GCS unavailable - fallback to local
@@ -666,10 +673,14 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
       if (!publicUrl) {
         const formData = new FormData();
         formData.append("file", file);
-        formData.append("subType", "wise_qr");
+        formData.append("entityType", "system");
+        formData.append("entityId", "wise_qr");
+        formData.append("subType", "qr_wise");
         const res = await fetch("/api/upload-local", { method: "POST", body: formData });
-        const data = await res.json();
-        publicUrl = data.publicUrl || "";
+        if (res.ok) {
+          const data = await res.json();
+          publicUrl = data.publicUrl || "";
+        }
       }
 
       if (publicUrl) {

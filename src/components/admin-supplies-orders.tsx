@@ -1644,7 +1644,7 @@ export function AdminSuppliesOrders({ currentUser, shops = [], jobs = [] }: Admi
       fd.append('file', new File([uploadBlob], fileName, { type: uploadBlob.type || 'image/jpeg' }));
       fd.append('entityType', 'system');
       fd.append('entityId', `supply-${Date.now()}`);
-      fd.append('subType', 'supply_receipt');
+      fd.append('subType', 'receipts_supply');
       const uploadRes = await fetch('/api/upload-local', { method: 'POST', body: fd });
       if (uploadRes.ok) {
         const uploadJson = await uploadRes.json();
