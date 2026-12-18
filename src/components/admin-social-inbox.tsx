@@ -19,6 +19,7 @@ import {
   ShoppingBag,
   ChevronRight,
   Link2,
+  Unlink,
   CheckCircle2,
   MessageCircle,
   X,
@@ -484,6 +485,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
   // Modal 3: Link Conversation to CRM Customer / Create New CRM Customer
   const [isLinkCustomerOpen, setIsLinkCustomerOpen] = useState(false);
   const [linkCustomerSearch, setLinkCustomerSearch] = useState('');
+  const [confirmingUnlink, setConfirmingUnlink] = useState(false);
   const [isCreateCustomerOpen, setIsCreateCustomerOpen] = useState(false);
 
   // Modal 4: Channel Settings & Webhook Configuration
@@ -1277,7 +1279,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
 
   const [lineQuotaTickMs, setLineQuotaTickMs] = useState<number>(() => Date.now());
   useEffect(() => {
-    if (activeConversation?.channel !== 'line') return;
+    if (activeConversation?.channel !== 'line' && activeConversation?.channel !== 'whatsapp') return;
     setLineQuotaTickMs(Date.now());
     const t = setInterval(() => setLineQuotaTickMs(Date.now()), 30_000);
     return () => clearInterval(t);
@@ -1294,6 +1296,60 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       .filter((m) => m.conversationId === selectedConvId)
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
   }, [messages, selectedConvId]);
+
+  const wa24hWindowStatus = useMemo(() => {
+    if (activeConversation?.channel !== 'whatsapp') return null;
+    let latestInboundMs = 0;
+    for (let i = activeMessages.length - 1; i >= 0; i--) {
+      if (activeMessages[i].direction === 'inbound') {
+        latestInboundMs = new Date(activeMessages[i].createdAt).getTime();
+        break;
+      }
+    }
+    const CLOUD_WINDOW_MS = 23 * 60 * 60 * 1000;
+    if (latestInboundMs > 0 && Number.isFinite(latestInboundMs)) {
+      const elapsedMs = lineQuotaTickMs - latestInboundMs;
+      if (elapsedMs < CLOUD_WINDOW_MS) {
+        const remainingHours = Math.max(
+          1,
+          Math.ceil((CLOUD_WINDOW_MS - elapsedMs) / (60 * 60 * 1000))
+        );
+        return { mode: 'cloud_24h' as const, remainingHours };
+      }
+      return { mode: 'wa_qr_outside_24h' as const, neverInbound: false };
+    }
+    return { mode: 'wa_qr_outside_24h' as const, neverInbound: true };
+  }, [activeConversation?.channel, activeMessages, lineQuotaTickMs]);
+
+  const activeWaRetryWarnMessages = useMemo(() => {
+    if (activeConversation?.channel !== 'whatsapp') return [];
+    const cutoffMs = lineQuotaTickMs - 2 * 60 * 60 * 1000;
+    const warned: typeof activeMessages = [];
+    let latestWarnMs = 0;
+    for (const m of activeMessages) {
+      const ts = new Date(m.createdAt).getTime();
+      if (
+        m.direction === 'outbound' &&
+        m.status !== 'failed' &&
+        m.externalError?.startsWith('[WA_RETRY_WARN]') &&
+        ts >= cutoffMs
+      ) {
+        warned.push(m);
+        if (ts > latestWarnMs) latestWarnMs = ts;
+      }
+    }
+    if (warned.length === 0) return [];
+    const hasNewerAck = activeMessages.some((m) => {
+      const ts = new Date(m.createdAt).getTime();
+      if (ts <= latestWarnMs) return false;
+      return (
+        m.direction === 'inbound' ||
+        (m.direction === 'outbound' &&
+          (m.deliveryMethod === 'social_api' || m.senderName === 'Admin (WhatsApp App)'))
+      );
+    });
+    return hasNewerAck ? [] : warned;
+  }, [activeConversation?.channel, activeMessages, lineQuotaTickMs]);
 
   const prevScrolledConvIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -2005,6 +2061,9 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
     if (activeConversation.customerId) {
       const found = customerIndex.byId.get(activeConversation.customerId);
       if (found) return found;
+    }
+    if (!activeConversation.customerId && activeConversation.tags?.includes('crm_unlinked')) {
+      return null;
     }
     if (activeConversation.channel === 'line' && activeConversation.externalContactId) {
       const byLineId = customerIndex.byLineId.get(activeConversation.externalContactId.trim());
@@ -2908,15 +2967,54 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
               </div>
             )}
             {isOutbound && msg.status !== 'failed' && msg.externalError && (
-              <div className="flex items-center gap-1 mt-1 px-1 text-[10px] text-amber-600 font-bold">
-                ⏳ {msg.externalError}
-              </div>
+              msg.externalError.startsWith('[WA_RETRY_WARN]') ? (
+                <div className="flex items-center gap-1.5 mt-1 px-2 py-1 rounded-lg bg-amber-50 border border-amber-300/90 text-[10.5px] text-amber-900 font-bold flex-wrap justify-end max-w-[90%]">
+                  <span>⚠️ {msg.externalError.replace(/^\[WA_RETRY_WARN\]\s*/, '')}</span>
+                  {activeConversation.channel === 'whatsapp' &&
+                    !isWhatsAppNonPhoneId(activeConversation.externalContactId) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openWhatsAppBridgeWindow(
+                              activeConversation.externalContactId,
+                              msg.text || '',
+                              'native_app'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-extrabold cursor-pointer"
+                        >
+                          <Smartphone size={10} />
+                          <span>ส่งซ้ำผ่าน WA App</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openWhatsAppBridgeWindow(
+                              activeConversation.externalContactId,
+                              msg.text || '',
+                              'companion_popup'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold cursor-pointer"
+                        >
+                          <AppWindow size={10} />
+                          <span>WA Web</span>
+                        </button>
+                      </>
+                    )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1 mt-1 px-1 text-[10px] text-amber-600 font-bold">
+                  ⏳ {msg.externalError}
+                </div>
+              )
             )}
           </div>
         </React.Fragment>
       );
     });
-  }, [activeMessages, activeConversation?.id, activeConversation?.channel, activeConversation?.contactName, linkedCustomer?.name, fontScale, expandedEmailSigIds, config?.email?.emailAddress, sendingMsg, retryingMsgId, handleRetryFailedMessage]);
+  }, [activeMessages, activeConversation?.id, activeConversation?.channel, activeConversation?.contactName, activeConversation?.externalContactId, linkedCustomer?.name, fontScale, expandedEmailSigIds, config?.email?.emailAddress, sendingMsg, retryingMsgId, handleRetryFailedMessage, openWhatsAppBridgeWindow]);
 
   // Pre-indexed O(1) Jobs lookup maps (eliminates linear scan over all jobs on every thread switch!)
   const jobsIndex = useMemo(() => {
@@ -3450,6 +3548,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
 
     // 1. Immediately update UI optimistically so Customer 360° reflects the link in 0ms
     setIsLinkCustomerOpen(false);
+    setConfirmingUnlink(false);
     setConversations((prev) =>
       prev.map((c) =>
         c.id === targetConvId
@@ -3460,6 +3559,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
               customerMemberId: customer.memberId ?? c.customerMemberId,
               customerWalletBalance: customer.creditBalance ?? c.customerWalletBalance,
               contactPhone: c.contactPhone || customer.phone || c.contactPhone,
+              tags: (c.tags || []).filter((t) => t !== 'crm_unlinked'),
             }
           : c
       )
@@ -3484,6 +3584,50 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
         prev.map((c) => (c.id === targetConvId ? prevConv : c))
       );
       toast.error(res.error || 'Failed to link customer');
+    }
+  };
+
+  // Unlink Conversation from CRM Customer
+  const handleUnlinkCustomer = async () => {
+    if (!activeConversation) return;
+    const prevConv = activeConversation;
+    const targetConvId = activeConversation.id;
+
+    setIsLinkCustomerOpen(false);
+    setConfirmingUnlink(false);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === targetConvId
+          ? {
+              ...c,
+              customerId: null,
+              customerName: null,
+              customerMemberId: null,
+              customerWalletBalance: 0,
+              tags: Array.from(new Set([...(c.tags || []), 'crm_unlinked'])),
+            }
+          : c
+      )
+    );
+
+    const res = await updateSocialConversationAction({
+      conversationId: targetConvId,
+      customerId: null,
+    });
+    if (res.success) {
+      if (res.conversation) {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === targetConvId ? res.conversation! : c))
+        );
+      } else if (res.conversations) {
+        setConversations(res.conversations);
+      }
+      toast.success('ปลดลิงก์ลูกค้า CRM เรียบร้อยแล้ว');
+    } else {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === targetConvId ? prevConv : c))
+      );
+      toast.error(res.error || 'Failed to unlink customer');
     }
   };
 
@@ -4873,6 +5017,59 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 )}
 
                 <div className="rounded-2xl border border-slate-200/95 bg-slate-50/75 focus-within:bg-white focus-within:border-emerald-500/80 focus-within:ring-3 focus-within:ring-emerald-500/12 shadow-2xs transition-all overflow-hidden">
+                  {/* WA QR Retry-Storm Alert Banner (when customer's phone keeps failing E2EE decrypt) */}
+                  {activeConversation.channel === 'whatsapp' &&
+                    activeWaRetryWarnMessages.length > 0 && (
+                      <div className="m-2 mb-0 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <ShieldAlert size={15} className="text-amber-600 shrink-0" />
+                          <span className="font-bold text-amber-950">
+                            ⚠️ พบ {activeWaRetryWarnMessages.length} ข้อความล่าสุดที่มือถือลูกค้าอาจยังถอดรหัสไม่ผ่าน (ติด Waiting)
+                          </span>
+                        </div>
+                        {!isWhatsAppNonPhoneId(activeConversation.externalContactId) && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const combinedText = activeWaRetryWarnMessages
+                                  .map((m) => (m.text || '').trim())
+                                  .filter(Boolean)
+                                  .join('\n');
+                                openWhatsAppBridgeWindow(
+                                  activeConversation.externalContactId,
+                                  combinedText,
+                                  'native_app'
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              <Smartphone size={11} />
+                              <span>ส่งซ้ำทั้งหมดผ่าน WA App</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const combinedText = activeWaRetryWarnMessages
+                                  .map((m) => (m.text || '').trim())
+                                  .filter(Boolean)
+                                  .join('\n');
+                                openWhatsAppBridgeWindow(
+                                  activeConversation.externalContactId,
+                                  combinedText,
+                                  'companion_popup'
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold cursor-pointer"
+                            >
+                              <AppWindow size={11} />
+                              <span>WA Web</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                   {/* Smart Handoff Alert Banner (when AI paused and requested staff attention) */}
                   {(Boolean(aiOverrides[activeConversation.id]?.handoffReason) ||
                     activeConversation.tags?.includes('ai_handoff')) && (
@@ -5234,6 +5431,25 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                           >
                             Desktop/Mobile App
                           </button>
+                          {wa24hWindowStatus && (
+                            wa24hWindowStatus.mode === 'cloud_24h' ? (
+                              <span
+                                className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10.5px] font-bold shrink-0"
+                                title="ลูกค้าเพิ่งทักเข้ามาใน 24 ชม. — ส่งผ่าน Official Cloud API อัตโนมัติ (ฟรี & ไม่ติด Waiting)"
+                              >
+                                <span>🟢 ใน 24 ชม. (Cloud API ~{wa24hWindowStatus.remainingHours}ชม.)</span>
+                              </span>
+                            ) : (
+                              <span
+                                className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-bold shrink-0"
+                                title="ลูกค้านอกหน้าต่าง 24 ชม. (0 บาท: ไม่ส่ง Template เสียเงิน) — ระบบจะส่งผ่าน WA QR หรือกดส่งผ่าน WA App/Web ได้ทันที"
+                              >
+                                <span>
+                                  🟠 {wa24hWindowStatus.neverInbound ? 'แชทใหม่' : 'เกิน 24 ชม.'} (ส่งผ่าน WA QR)
+                                </span>
+                              </span>
+                            )
+                          )}
                         </div>
                       )}
 
@@ -6407,7 +6623,13 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
       {/* ================================================================ */}
       {/* MODAL 3: LINK CONVERSATION TO CRM CUSTOMER                       */}
       {/* ================================================================ */}
-      <Dialog open={isLinkCustomerOpen} onOpenChange={setIsLinkCustomerOpen}>
+      <Dialog
+        open={isLinkCustomerOpen}
+        onOpenChange={(open) => {
+          setIsLinkCustomerOpen(open);
+          if (!open) setConfirmingUnlink(false);
+        }}
+      >
         <DialogContent className="sm:max-w-md rounded-2xl">
           <DialogHeader>
             <div className="flex items-center justify-between pr-6">
@@ -6420,6 +6642,7 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
                 variant="outline"
                 onClick={() => {
                   setIsLinkCustomerOpen(false);
+                  setConfirmingUnlink(false);
                   setIsCreateCustomerOpen(true);
                 }}
                 className="h-7 px-2.5 text-[10px] font-bold rounded-lg gap-1 cursor-pointer bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200"
@@ -6430,6 +6653,62 @@ export const AdminSocialInbox = React.memo(function AdminSocialInbox({
             </div>
           </DialogHeader>
           <div className="space-y-3">
+            {linkedCustomer && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Linked to
+                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-xs font-black text-slate-900 truncate">
+                      {linkedCustomer.name}
+                    </span>
+                    {linkedCustomer.memberId && (
+                      <Badge variant="outline" className="text-[9px] font-mono shrink-0">
+                        #{linkedCustomer.memberId}
+                      </Badge>
+                    )}
+                  </div>
+                  {linkedCustomer.phone && (
+                    <span className="text-[10px] text-slate-500 block truncate">
+                      {linkedCustomer.phone}
+                    </span>
+                  )}
+                </div>
+                {!confirmingUnlink ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setConfirmingUnlink(true)}
+                    className="h-7 px-2.5 text-[10px] font-bold rounded-lg gap-1 cursor-pointer border-rose-200 text-rose-600 hover:bg-rose-50 hover:text-rose-700 bg-white shrink-0"
+                  >
+                    <Unlink size={11} />
+                    <span>Unlink</span>
+                  </Button>
+                ) : (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleUnlinkCustomer}
+                      className="h-7 px-2.5 text-[10px] font-bold rounded-lg cursor-pointer bg-rose-600 hover:bg-rose-700 text-white"
+                    >
+                      ยืนยัน Unlink
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setConfirmingUnlink(false)}
+                      className="h-7 px-2 text-[10px] font-bold rounded-lg cursor-pointer bg-white"
+                    >
+                      ยกเลิก
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
             <Input
               value={linkCustomerSearch}
               onChange={(e) => setLinkCustomerSearch(e.target.value)}

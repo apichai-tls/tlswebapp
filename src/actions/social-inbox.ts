@@ -588,6 +588,14 @@ export async function getCustomerJobChatThreadsAction(input: {
       const unlinkedIds = rows
         .filter((r) => {
           if (r.customerId) return false;
+          if (r.tagsJson) {
+            try {
+              const parsedTags = JSON.parse(r.tagsJson);
+              if (Array.isArray(parsedTags) && parsedTags.includes('crm_unlinked')) {
+                return false;
+              }
+            } catch {}
+          }
           if (lineUid && r.externalContactId === lineUid) return true;
           const rowPhone = r.contactPhone || '';
           const rowExt = r.externalContactId || '';
@@ -1909,6 +1917,7 @@ export async function updateSocialConversationAction(input: {
     if (input.customerId !== undefined) {
       conv.customerId = input.customerId;
       if (input.customerId) {
+        conv.tags = (conv.tags || []).filter((t) => t !== 'crm_unlinked');
         const cust = await prisma.customer.findUnique({
           where: { id: input.customerId },
           select: {
@@ -1946,6 +1955,29 @@ export async function updateSocialConversationAction(input: {
       } else {
         conv.customerName = null;
         conv.customerMemberId = null;
+        conv.customerWalletBalance = 0;
+        conv.tags = Array.from(new Set([...(conv.tags || []), 'crm_unlinked']));
+        if (conv.channel === 'line' && isValidLineUserId(conv.externalContactId)) {
+          const targetLineId = conv.externalContactId;
+          await Promise.all([
+            prisma.customer
+              .updateMany({
+                where: { lineId: targetLineId },
+                data: { lineId: null },
+              })
+              .catch(() => {}),
+            prisma.lineContact
+              .updateMany({
+                where: { userId: targetLineId },
+                data: {
+                  linkedCustomerId: null,
+                  linkedCustomerName: null,
+                  linkedCustomerPhone: null,
+                },
+              })
+              .catch(() => {}),
+          ]);
+        }
       }
     }
 

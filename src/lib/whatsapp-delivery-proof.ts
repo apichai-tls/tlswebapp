@@ -427,6 +427,7 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
     let externalMessageId: string | undefined;
     let lastError: string | undefined;
     let waQrUncertain = false;
+    let waNotOnWhatsApp = false;
 
     const trySendCloud = async (allowTemplateFallback: boolean) => {
       if (!waCreds.isConfigured) return false;
@@ -465,18 +466,24 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
       if (qrRes.ok) {
         delivered = true;
         deliveryMethod = 'whatsapp_gateway_api';
+        if (qrRes.externalMessageId) {
+          externalMessageId = qrRes.externalMessageId;
+        }
         return true;
       }
       lastError = qrRes.error || lastError;
       if (qrRes.uncertain) {
         waQrUncertain = true;
       }
+      if (qrRes.notOnWhatsApp) {
+        waNotOnWhatsApp = true;
+      }
       return false;
     };
 
     if (waCreds.isConfigured && isWithinFreeCloudWindow) {
       // Priority 1 (inside free 24h window): Meta Cloud API (zero E2EE desync, auto-syncs to WA App)
-      await trySendCloud(!hasQrLinked);
+      await trySendCloud(false);
       // Priority 2: Direct WhatsApp QR fallback
       if (!delivered && hasQrLinked) {
         await trySendQr();
@@ -486,9 +493,9 @@ export async function sendDeliveryProofViaWhatsAppInternal(params: {
       if (hasQrLinked) {
         await trySendQr();
       }
-      // Priority 2: Meta Cloud API fallback (only if QR didn't deliver and isn't uncertain)
-      if (!delivered && !waQrUncertain && waCreds.isConfigured) {
-        await trySendCloud(true);
+      // Priority 2: Meta Cloud API fallback (locked 0-Baht: never auto-fire paid template)
+      if (!delivered && !waQrUncertain && !waNotOnWhatsApp && waCreds.isConfigured) {
+        await trySendCloud(false);
       }
     }
 

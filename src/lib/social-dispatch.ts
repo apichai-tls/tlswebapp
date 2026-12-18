@@ -256,6 +256,7 @@ export async function dispatchOutboundSocialMessageInternal(
       );
 
       let waQrSendUncertain = false;
+      let waNotOnWhatsApp = false;
       let waDelivered = false;
 
       const tryWaQr = async (): Promise<boolean> => {
@@ -269,12 +270,18 @@ export async function dispatchOutboundSocialMessageInternal(
         });
         deliveryMethod = 'whatsapp_gateway_api';
         if (qrRes.ok) {
+          if (qrRes.externalMessageId) {
+            externalMessageId = qrRes.externalMessageId;
+          }
           externalError = undefined;
           return true;
         }
         externalError = qrRes.error || 'WhatsApp QR send failed';
         if (qrRes.uncertain) {
           waQrSendUncertain = true;
+        }
+        if (qrRes.notOnWhatsApp) {
+          waNotOnWhatsApp = true;
         }
         return false;
       };
@@ -317,8 +324,8 @@ export async function dispatchOutboundSocialMessageInternal(
 
       if (preferCloudApiFirst) {
         // Priority 1 (within free 24h Customer Service Window): Meta Cloud API (zero E2EE desync, auto-syncs to WA App)
-        waDelivered = await tryCloudApi(!hasQrLinked);
-        // Priority 2: Direct WhatsApp QR fallback (skip paid template when free QR is linked)
+        waDelivered = await tryCloudApi(false);
+        // Priority 2: Direct WhatsApp QR fallback (skip paid template: 0-Baht guarantee)
         if (!waDelivered && hasQrLinked) {
           waDelivered = await tryWaQr();
         }
@@ -334,13 +341,13 @@ export async function dispatchOutboundSocialMessageInternal(
           waDelivered = await tryWaQr();
           if (waDelivered) {
             status = 'delivered';
-          } else if (!waQrSendUncertain && !canUseCloudApi) {
+          } else if (!waQrSendUncertain && (!canUseCloudApi || waNotOnWhatsApp)) {
             status = 'failed';
           }
         }
-        // Priority 2: Official Meta WhatsApp Business Cloud API
-        if (!waDelivered && !waQrSendUncertain && canUseCloudApi) {
-          waDelivered = await tryCloudApi(true);
+        // Priority 2: Official Meta WhatsApp Business Cloud API (locked 0-Baht: never auto-fire paid template)
+        if (!waDelivered && !waQrSendUncertain && !waNotOnWhatsApp && canUseCloudApi) {
+          waDelivered = await tryCloudApi(false);
           if (waDelivered) {
             status = 'delivered';
           } else {
@@ -355,6 +362,7 @@ export async function dispatchOutboundSocialMessageInternal(
         !preferCloudApiFirst &&
         !waDelivered &&
         !waQrSendUncertain &&
+        !waNotOnWhatsApp &&
         !canUseCloudApi &&
         config.whatsapp.mode === 'gateway_api' &&
         config.whatsapp.gatewayUrl?.trim() &&

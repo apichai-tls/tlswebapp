@@ -70,6 +70,19 @@ interface GlobalWhatsAppSingleton {
   cachedWaVersion: [number, number, number] | null;
   cachedWaVersionAtMs: number;
   consecutiveCloseFailures: number;
+  onWhatsAppCache: Map<string, { exists: boolean; checkedAtMs: number }>;
+  retryReceiptTracker: Map<
+    string,
+    {
+      count: number;
+      msgIds: Set<string>;
+      firstAtMs: number;
+      lastAtMs: number;
+      alertedMsgIds: Set<string>;
+      maxAlertedCount: number;
+    }
+  >;
+  warnedExternalMsgIds: Set<string>;
   cachedCredsMeta: {
     hasCreds: boolean;
     connectedPhone: string | null;
@@ -88,7 +101,7 @@ const PENDING_QR_TTL_MS = 65_000;
 const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const SENT_MESSAGE_CACHE_MAX = 1000;
 const SENT_MESSAGE_ID_DEDUP_MAX = 2000;
-const DB_RECENT_SENT_MAX_ITEMS = 60;
+const DB_RECENT_SENT_MAX_ITEMS = 120;
 const DB_RECENT_SENT_MAX_ENTRY_BYTES = 8 * 1024;
 const DB_RECENT_SENT_MAX_TOTAL_BYTES = 150 * 1024;
 const DB_RECENT_SENT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -140,6 +153,9 @@ function getSingleton(): GlobalWhatsAppSingleton {
       cachedWaVersion: null,
       cachedWaVersionAtMs: 0,
       consecutiveCloseFailures: 0,
+      onWhatsAppCache: new Map(),
+      retryReceiptTracker: new Map(),
+      warnedExternalMsgIds: new Set<string>(),
       cachedCredsMeta: null,
     };
   }
@@ -153,6 +169,9 @@ function getSingleton(): GlobalWhatsAppSingleton {
   if (!inst.externalIdToLidMap) inst.externalIdToLidMap = new Map<string, string>();
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
+  if (!inst.onWhatsAppCache) inst.onWhatsAppCache = new Map();
+  if (!inst.retryReceiptTracker) inst.retryReceiptTracker = new Map();
+  if (!inst.warnedExternalMsgIds) inst.warnedExternalMsgIds = new Set<string>();
   if (inst.backupScheduledForMs === undefined) inst.backupScheduledForMs = 0;
   if (inst.backupInFlight === undefined) inst.backupInFlight = null;
   if (inst.backupPendingAgain === undefined) inst.backupPendingAgain = false;
@@ -438,7 +457,8 @@ function isTrackedAuthFileName(name: string): boolean {
     name.startsWith('sender-key-') ||
     name.startsWith('device-list-') ||
     name.startsWith('tctoken-') ||
-    name.startsWith('identity-key-')
+    name.startsWith('identity-key-') ||
+    name.startsWith('message-secret-')
   );
 }
 
@@ -1149,6 +1169,7 @@ export async function startWhatsAppQrConnection(
         'sender-key',
         'lid-mapping',
         'device-list',
+        'message-secret',
       ]);
       const trackedKeyStore = {
         get: rawAuthState.keys.get.bind(rawAuthState.keys),
@@ -1468,7 +1489,16 @@ export async function startWhatsAppQrConnection(
         }
 
         const msgId = String(m.key.id || '');
-        if (!opts.isHistorySync && m.key.fromMe && msgId && m.message && !s.sentMessagesById.has(msgId)) {
+        if (
+          !opts.isHistorySync &&
+          m.key.fromMe &&
+          msgId &&
+          m.message &&
+          s.sentMessageIds.has(msgId) &&
+          !s.sentMessagesById.has(msgId) &&
+          !m.message?.protocolMessage &&
+          !m.message?.senderKeyDistributionMessage
+        ) {
           rememberOutboundMessageForRetry(msgId, m.message);
         }
         if (msgId && s.sentMessageIds.has(msgId)) {
@@ -1841,6 +1871,7 @@ export async function startWhatsAppQrConnection(
         } = await import('@/lib/social-inbox-internal');
 
         if (!fromMe) {
+          s.retryReceiptTracker.delete(remoteJid);
           if (m.key?.id && m.key?.remoteJid) {
             s.lastInboundKeys.set(resolvedExternalContactId, m.key);
             if (s.lastInboundKeys.size > 400) {
@@ -2030,7 +2061,63 @@ export async function startWhatsAppQrConnection(
               continue;
             }
             const status = item?.update?.status;
-            if (!key || key.fromMe) continue;
+            if (!key) continue;
+            if (key.fromMe) {
+              if (typeof status === 'number' && status >= 3 && key.id) {
+                const extMsgId = String(key.id);
+                if (key.remoteJid) {
+                  s.retryReceiptTracker.delete(String(key.remoteJid));
+                }
+                if (s.warnedExternalMsgIds.has(extMsgId)) {
+                  s.warnedExternalMsgIds.delete(extMsgId);
+                  try {
+                    const updatedWarnRows = await prisma.socialMessage.findMany({
+                      where: {
+                        externalMessageId: extMsgId,
+                        externalError: { startsWith: '[WA_RETRY_WARN]' },
+                      },
+                      select: { id: true, conversationId: true },
+                    });
+                    if (updatedWarnRows.length > 0) {
+                      const nextStatus = status >= 4 ? 'read' : 'delivered';
+                      await prisma.socialMessage.updateMany({
+                        where: { id: { in: updatedWarnRows.map((r) => r.id) } },
+                        data: { externalError: null, status: nextStatus },
+                      });
+                      const {
+                        findSocialConversationById,
+                        mapDbRowToMessage,
+                        bumpSocialStoreVersion,
+                      } = await import('@/lib/social-inbox-internal');
+                      const { publishOrderEvent } = await import('@/lib/realtime-bus');
+                      const version = await bumpSocialStoreVersion().catch(() => undefined);
+                      const lastRow = await prisma.socialMessage.findUnique({
+                        where: { id: updatedWarnRows[updatedWarnRows.length - 1].id },
+                      });
+                      if (lastRow) {
+                        const conv = await findSocialConversationById(lastRow.conversationId).catch(
+                          () => null
+                        );
+                        await publishOrderEvent({
+                          type: 'social.updated',
+                          jobId: `__SOCIAL_WA_RETRY_CLEAR_${lastRow.id}_${Date.now()}`,
+                          updatedAt: new Date(),
+                          socialPayload: {
+                            kind: 'message',
+                            conversation: conv ?? undefined,
+                            message: mapDbRowToMessage(lastRow),
+                            version,
+                          },
+                        }).catch(() => {});
+                      }
+                    }
+                  } catch (clearErr) {
+                    console.warn('[WhatsApp QR Bridge] Failed to clear retry warning on ACK:', clearErr);
+                  }
+                }
+              }
+              continue;
+            }
             if (typeof status !== 'number' || status < 4) continue;
             const jid = String(key.remoteJid || '');
             if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) {
@@ -2128,6 +2215,226 @@ export async function startWhatsAppQrConnection(
           console.warn('[WhatsApp QR Bridge] messaging-history.set handler error:', err);
         }
       });
+
+      // Read-only Retry-Storm detector: flags outbound WA QR messages in Social Inbox when the
+      // customer's phone keeps sending Signal retry receipts (meaning "Waiting for this message" E2EE failure).
+      if (typeof (sock as any)?.ws?.on === 'function') {
+        (sock as any).ws.on('CB:receipt', async (node: any) => {
+          try {
+            if (node?.attrs?.type !== 'retry') return;
+            const fromAttr = String(node.attrs.from || '');
+            const participantAttr = String(node.attrs.participant || '');
+            const peerJid = participantAttr || fromAttr;
+            if (
+              !peerJid ||
+              fromAttr.endsWith('@g.us') ||
+              fromAttr.endsWith('@broadcast') ||
+              fromAttr.endsWith('@newsletter') ||
+              fromAttr === 'status@broadcast'
+            ) {
+              return;
+            }
+            const peerUserDigits = peerJid.split('@')[0].split(':')[0].trim();
+            const mePnUser = String(sock.user?.id || '').split('@')[0].split(':')[0].trim();
+            const meLidUser = String(sock.user?.lid || '').split('@')[0].split(':')[0].trim();
+            if (!peerUserDigits || peerUserDigits === mePnUser || (meLidUser && peerUserDigits === meLidUser)) {
+              return;
+            }
+
+            const contentArr = Array.isArray(node.content) ? node.content : [];
+            const retryChild = contentArr.find((c: any) => c?.tag === 'retry');
+            const retryCount = Number(retryChild?.attrs?.count) || 1;
+            const msgIdSet = new Set<string>();
+            if (node.attrs.id) msgIdSet.add(String(node.attrs.id));
+            const listContainer = contentArr.find((c: any) => c?.tag === 'list') || contentArr[0];
+            if (Array.isArray(listContainer?.content)) {
+              for (const child of listContainer.content) {
+                if (child?.tag === 'item' && child?.attrs?.id) {
+                  msgIdSet.add(String(child.attrs.id));
+                }
+              }
+            }
+            const msgIds = Array.from(msgIdSet).filter(Boolean);
+            const nowMs = Date.now();
+            const WINDOW_MS = 10 * 60 * 1000;
+
+            let tracker = s.retryReceiptTracker.get(peerJid);
+            if (!tracker || nowMs - tracker.lastAtMs > WINDOW_MS) {
+              tracker = {
+                count: 0,
+                msgIds: new Set<string>(),
+                firstAtMs: nowMs,
+                lastAtMs: nowMs,
+                alertedMsgIds: new Set<string>(),
+                maxAlertedCount: 0,
+              };
+            }
+            tracker.count += 1;
+            tracker.lastAtMs = nowMs;
+            for (const id of msgIds) tracker.msgIds.add(id);
+            s.retryReceiptTracker.set(peerJid, tracker);
+            while (s.retryReceiptTracker.size > 500) {
+              const oldest = s.retryReceiptTracker.keys().next().value;
+              if (oldest) s.retryReceiptTracker.delete(oldest);
+              else break;
+            }
+
+            const effectiveCount = Math.max(retryCount, tracker.count);
+            if (effectiveCount < 2) return;
+
+            const hasUnalertedId = msgIds.some((id) => !tracker!.alertedMsgIds.has(id));
+            const escalatedEnough = effectiveCount - tracker.maxAlertedCount >= 2;
+            if (!hasUnalertedId && !escalatedEnough) return;
+
+            for (const id of msgIds) tracker.alertedMsgIds.add(id);
+            tracker.maxAlertedCount = effectiveCount;
+
+            const warningText = `[WA_RETRY_WARN] ลูกค้าอาจไม่เห็นข้อความนี้ (มือถือลูกค้าถอดรหัสไม่ผ่าน - Retry x${effectiveCount}) แนะนำกดส่งซ้ำผ่าน WA App`;
+
+            let matchedMessages: Array<{
+              id: string;
+              conversationId: string;
+              externalMessageId: string | null;
+            }> = [];
+
+            if (tracker.msgIds.size > 0) {
+              matchedMessages = await prisma.socialMessage.findMany({
+                where: {
+                  channel: 'whatsapp',
+                  direction: 'outbound',
+                  externalMessageId: { in: Array.from(tracker.msgIds) },
+                },
+                select: { id: true, conversationId: true, externalMessageId: true },
+              });
+            }
+
+            // Resolve conversation by phone/LID so a burst of welcome bubbles in the last 15 mins are all flagged together
+            let resolvedExtId = '';
+            const resolvedDigits = await resolvePhoneDigitsAsync(
+              sock,
+              peerJid,
+              node?.attrs?.sender_pn,
+              []
+            ).catch(() => '');
+            if (resolvedDigits && resolvedDigits.length >= 6) {
+              resolvedExtId = resolvedDigits;
+            }
+            if (peerJid.endsWith('@lid')) {
+              const lidKey = extractWhatsAppLidDigits(peerJid);
+              const mappedExt = lidKey ? s.lidToExternalIdMap.get(lidKey) : '';
+              if (mappedExt) resolvedExtId = mappedExt;
+            }
+
+            const targetConvIds = new Set<string>(matchedMessages.map((m) => m.conversationId));
+            if (targetConvIds.size === 0 && resolvedExtId) {
+              const cleanDigits = resolvedExtId.replace(/\D/g, '');
+              const convCandidates = await prisma.socialConversation.findMany({
+                where: {
+                  channel: 'whatsapp',
+                  OR: [
+                    { externalContactId: resolvedExtId },
+                    ...(cleanDigits
+                      ? [
+                          { externalContactId: cleanDigits },
+                          { externalContactId: `+${cleanDigits}` },
+                          ...(cleanDigits.length >= 9
+                            ? [{ externalContactId: { endsWith: cleanDigits.slice(-9) } }]
+                            : []),
+                        ]
+                      : []),
+                  ],
+                },
+                select: { id: true, externalContactId: true },
+                take: 10,
+              });
+              for (const c of convCandidates) {
+                const cDigits = String(c.externalContactId || '').replace(/\D/g, '');
+                if (
+                  c.externalContactId === resolvedExtId ||
+                  (cleanDigits.length >= 9 &&
+                    (cDigits === cleanDigits || cDigits.endsWith(cleanDigits.slice(-9))))
+                ) {
+                  targetConvIds.add(c.id);
+                }
+              }
+            }
+
+            if (targetConvIds.size > 0) {
+              const recentBurstMsgs = await prisma.socialMessage.findMany({
+                where: {
+                  conversationId: { in: Array.from(targetConvIds) },
+                  channel: 'whatsapp',
+                  direction: 'outbound',
+                  deliveryMethod: 'whatsapp_gateway_api',
+                  createdAt: { gte: new Date(nowMs - 15 * 60 * 1000) },
+                },
+                select: { id: true, conversationId: true, externalMessageId: true, status: true },
+              });
+              const seenIds = new Set(matchedMessages.map((m) => m.id));
+              for (const rm of recentBurstMsgs) {
+                if (rm.status !== 'read' && rm.status !== 'failed' && !seenIds.has(rm.id)) {
+                  seenIds.add(rm.id);
+                  matchedMessages.push({
+                    id: rm.id,
+                    conversationId: rm.conversationId,
+                    externalMessageId: rm.externalMessageId,
+                  });
+                }
+              }
+            }
+
+            if (matchedMessages.length === 0) return;
+
+            const idsToUpdate = matchedMessages.map((m) => m.id);
+            await prisma.socialMessage.updateMany({
+              where: {
+                id: { in: idsToUpdate },
+                status: { notIn: ['failed', 'read'] },
+              },
+              data: { externalError: warningText },
+            });
+
+            for (const m of matchedMessages) {
+              if (m.externalMessageId) {
+                s.warnedExternalMsgIds.add(m.externalMessageId);
+                while (s.warnedExternalMsgIds.size > 500) {
+                  const oldest = s.warnedExternalMsgIds.values().next().value;
+                  if (oldest) s.warnedExternalMsgIds.delete(oldest);
+                  else break;
+                }
+              }
+            }
+
+            const {
+              findSocialConversationById,
+              mapDbRowToMessage,
+              bumpSocialStoreVersion,
+            } = await import('@/lib/social-inbox-internal');
+            const { publishOrderEvent } = await import('@/lib/realtime-bus');
+            const version = await bumpSocialStoreVersion().catch(() => undefined);
+            const latestRow = await prisma.socialMessage.findFirst({
+              where: { id: { in: idsToUpdate } },
+              orderBy: { createdAt: 'desc' },
+            });
+            if (latestRow) {
+              const conv = await findSocialConversationById(latestRow.conversationId).catch(() => null);
+              await publishOrderEvent({
+                type: 'social.updated',
+                jobId: `__SOCIAL_WA_RETRY_WARN_${latestRow.id}_${effectiveCount}`,
+                updatedAt: new Date(),
+                socialPayload: {
+                  kind: 'message',
+                  conversation: conv ?? undefined,
+                  message: mapDbRowToMessage(latestRow),
+                  version,
+                },
+              }).catch(() => {});
+            }
+          } catch (retryDetectErr) {
+            console.warn('[WhatsApp QR Bridge] Retry-storm detector error:', retryDetectErr);
+          }
+        });
+      }
 
       // Wait briefly up to 3.5s so if QR is generated immediately, the first call already returns it
       for (let i = 0; i < 14; i++) {
@@ -2364,6 +2671,8 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
 export interface WhatsAppQrSendResult {
   ok: boolean;
   error?: string;
+  externalMessageId?: string;
+  notOnWhatsApp?: boolean;
   /**
    * The live QR holder accepted (claimed) the message but no result arrived in time.
    * It may already be delivered — callers MUST NOT fall back to Cloud API (would duplicate the message).
@@ -2373,7 +2682,7 @@ export interface WhatsAppQrSendResult {
 
 async function reconcileLateWhatsAppQrRelayResult(
   messageId: string,
-  sendRes: { ok: boolean; error?: string }
+  sendRes: { ok: boolean; error?: string; externalMessageId?: string }
 ): Promise<void> {
   try {
     const cleanId = (messageId || '').trim();
@@ -2403,7 +2712,11 @@ async function reconcileLateWhatsAppQrRelayResult(
     const updatedRow = await prisma.socialMessage.update({
       where: { id: cleanId },
       data: sendRes.ok
-        ? { status: 'delivered', externalError: null }
+        ? {
+            status: 'delivered',
+            externalError: null,
+            ...(sendRes.externalMessageId ? { externalMessageId: sendRes.externalMessageId } : {}),
+          }
         : {
             status: 'failed',
             externalError: sendRes.error || 'WhatsApp QR send failed',
@@ -2618,6 +2931,56 @@ async function executeLocalWhatsAppQrSend(params: {
         return { ok: false, error: 'Invalid WhatsApp phone number' };
       }
       jid = `${e164}@s.whatsapp.net`;
+
+      // Pre-check whether this phone number is registered on WhatsApp (only when not already known)
+      let knownLid = s.externalIdToLidMap.has(e164);
+      if (!knownLid) {
+        for (const mappedPhone of s.lidToPhoneMap.values()) {
+          if (mappedPhone === e164) {
+            knownLid = true;
+            break;
+          }
+        }
+      }
+      if (!knownLid) {
+        const nowMs = Date.now();
+        const cachedCheck = s.onWhatsAppCache.get(e164);
+        const cacheTtlMs = cachedCheck?.exists ? 24 * 60 * 60 * 1000 : 30 * 60 * 1000;
+        if (cachedCheck && nowMs - cachedCheck.checkedAtMs < cacheTtlMs) {
+          if (!cachedCheck.exists) {
+            return {
+              ok: false,
+              notOnWhatsApp: true,
+              error: 'เบอร์นี้ไม่ได้ลงทะเบียน WhatsApp (ไม่พบบัญชีบน WhatsApp)',
+            };
+          }
+        } else if (typeof s.sock.onWhatsApp === 'function') {
+          try {
+            const checkRes = await Promise.race([
+              s.sock.onWhatsApp(jid),
+              new Promise<null>((r) => setTimeout(() => r(null), 3000)),
+            ]);
+            if (Array.isArray(checkRes)) {
+              const exists = Boolean(checkRes.length > 0 && checkRes[0]?.exists);
+              s.onWhatsAppCache.set(e164, { exists, checkedAtMs: nowMs });
+              while (s.onWhatsAppCache.size > 2000) {
+                const oldest = s.onWhatsAppCache.keys().next().value;
+                if (oldest) s.onWhatsAppCache.delete(oldest);
+                else break;
+              }
+              if (!exists) {
+                return {
+                  ok: false,
+                  notOnWhatsApp: true,
+                  error: 'เบอร์นี้ไม่ได้ลงทะเบียน WhatsApp (ไม่พบบัญชีบน WhatsApp)',
+                };
+              }
+            }
+          } catch {
+            // Non-fatal: transient USync error falls through to sendMessage
+          }
+        }
+      }
     }
     const text = (params.text || '').trim();
     const imageAtts = (params.attachments || []).filter((a) => a.type === 'image' && a.url);
@@ -2690,6 +3053,7 @@ async function executeLocalWhatsAppQrSend(params: {
 
       let captionSent = false;
       let sentMediaCount = 0;
+      let lastSentId: string | undefined;
       for (const { buf } of loadedImages) {
         const caption = !captionSent && text ? text : undefined;
         if (caption) captionSent = true;
@@ -2697,6 +3061,7 @@ async function executeLocalWhatsAppQrSend(params: {
           image: buf,
           ...(caption ? { caption } : {}),
         });
+        if (sent?.key?.id) lastSentId = String(sent.key.id);
         sentMediaCount++;
         rememberSentBaileysMessage(sent);
       }
@@ -2708,6 +3073,7 @@ async function executeLocalWhatsAppQrSend(params: {
           mimetype: 'video/mp4',
           ...(caption ? { caption } : {}),
         });
+        if (sent?.key?.id) lastSentId = String(sent.key.id);
         sentMediaCount++;
         rememberSentBaileysMessage(sent);
       }
@@ -2729,11 +3095,13 @@ async function executeLocalWhatsAppQrSend(params: {
           fileName,
           ...(caption ? { caption } : {}),
         });
+        if (sent?.key?.id) lastSentId = String(sent.key.id);
         sentMediaCount++;
         rememberSentBaileysMessage(sent);
       }
       if (!captionSent && text) {
         const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
+        if (sent?.key?.id) lastSentId = String(sent.key.id);
         rememberSentBaileysMessage(sent);
       }
       if (sentMediaCount === 0) {
@@ -2742,13 +3110,14 @@ async function executeLocalWhatsAppQrSend(params: {
           error: 'Failed to load or send attachment via WhatsApp QR',
         };
       }
-      return { ok: true };
+      return { ok: true, externalMessageId: lastSentId };
     }
 
     if (text) {
       const sent = await sendBaileysMessageWithTimeout(s.sock, jid, { text });
+      const lastSentId = sent?.key?.id ? String(sent.key.id) : undefined;
       rememberSentBaileysMessage(sent);
-      return { ok: true };
+      return { ok: true, externalMessageId: lastSentId };
     }
 
     return { ok: false, error: 'Nothing to send' };
