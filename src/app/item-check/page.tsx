@@ -6,6 +6,7 @@ import { ProtectedRoute } from "@/components/protected-route";
 import { useJobs } from "@/lib/use-jobs";
 import { shopStore, settingsStore, type Job } from "@/lib/store";
 import { useAuth } from "@/providers/auth-provider";
+import { getClientAuthHeaders } from "@/lib/client-auth";
 import { formatJobDisplayId } from "@/lib/utils";
 import { FitScreenToggle } from "@/components/fit-screen-toggle";
 import {
@@ -280,7 +281,14 @@ export function ItemCheckDepartmentStation({
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await fetch("/api/db?force=1", { cache: "no-store" });
+      await workspaceFlushRef.current?.();
+      if (typeof caches !== "undefined") {
+        await caches.delete("tls-cache").catch(() => {});
+      }
+      await fetch("/api/db?fresh=true", {
+        cache: "no-store",
+        headers: getClientAuthHeaders(),
+      });
       window.location.reload();
     } finally {
       setIsRefreshing(false);

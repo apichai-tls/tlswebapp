@@ -1,13 +1,14 @@
 import crypto from 'crypto';
 import { Client } from 'pg';
 import { prisma } from '@/lib/prisma';
-import { dbCache, invalidateDbCache, primeJobCache, primeCustomerCache, sanitizeCustomerRecord, getOrFetchJobById } from '@/lib/db-cache';
+import { dbCache, invalidateDbCache, primeJobCache, primeCustomerCache, patchSettingsInCache, sanitizeCustomerRecord, getOrFetchJobById } from '@/lib/db-cache';
 
 export interface RealtimeOrderEvent {
   eventId: string;
-  type: 'job.created' | 'job.updated' | 'customer.updated' | 'shift.updated' | 'social.updated';
+  type: 'job.created' | 'job.updated' | 'customer.updated' | 'shift.updated' | 'social.updated' | 'setting.updated';
   jobId?: string;
   customerId?: string;
+  settingKey?: string;
   customer?: any;
   revision: number; // epoch ms of updatedAt
   updatedAt: string; // ISO string
@@ -85,9 +86,12 @@ const bus: RealtimeBusState = globalForRealtime.__tlsRealtimeBus || {
 globalForRealtime.__tlsRealtimeBus = bus;
 
 function recordAndDispatchLocal(event: RealtimeOrderEvent, fromRemoteInstance: boolean) {
-  const dedupKey = event.jobId
-    ? `job:${event.jobId}:${event.revision}`
-    : `${event.type}:${event.customerId || ''}:${event.revision}`;
+  const dedupKey =
+    event.type === 'setting.updated'
+      ? `setting:${event.settingKey || ''}:${event.revision}`
+      : event.jobId
+      ? `job:${event.jobId}:${event.revision}`
+      : `${event.type}:${event.customerId || ''}:${event.revision}`;
 
   const now = Date.now();
   if (bus.seenEventKeys.has(dedupKey)) {
@@ -102,7 +106,10 @@ function recordAndDispatchLocal(event: RealtimeOrderEvent, fromRemoteInstance: b
     }
   }
 
-  if (event.revision > bus.lastWatermarkMs) {
+  if (
+    (event.type === 'job.created' || event.type === 'job.updated' || event.type === 'customer.updated') &&
+    event.revision > bus.lastWatermarkMs
+  ) {
     bus.lastWatermarkMs = event.revision;
   }
 
@@ -113,6 +120,24 @@ function recordAndDispatchLocal(event: RealtimeOrderEvent, fromRemoteInstance: b
       import('@/lib/social-inbox-internal')
         .then((m) => m.invalidateSocialStoreCache())
         .catch(() => {});
+    } else if (event.type === 'setting.updated') {
+      if (event.settingKey) {
+        const key = event.settingKey;
+        prisma.setting
+          .findUnique({ where: { key }, select: { value: true } })
+          .then((row) => {
+            if (row && typeof row.value === 'string') {
+              patchSettingsInCache({ [key]: row.value });
+            } else {
+              invalidateDbCache('master');
+            }
+          })
+          .catch(() => {
+            invalidateDbCache('master');
+          });
+      } else {
+        invalidateDbCache('master');
+      }
     } else if (event.jobId) {
       const existingMicro = dbCache.jobRevisionCache.get(event.jobId);
       if (existingMicro && existingMicro.revision < event.revision) {
@@ -411,10 +436,11 @@ export function getBufferedOrderEventsSince(sinceRevisionMs: number): RealtimeOr
  * Automatically updates local revision micro-cache and broadcasts across all Cloud Run instances via PostgreSQL NOTIFY.
  */
 export async function publishOrderEvent(params: {
-  type?: 'job.created' | 'job.updated' | 'customer.updated' | 'shift.updated' | 'social.updated';
+  type?: 'job.created' | 'job.updated' | 'customer.updated' | 'shift.updated' | 'social.updated' | 'setting.updated';
   job?: any;
   jobId?: string;
   customerId?: string;
+  settingKey?: string;
   updatedAt?: Date | string | number;
   branchId?: string | null;
   brand?: string | null;
@@ -445,6 +471,8 @@ export async function publishOrderEvent(params: {
       }
     } else if (params.type === 'social.updated') {
       // Social inbox updates do not affect jobs/customers caches
+    } else if (params.type === 'setting.updated') {
+      // Setting cache is already patched locally by the caller
     } else {
       invalidateDbCache('jobs');
     }
@@ -460,10 +488,11 @@ export async function publishOrderEvent(params: {
         : undefined;
 
     const event: RealtimeOrderEvent = {
-      eventId: `${jobId || params.customerId || 'evt'}-${revision}`,
+      eventId: `${params.settingKey || jobId || params.customerId || 'evt'}-${revision}`,
       type: params.type || 'job.updated',
       jobId,
       customerId: params.customerId || rawJob?.customerId || sanitizedCustomerForEvent?.id || undefined,
+      ...(params.settingKey ? { settingKey: params.settingKey } : {}),
       ...(sanitizedCustomerForEvent ? { customer: sanitizedCustomerForEvent } : {}),
       revision,
       updatedAt: new Date(revision).toISOString(),
@@ -521,6 +550,7 @@ export async function publishOrderEvent(params: {
             type: event.type,
             jobId: event.jobId,
             customerId: event.customerId,
+            settingKey: event.settingKey,
             revision: event.revision,
             updatedAt: event.updatedAt,
             action: event.action,

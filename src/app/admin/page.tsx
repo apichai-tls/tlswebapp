@@ -1376,18 +1376,48 @@ function AdminPageContent() {
   const [dialogContactChannel, setDialogContactChannel] = useState<"line" | "whatsapp" | null>(null);
   const [dialogLineProfileId, setDialogLineProfileId] = useState<string>("");
   const [dialogWhatsappId, setDialogWhatsappId] = useState<string>("");
+  const prevProfileCustIdRef = useRef<string | null>(null);
+  const pendingSocialPrefillRef = useRef<{
+    channel: "line" | "whatsapp" | null;
+    lineId: string;
+    waId: string;
+  } | null>(null);
 
-  // When selecting a customer on a new order, hydrate their stored LINE Profile ID / WhatsApp ID automatically
+  const isRealContactValue = (val?: string | null): boolean => {
+    const trimmed = String(val || "").trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    return !(lower === "-" || lower === "--" || lower === "n/a" || lower === "none" || lower === "null" || lower === "undefined");
+  };
+
+  // When selecting or switching a customer on a new order, ALWAYS reset contact fields to that customer's own IDs
+  // (never leak the previous customer's LINE/WhatsApp ID into the next customer!)
   useEffect(() => {
-    if (editingJobId || !selectedProfileCustomer) return;
-    const custLine = (selectedProfileCustomer.lineId || "").trim();
-    const custWa = (selectedProfileCustomer.whatsappId || (selectedProfileCustomer.isWhatsapp ? selectedProfileCustomer.phone || "" : "")).trim();
-    if (custLine && !dialogLineProfileId) setDialogLineProfileId(custLine);
-    if (custWa && !dialogWhatsappId) setDialogWhatsappId(custWa);
-    if (!dialogContactChannel) {
-      if (custLine) setDialogContactChannel("line");
-      else if (selectedProfileCustomer.isWhatsapp || custWa) setDialogContactChannel("whatsapp");
-    }
+    if (editingJobId) return;
+    const nextCustId = selectedProfileCustomer?.id ?? null;
+    const prevCustId = prevProfileCustIdRef.current;
+    if (nextCustId === prevCustId) return;
+    prevProfileCustIdRef.current = nextCustId;
+
+    const custLine = isRealContactValue(selectedProfileCustomer?.lineId)
+      ? selectedProfileCustomer!.lineId!.trim()
+      : "";
+    const custWa = isRealContactValue(selectedProfileCustomer?.whatsappId)
+      ? selectedProfileCustomer!.whatsappId!.trim()
+      : selectedProfileCustomer?.isWhatsapp && isRealContactValue(selectedProfileCustomer?.phone)
+        ? selectedProfileCustomer!.phone!.trim()
+        : "";
+    const pendingSocial =
+      prevCustId === null && nextCustId !== null ? pendingSocialPrefillRef.current : null;
+    pendingSocialPrefillRef.current = null;
+    const finalLine = custLine || pendingSocial?.lineId || "";
+    const finalWa = custWa || pendingSocial?.waId || "";
+    setDialogLineProfileId(finalLine);
+    setDialogWhatsappId(finalWa);
+    setDialogContactChannel(
+      pendingSocial?.channel ||
+        (finalLine ? "line" : selectedProfileCustomer?.isWhatsapp || finalWa ? "whatsapp" : null)
+    );
   }, [selectedProfileCustomer?.id, editingJobId]);
 
   // Reconcile external server changes safely without overwriting unsaved user edits
@@ -2596,6 +2626,8 @@ function AdminPageContent() {
     setDialogDiscountPercent(0);
     setDbCustomerJobs([]);
     setPastJobIndex(0);
+    prevProfileCustIdRef.current = null;
+    pendingSocialPrefillRef.current = null;
     setDialogContactChannel(null);
     setDialogLineProfileId("");
     setDialogWhatsappId("");
@@ -2605,6 +2637,8 @@ function AdminPageContent() {
     originalJobRef.current = null;
     editingJobIdRef.current = null;
     setEditingJobId(null);
+    prevProfileCustIdRef.current = null;
+    pendingSocialPrefillRef.current = null;
     setDialogContactChannel(null);
     setDialogLineProfileId("");
     setDialogWhatsappId("");
@@ -2792,19 +2826,35 @@ function AdminPageContent() {
       if (payload.contactPhone) setCustomerPhone(payload.contactPhone);
     }
 
-    if (payload.contactChannel === "line" || payload.contactChannel === "whatsapp") {
-      setDialogContactChannel(payload.contactChannel);
-    }
-    if (payload.customerLineId) {
-      setDialogLineProfileId(payload.customerLineId);
-    } else if (c?.lineId) {
-      setDialogLineProfileId(c.lineId);
-    }
-    if (payload.customerWhatsappId) {
-      setDialogWhatsappId(payload.customerWhatsappId);
-    } else if (c?.whatsappId) {
-      setDialogWhatsappId(c.whatsappId);
-    }
+    const prefillLineId = isRealContactValue(payload.customerLineId)
+      ? payload.customerLineId!.trim()
+      : isRealContactValue(c?.lineId)
+        ? c!.lineId!.trim()
+        : "";
+    const prefillWaId = isRealContactValue(payload.customerWhatsappId)
+      ? payload.customerWhatsappId!.trim()
+      : isRealContactValue(c?.whatsappId)
+        ? c!.whatsappId!.trim()
+        : c?.isWhatsapp && isRealContactValue(c?.phone)
+          ? c!.phone!.trim()
+          : "";
+    const prefillChannel: "line" | "whatsapp" | null =
+      payload.contactChannel === "line" || payload.contactChannel === "whatsapp"
+        ? payload.contactChannel
+        : prefillLineId
+          ? "line"
+          : c?.isWhatsapp || prefillWaId
+            ? "whatsapp"
+            : null;
+
+    prevProfileCustIdRef.current = c?.id ?? null;
+    pendingSocialPrefillRef.current =
+      !c && (prefillChannel || prefillLineId || prefillWaId)
+        ? { channel: prefillChannel, lineId: prefillLineId, waId: prefillWaId }
+        : null;
+    setDialogContactChannel(prefillChannel);
+    setDialogLineProfileId(prefillLineId);
+    setDialogWhatsappId(prefillWaId);
 
     setIsPickup(payload.isPickup);
     setIsDelivery(payload.isDelivery);
@@ -3861,8 +3911,18 @@ function AdminPageContent() {
         }
       } catch {}
     }
-    const effectiveLineId = loadedJobLineId || (foundCustomer?.lineId || "").trim();
-    const effectiveWaId = loadedJobWhatsappId || (foundCustomer?.whatsappId || (foundCustomer?.isWhatsapp ? foundCustomer?.phone || "" : "")).trim();
+    const effectiveLineId = isRealContactValue(loadedJobLineId)
+      ? loadedJobLineId
+      : isRealContactValue(foundCustomer?.lineId)
+      ? foundCustomer!.lineId!.trim()
+      : "";
+    const effectiveWaId = isRealContactValue(loadedJobWhatsappId)
+      ? loadedJobWhatsappId
+      : isRealContactValue(foundCustomer?.whatsappId)
+      ? foundCustomer!.whatsappId!.trim()
+      : foundCustomer?.isWhatsapp && isRealContactValue(foundCustomer?.phone)
+      ? foundCustomer!.phone!.trim()
+      : "";
     const effectiveChannel = loadedJobChannel || (effectiveLineId ? "line" : (foundCustomer?.isWhatsapp || effectiveWaId ? "whatsapp" : null));
     setDialogContactChannel(effectiveChannel);
     setDialogLineProfileId(effectiveLineId);
@@ -4906,8 +4966,8 @@ function AdminPageContent() {
           foldedCount: hasFolded ? Math.max(0, Number(foldedCount) || 0) : 0,
           processingBranchId: (processingBranchId && processingBranchId !== shop.id) ? processingBranchId : null,
           contactChannel: dialogContactChannel || existingParsedNotes?.contactChannel || null,
-          customerLineId: dialogContactChannel === "whatsapp" ? null : (dialogLineProfileId.trim() || existingParsedNotes?.customerLineId || null),
-          customerWhatsappId: dialogContactChannel === "line" ? null : (dialogWhatsappId.trim() || existingParsedNotes?.customerWhatsappId || null),
+          customerLineId: dialogContactChannel === "whatsapp" ? null : (isRealContactValue(dialogLineProfileId) ? dialogLineProfileId.trim() : null),
+          customerWhatsappId: dialogContactChannel === "line" ? null : (isRealContactValue(dialogWhatsappId) ? dialogWhatsappId.trim() : null),
           dismissedAutoPromo: isDismissedAutoPromoToSave,
           thirdPartyPickup: (isPickup && isThirdPartyRiderId(pickupRiderId))
             ? normalizeThirdPartyLegInfo(pickupRiderId, {
@@ -5021,9 +5081,9 @@ function AdminPageContent() {
               const hangerCountVal = Math.max(0, Number(p?.hangerCount) || 0);
               const foldedCountVal = Math.max(0, Number(p?.foldedCount) || 0);
               const processingBranchIdVal = p?.processingBranchId || null;
-              const contactChannelVal = p?.contactChannel ?? orig._initialContactChannel ?? null;
-              const customerLineIdVal = p?.customerLineId ?? orig._initialLineId ?? null;
-              const customerWhatsappIdVal = p?.customerWhatsappId ?? orig._initialWhatsappId ?? null;
+              const contactChannelVal = p && typeof p === 'object' && 'contactChannel' in p ? (p.contactChannel ?? null) : (orig._initialContactChannel ?? null);
+              const customerLineIdVal = p && typeof p === 'object' && 'customerLineId' in p ? (p.customerLineId ?? null) : (orig._initialLineId ?? null);
+              const customerWhatsappIdVal = p && typeof p === 'object' && 'customerWhatsappId' in p ? (p.customerWhatsappId ?? null) : (orig._initialWhatsappId ?? null);
               const dismissedAutoPromoVal = Boolean(p?.dismissedAutoPromo);
               const thirdPartyPickupVal = p?.thirdPartyPickup || null;
               const thirdPartyDeliveryVal = p?.thirdPartyDelivery || null;
@@ -5955,16 +6015,18 @@ function AdminPageContent() {
           });
         }
 
-        // Sync pasted LINE Profile ID or WhatsApp ID onto the selected customer's CRM record as well
+        // Sync pasted valid LINE Profile ID or WhatsApp ID onto the selected customer's CRM record as well
         if (selectedProfileCustomer?.id) {
           const custSyncUpdates: Record<string, any> = {};
-          if (dialogLineProfileId.trim() && dialogLineProfileId.trim() !== (selectedProfileCustomer.lineId || "")) {
-            custSyncUpdates.lineId = dialogLineProfileId.trim();
+          const trimmedLineSync = dialogLineProfileId.trim();
+          const trimmedWaSync = dialogWhatsappId.trim();
+          if (isRealContactValue(trimmedLineSync) && trimmedLineSync !== (selectedProfileCustomer.lineId || "")) {
+            custSyncUpdates.lineId = trimmedLineSync;
           }
-          if (dialogContactChannel === "whatsapp" || dialogWhatsappId.trim()) {
+          if (dialogContactChannel === "whatsapp" || isRealContactValue(trimmedWaSync)) {
             if (!selectedProfileCustomer.isWhatsapp) custSyncUpdates.isWhatsapp = true;
-            if (dialogWhatsappId.trim() && dialogWhatsappId.trim() !== (selectedProfileCustomer.whatsappId || "")) {
-              custSyncUpdates.whatsappId = dialogWhatsappId.trim();
+            if (isRealContactValue(trimmedWaSync) && trimmedWaSync !== (selectedProfileCustomer.whatsappId || "")) {
+              custSyncUpdates.whatsappId = trimmedWaSync;
             }
           }
           if (Object.keys(custSyncUpdates).length > 0) {
@@ -9081,7 +9143,7 @@ function AdminPageContent() {
                                 </div>
                               );
                             })()}
-                            {selectedProfileCustomer?.whatsappId && (
+                            {selectedProfileCustomer && isRealContactValue(selectedProfileCustomer.whatsappId) && (
                               <div className="flex items-center justify-between gap-1 text-[10px] pt-0.5 text-emerald-700 overflow-hidden">
                                 <button
                                   type="button"
@@ -9112,8 +9174,10 @@ function AdminPageContent() {
                             nextChannel: "line" | "whatsapp" | null,
                             nextLineId: string,
                             nextWaId: string,
-                            showToastMessage?: string
+                            showToastMessage?: string,
+                            options?: { allowClearCrm?: boolean }
                           ) => {
+                            const allowClearCrm = Boolean(options?.allowClearCrm);
                             const trimmedLine = nextLineId.trim();
                             const trimmedWa = nextWaId.trim();
                             if (activeEditJob) {
@@ -9124,15 +9188,27 @@ function AdminPageContent() {
                                   if (p && typeof p === "object" && !Array.isArray(p)) baseObj = { ...p };
                                 } catch {}
                               }
+                              const effectiveNextLine =
+                                nextChannel === "whatsapp"
+                                  ? null
+                                  : isRealContactValue(trimmedLine)
+                                    ? trimmedLine
+                                    : null;
+                              const effectiveNextWa =
+                                nextChannel === "line"
+                                  ? null
+                                  : isRealContactValue(trimmedWa)
+                                    ? trimmedWa
+                                    : null;
                               baseObj.contactChannel = nextChannel;
-                              baseObj.customerLineId = nextChannel === "whatsapp" ? null : (trimmedLine || null);
-                              baseObj.customerWhatsappId = nextChannel === "line" ? null : (trimmedWa || null);
+                              baseObj.customerLineId = effectiveNextLine;
+                              baseObj.customerWhatsappId = effectiveNextWa;
                               const nextJson = JSON.stringify(baseObj);
                               if (originalJobRef.current && String(originalJobRef.current.id) === String(activeEditJob.id)) {
                                 originalJobRef.current.adminNotesJson = nextJson;
                                 (originalJobRef.current as any)._initialContactChannel = nextChannel || null;
-                                (originalJobRef.current as any)._initialLineId = trimmedLine || null;
-                                (originalJobRef.current as any)._initialWhatsappId = trimmedWa || null;
+                                (originalJobRef.current as any)._initialLineId = effectiveNextLine;
+                                (originalJobRef.current as any)._initialWhatsappId = effectiveNextWa;
                               }
                               const savedJob = await jobStore.updateJobDetails(activeEditJob.id, {
                                 adminNotesJson: nextJson,
@@ -9143,13 +9219,19 @@ function AdminPageContent() {
                             }
                             if (selectedProfileCustomer) {
                               const custUpdates: Record<string, any> = {};
-                              if (nextChannel === "line" && trimmedLine && trimmedLine !== (selectedProfileCustomer.lineId || "")) {
-                                custUpdates.lineId = trimmedLine;
+                              if (nextChannel === "line") {
+                                if (isRealContactValue(trimmedLine) && trimmedLine !== (selectedProfileCustomer.lineId || "")) {
+                                  custUpdates.lineId = trimmedLine;
+                                } else if (allowClearCrm && !trimmedLine && selectedProfileCustomer.lineId) {
+                                  custUpdates.lineId = null;
+                                }
                               }
                               if (nextChannel === "whatsapp") {
-                                if (!selectedProfileCustomer.isWhatsapp) custUpdates.isWhatsapp = true;
-                                if (trimmedWa && trimmedWa !== (selectedProfileCustomer.whatsappId || "")) {
+                                if (isRealContactValue(trimmedWa) && trimmedWa !== (selectedProfileCustomer.whatsappId || "")) {
                                   custUpdates.whatsappId = trimmedWa;
+                                  if (!selectedProfileCustomer.isWhatsapp) custUpdates.isWhatsapp = true;
+                                } else if (allowClearCrm && !trimmedWa && selectedProfileCustomer.whatsappId) {
+                                  custUpdates.whatsappId = null;
                                 }
                               }
                               if (Object.keys(custUpdates).length > 0) {
@@ -9164,16 +9246,27 @@ function AdminPageContent() {
 
                           const handleSetContactChannel = async (ch: "line" | "whatsapp") => {
                             const nextVal = dialogContactChannel === ch ? null : ch;
+                            let nextLine = dialogLineProfileId;
+                            let nextWa = dialogWhatsappId;
+                            if (nextVal === "line" && !nextLine.trim() && isRealContactValue(selectedProfileCustomer?.lineId)) {
+                              nextLine = selectedProfileCustomer!.lineId!.trim();
+                              setDialogLineProfileId(nextLine);
+                            }
+                            if (nextVal === "whatsapp" && !nextWa.trim() && isRealContactValue(selectedProfileCustomer?.whatsappId)) {
+                              nextWa = selectedProfileCustomer!.whatsappId!.trim();
+                              setDialogWhatsappId(nextWa);
+                            }
                             setDialogContactChannel(nextVal);
                             await persistContactDetails(
                               nextVal,
-                              dialogLineProfileId,
-                              dialogWhatsappId,
+                              nextLine,
+                              nextWa,
                               nextVal === "line"
                                 ? "Selected LINE OA 💚 — paste customer's LINE Profile ID below"
                                 : nextVal === "whatsapp"
                                   ? "Selected WhatsApp 💬 — paste customer's WhatsApp ID below"
-                                  : "Cleared contact channel"
+                                  : "Cleared contact channel",
+                              { allowClearCrm: false }
                             );
                           };
 
@@ -9240,7 +9333,8 @@ function AdminPageContent() {
                                             "line",
                                             dialogLineProfileId,
                                             dialogWhatsappId,
-                                            `Saved LINE Profile ID: ${dialogLineProfileId.trim()}`
+                                            `Saved LINE Profile ID: ${dialogLineProfileId.trim() || "Cleared"}`,
+                                            { allowClearCrm: true }
                                           );
                                         }
                                       }}
@@ -9288,6 +9382,25 @@ function AdminPageContent() {
                                         Copy
                                       </button>
                                     )}
+                                    {dialogLineProfileId.trim() && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          setDialogLineProfileId("");
+                                          await persistContactDetails(
+                                            "line",
+                                            "",
+                                            dialogWhatsappId,
+                                            "Unlinked LINE Profile ID from job & customer CRM",
+                                            { allowClearCrm: true }
+                                          );
+                                        }}
+                                        className="h-7.5 px-2 rounded-lg text-[10px] font-bold bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 shrink-0 cursor-pointer transition-colors"
+                                        title="Unlink / Clear LINE Profile ID from this job & customer CRM"
+                                      >
+                                        Unlink
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -9295,7 +9408,8 @@ function AdminPageContent() {
                                           "line",
                                           dialogLineProfileId,
                                           dialogWhatsappId,
-                                          `Saved LINE Profile ID: ${dialogLineProfileId.trim() || "Cleared"}`
+                                          `Saved LINE Profile ID: ${dialogLineProfileId.trim() || "Cleared"}`,
+                                          { allowClearCrm: true }
                                         )
                                       }
                                       className="h-7.5 px-2.5 rounded-lg text-[10px] font-black bg-[#06C755] hover:bg-[#05b34c] text-white shrink-0 cursor-pointer transition-colors shadow-2xs"
@@ -9328,7 +9442,8 @@ function AdminPageContent() {
                                             "whatsapp",
                                             dialogLineProfileId,
                                             dialogWhatsappId,
-                                            `Saved WhatsApp ID: ${dialogWhatsappId.trim()}`
+                                            `Saved WhatsApp ID: ${dialogWhatsappId.trim() || "Cleared"}`,
+                                            { allowClearCrm: true }
                                           );
                                         }
                                       }}
@@ -9383,7 +9498,8 @@ function AdminPageContent() {
                                           "whatsapp",
                                           dialogLineProfileId,
                                           dialogWhatsappId,
-                                          `Saved WhatsApp ID: ${dialogWhatsappId.trim() || "Cleared"}`
+                                          `Saved WhatsApp ID: ${dialogWhatsappId.trim() || "Cleared"}`,
+                                          { allowClearCrm: true }
                                         )
                                       }
                                       className="h-7.5 px-2.5 rounded-lg text-[10px] font-black bg-teal-600 hover:bg-teal-700 text-white shrink-0 cursor-pointer transition-colors shadow-2xs"

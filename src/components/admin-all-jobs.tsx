@@ -5592,25 +5592,35 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
               if (!v || v.length < 2 || v === "-" || v === "--" || v === "n/a" || v === "none" || v === "line user" || !/[a-z0-9\u0E00-\u0E7F]/i.test(v)) return "";
               return v;
             };
-            const siblingCustomerWithLine =
-              !matchedCustomer?.lineId && (matchedCustomer?.name || deliveryPhotoPreviewJob.customerName)
-                ? customers.find(
-                    (c) =>
-                      cleanLineHandle(c.name) === cleanLineHandle(matchedCustomer?.name || deliveryPhotoPreviewJob.customerName) &&
-                      /^U[0-9a-f]{32}$/i.test((c.lineId || "").trim())
-                  )
-                : undefined;
-            const customerLineId = bMeta.customerLineId || matchedCustomer?.lineId || siblingCustomerWithLine?.lineId || "";
+            const customerLineId = bMeta.customerLineId || matchedCustomer?.lineId || "";
             const isLinkedLineUserId = /^U[0-9a-f]{32}$/i.test(customerLineId.trim());
             const normTargetLineHandle = cleanLineHandle(customerLineId);
             const normTargetCustName = cleanLineHandle(matchedCustomer?.name || deliveryPhotoPreviewJob.customerName);
             const autoMatchedLineContact = !isLinkedLineUserId
-              ? lineOaContacts.find(
-                  (c) =>
-                    (matchedCustomer && c.linkedCustomerId === matchedCustomer.id) ||
-                    (Boolean(normTargetLineHandle) && cleanLineHandle(c.displayName) === normTargetLineHandle) ||
-                    (Boolean(normTargetCustName) && cleanLineHandle(c.displayName) === normTargetCustName)
-                )
+              ? (() => {
+                  if (matchedCustomer) {
+                    const byLinkedId = lineOaContacts.filter((c) => c.linkedCustomerId === matchedCustomer.id);
+                    if (byLinkedId.length === 1) return byLinkedId[0];
+                  }
+                  if (normTargetLineHandle) {
+                    const byHandle = lineOaContacts.filter(
+                      (c) => cleanLineHandle(c.displayName) === normTargetLineHandle
+                    );
+                    if (byHandle.length === 1) return byHandle[0];
+                  }
+                  if (normTargetCustName) {
+                    const sameNameCustomers = customers.filter(
+                      (c) => cleanLineHandle(c.name) === normTargetCustName
+                    );
+                    const byName = lineOaContacts.filter(
+                      (c) => cleanLineHandle(c.displayName) === normTargetCustName
+                    );
+                    if (sameNameCustomers.length === 1 && byName.length === 1) {
+                      return byName[0];
+                    }
+                  }
+                  return undefined;
+                })()
               : undefined;
             const effectiveLineUserId =
               selectedLineUserId ||

@@ -215,7 +215,17 @@ export async function dispatchOutboundSocialMessageInternal(
       const targetIsLid = isWhatsAppLidId(targetRaw);
       const targetIsNonPhone = isWhatsAppNonPhoneId(targetRaw);
       const cc = config.whatsapp.defaultCountryCode || '66';
-      const e164 = targetIsNonPhone ? targetRaw : formatPhoneForWhatsApp(targetRaw, cc);
+      const fallbackContactPhone =
+        conv.contactPhone && !isWhatsAppNonPhoneId(conv.contactPhone)
+          ? formatPhoneForWhatsApp(conv.contactPhone, cc)
+          : '';
+      const cloudApiPhoneE164 = !targetIsNonPhone
+        ? formatPhoneForWhatsApp(targetRaw, cc)
+        : targetIsLid && fallbackContactPhone.length >= 7
+        ? fallbackContactPhone
+        : '';
+      const e164 =
+        cloudApiPhoneE164 || (targetIsNonPhone ? targetRaw : formatPhoneForWhatsApp(targetRaw, cc));
       const waBody =
         resolvedImageUrls.length > 0 && outboundTextWithQuote
           ? `${outboundTextWithQuote}\n\n📷 Photo: ${resolvedImageUrls.join('\n')}`
@@ -223,10 +233,11 @@ export async function dispatchOutboundSocialMessageInternal(
           ? `📷 Photo: ${resolvedImageUrls.join('\n')}`
           : outboundTextWithQuote;
 
-      if (!targetIsNonPhone) {
-        whatsappUrl = buildWhatsAppUrl(targetRaw, waBody, cc);
-        whatsappWebUrl = buildWhatsAppWebUrl(targetRaw, waBody, cc);
-        whatsappProtocolUrl = buildWhatsAppProtocolUrl(targetRaw, waBody, cc);
+      if (!targetIsNonPhone || cloudApiPhoneE164.length >= 7) {
+        const linkTarget = cloudApiPhoneE164 || targetRaw;
+        whatsappUrl = buildWhatsAppUrl(linkTarget, waBody, cc);
+        whatsappWebUrl = buildWhatsAppWebUrl(linkTarget, waBody, cc);
+        whatsappProtocolUrl = buildWhatsAppProtocolUrl(linkTarget, waBody, cc);
       }
 
       const CLOUD_FREE_WINDOW_MS = 23 * 60 * 60 * 1000;
@@ -235,22 +246,24 @@ export async function dispatchOutboundSocialMessageInternal(
         resolvedImageUrls.length + resolvedVideoAttachments.length + resolvedFileAttachments.length;
       const allAttachmentsResolvedForCloud =
         nonEmptyAttCount === 0 || resolvedCloudAttCount >= nonEmptyAttCount;
-      const canUseCloudApi = Boolean(!targetIsLid && waCreds.isConfigured);
+      const canUseCloudApi = Boolean(
+        (!targetIsLid || cloudApiPhoneE164.length >= 7) && waCreds.isConfigured
+      );
 
-      let isWithinFreeCloudWindow = false;
-      if (canUseCloudApi && allAttachmentsResolvedForCloud) {
-        const latestInbound = await prisma.socialMessage
-          .findFirst({
-            where: { conversationId: conv.id, direction: 'inbound' },
-            orderBy: { createdAt: 'desc' },
-            select: { createdAt: true },
-          })
-          .catch(() => null);
-        isWithinFreeCloudWindow = Boolean(
+      const latestInbound = await prisma.socialMessage
+        .findFirst({
+          where: { conversationId: conv.id, direction: 'inbound' },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        })
+        .catch(() => null);
+      const hasPriorInbound = Boolean(latestInbound?.createdAt);
+      const isWithinFreeCloudWindow = Boolean(
+        canUseCloudApi &&
+          allAttachmentsResolvedForCloud &&
           latestInbound?.createdAt &&
-            Date.now() - latestInbound.createdAt.getTime() < CLOUD_FREE_WINDOW_MS
-        );
-      }
+          Date.now() - latestInbound.createdAt.getTime() < CLOUD_FREE_WINDOW_MS
+      );
       const preferCloudApiFirst = Boolean(
         canUseCloudApi && allAttachmentsResolvedForCloud && isWithinFreeCloudWindow
       );
@@ -259,14 +272,17 @@ export async function dispatchOutboundSocialMessageInternal(
       let waNotOnWhatsApp = false;
       let waDelivered = false;
 
+      const waQrTarget =
+        targetIsBsuid && fallbackContactPhone.length >= 7 ? fallbackContactPhone : targetRaw;
       const tryWaQr = async (): Promise<boolean> => {
         if (!hasQrLinked) return false;
         const qrRes = await sendDirectWhatsAppQrMessage({
-          phone: targetRaw,
+          phone: waQrTarget,
           countryCode: cc,
           text: outboundTextWithQuote,
           attachments,
           messageId,
+          skipOnWhatsAppCheck: hasPriorInbound,
         });
         deliveryMethod = 'whatsapp_gateway_api';
         if (qrRes.ok) {
@@ -302,7 +318,7 @@ export async function dispatchOutboundSocialMessageInternal(
         const cloudSend = await sendWhatsAppCloudApiMessage({
           phoneNumberId: waCreds.phoneNumberId,
           accessToken: waCreds.accessToken,
-          toPhoneE164: e164,
+          toPhoneE164: cloudApiPhoneE164 || e164,
           toBsuid: targetIsBsuid ? targetRaw : undefined,
           customerName: conv.customerName || conv.contactName,
           text: replyWamid ? text : outboundTextWithQuote,
@@ -325,9 +341,13 @@ export async function dispatchOutboundSocialMessageInternal(
       if (preferCloudApiFirst) {
         // Priority 1 (within free 24h Customer Service Window): Meta Cloud API (zero E2EE desync, auto-syncs to WA App)
         waDelivered = await tryCloudApi(false);
+        const cloudErr = !waDelivered ? externalError : undefined;
         // Priority 2: Direct WhatsApp QR fallback (skip paid template: 0-Baht guarantee)
         if (!waDelivered && hasQrLinked) {
           waDelivered = await tryWaQr();
+          if (!waDelivered && cloudErr && externalError && cloudErr !== externalError) {
+            externalError = `Cloud API: ${cloudErr} | WA QR: ${externalError}`;
+          }
         }
         if (waDelivered) {
           status = 'delivered';
@@ -337,12 +357,16 @@ export async function dispatchOutboundSocialMessageInternal(
         }
       } else {
         // Priority 1 (outside 24h window, @lid, or unconfigured Cloud API): Built-in Direct WhatsApp QR Link
+        let qrErr: string | undefined;
         if (hasQrLinked) {
           waDelivered = await tryWaQr();
           if (waDelivered) {
             status = 'delivered';
-          } else if (!waQrSendUncertain && (!canUseCloudApi || waNotOnWhatsApp)) {
-            status = 'failed';
+          } else {
+            qrErr = externalError;
+            if (!waQrSendUncertain && (!canUseCloudApi || waNotOnWhatsApp)) {
+              status = 'failed';
+            }
           }
         }
         // Priority 2: Official Meta WhatsApp Business Cloud API (locked 0-Baht: never auto-fire paid template)
@@ -351,6 +375,11 @@ export async function dispatchOutboundSocialMessageInternal(
           if (waDelivered) {
             status = 'delivered';
           } else {
+            if (qrErr && externalError && qrErr !== externalError) {
+              externalError = `WA QR: ${qrErr} | Cloud API: ${externalError}`;
+            } else if (qrErr && !externalError) {
+              externalError = qrErr;
+            }
             deliveryMethod = 'whatsapp_web_bridge';
             status = 'failed';
           }

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import {
   failoverFailedCloudApiMessageToQrInternal,
   loadSocialChannelConfig,
@@ -328,13 +328,24 @@ export async function POST(req: NextRequest) {
               ) {
                 const errCode = Number(errObj?.code || 0);
                 const isFailoverEligible =
-                  [131047, 130497, 131049, 131026, 131031, 200].includes(errCode) ||
-                  /24 hours|re-engagement|restricted|blocked|country/i.test(errorText || '');
+                  [
+                    131047, 130497, 131049, 131026, 131031, 200,
+                    130472, 131052, 131053, 131056, 131000,
+                  ].includes(errCode) ||
+                  /24 hours|re-engagement|restricted|blocked|country|experiment|undeliverable|media|something went wrong/i.test(
+                    errorText || ''
+                  );
                 if (isFailoverEligible) {
-                  void failoverFailedCloudApiMessageToQrInternal({
-                    messageId: stRes.message.id,
-                    defaultCountryCode: defaultCc,
-                  }).catch(() => {});
+                  const runFailover = () =>
+                    failoverFailedCloudApiMessageToQrInternal({
+                      messageId: stRes.message!.id,
+                      defaultCountryCode: defaultCc,
+                    }).catch(() => {});
+                  try {
+                    after(runFailover);
+                  } catch {
+                    void runFailover();
+                  }
                 }
               }
             }

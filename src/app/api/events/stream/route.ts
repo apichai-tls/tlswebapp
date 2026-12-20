@@ -76,6 +76,9 @@ export async function GET(request: NextRequest) {
         if (ev.type === 'social.updated') {
           return user.role !== 'rider';
         }
+        if (ev.type === 'setting.updated') {
+          return user.role !== 'rider';
+        }
         if (ev.type === 'customer.updated') {
           return canAccessCustomerRecords(user, ev.branchId || null);
         }

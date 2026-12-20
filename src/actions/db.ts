@@ -7,7 +7,7 @@ import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumbe
 import { createTask, addTaskNote } from '@/actions/tasks';
 import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
-import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCustomerFromCache, patchSettingsInCache, primeJobCache } from '@/lib/db-cache';
+import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCustomerFromCache, patchSettingsInCache, primeJobCache, isSafeUiPollSettingKey } from '@/lib/db-cache';
 import { publishOrderEvent } from '@/lib/realtime-bus';
 import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
 import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp, markRiderForceOffline, clearRiderForceOffline } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
@@ -1097,6 +1097,14 @@ export async function updateCustomerAction(
 
       const cleanNewRoom = (data.roomNo || (data.secondaryAddress ? data.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim();
       const sanitizedUpdated = primeCustomerCache(updatedCustomer) || sanitizeCustomerRecord(updatedCustomer);
+      if (changes.lineId) {
+        const nextLineIdVal = updatedCustomer.lineId || null;
+        const custMeta = { name: updatedCustomer.name, phone: updatedCustomer.phone || null };
+        schedulePostCommitTask(async () => {
+          const { syncLineContactsForCustomerLineIdChange } = await import('@/lib/line-internal');
+          await syncLineContactsForCustomerLineIdChange(id, nextLineIdVal, custMeta);
+        });
+      }
       await publishOrderEvent({
         type: 'customer.updated',
         customerId: id,
@@ -5697,12 +5705,20 @@ export async function updateSettingAction(key: string, value: string, options?: 
             incomingObj.items = existingObj.items;
           }
 
-          // OCC: check if another staff member modified this checklist concurrently
-          if (
-            options?.baseValue !== undefined &&
-            existingObj?.updatedAt &&
-            existingObj.updatedAt !== baseObj?.updatedAt
-          ) {
+          // OCC: check if another staff member modified this checklist concurrently (including when baseValue is missing/empty)
+          const existingHasData = Boolean(
+            existingObj &&
+              ((Array.isArray(existingObj.items) && existingObj.items.length > 0) ||
+                (existingObj.stage && existingObj.stage !== 'checking') ||
+                (Array.isArray(existingObj.history) && existingObj.history.length > 0))
+          );
+          const isConcurrentEdit = Boolean(
+            existingObj &&
+              ((existingObj.updatedAt && existingObj.updatedAt !== baseObj?.updatedAt) ||
+                (!baseObj && existingHasData))
+          );
+
+          if (isConcurrentEdit) {
             if (existingObj.stage !== incomingObj.stage) {
               const actor = existingObj.history?.[0]?.actorName || 'another staff member';
               throw new Error(
@@ -5735,7 +5751,26 @@ export async function updateSettingAction(key: string, value: string, options?: 
             incomingObj.history = Array.from(histMap.values()).sort((a, b) =>
               String(b?.timestamp || '').localeCompare(String(a?.timestamp || ''))
             );
+
+            if (existingObj.departmentAssignees || incomingObj.departmentAssignees) {
+              incomingObj.departmentAssignees = {
+                ...(existingObj.departmentAssignees || {}),
+                ...(incomingObj.departmentAssignees || {}),
+              };
+            }
+            if (!incomingObj.activeAssignee && existingObj.activeAssignee) {
+              incomingObj.activeAssignee = existingObj.activeAssignee;
+            }
           }
+
+          // Stamp updatedAt with server clock monotonically so client clock skew
+          // can never cause another device to reject newer DB checklist updates
+          const existingUpdatedMs = existingObj?.updatedAt ? Date.parse(existingObj.updatedAt) : 0;
+          const monotonicUpdatedMs = Math.max(
+            Date.now(),
+            !isNaN(existingUpdatedMs) && existingUpdatedMs > 0 ? existingUpdatedMs + 1 : 0
+          );
+          incomingObj.updatedAt = new Date(monotonicUpdatedMs).toISOString();
 
           finalValue = JSON.stringify(incomingObj);
           const totalPieces = Array.isArray(incomingObj.items)
@@ -5765,6 +5800,18 @@ export async function updateSettingAction(key: string, value: string, options?: 
   });
 
   patchSettingsInCache({ [key]: result.value });
+
+  if (isSafeUiPollSettingKey(key)) {
+    publishOrderEvent({
+      type: 'setting.updated',
+      settingKey: key,
+      jobId: isJobChecklistKey ? key.slice('job_checklist:'.length) : undefined,
+      updatedAt: new Date(),
+      action: isJobChecklistKey ? 'checklist_update' : 'setting_update',
+      actorId: authUser.id,
+      actorName: authUser.name || authUser.email,
+    }).catch(() => {});
+  }
 
   if (
     isJobChecklistKey &&

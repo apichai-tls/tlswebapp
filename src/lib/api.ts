@@ -23,6 +23,7 @@ let memoryDb: Database | null = null;
 let isDbLoaded = false;
 let lastEtag: string | null = null;
 let inFlightDbPromise: Promise<void> | null = null;
+let inFlightDbIsFresh = false;
 
 export type DbChangeScope =
   | 'all'
@@ -75,6 +76,18 @@ const pendingFieldEdits = new Map<string, Set<string>>();
 const confirmedJobSnapshots = new Map<string, Job>();
 const lastSeenJobRevision = new Map<string, number>();
 const inFlightClientJobFetches = new Map<string, Promise<Job | null>>();
+const inFlightChecklistFetches = new Map<string, Promise<string | null>>();
+
+function getChecklistUpdatedAtMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw);
+    const t = parsed?.updatedAt ? Date.parse(parsed.updatedAt) : 0;
+    return isNaN(t) ? 0 : t;
+  } catch {
+    return 0;
+  }
+}
 let inFlightDeltaPromise: Promise<{ jobsUpdated: number; customersUpdated: number }> | null = null;
 const inFlightHistoricalFetches = new Map<string, Promise<Job[]>>();
 const historicalRangeCache = new Map<string, { jobs: Job[]; fetchedAt: number; syncMs: number }>();
@@ -426,7 +439,7 @@ export function registerOpenShiftsSyncCallback(cb: (shifts: any[]) => void) {
   onOpenShiftsSyncCallback = cb;
 }
 
-async function performDbFetch(isInitial: boolean): Promise<void> {
+async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<void> {
   if (typeof window === 'undefined') return;
 
   const isTestEnv =
@@ -458,8 +471,11 @@ async function performDbFetch(isInitial: boolean): Promise<void> {
 
   try {
     const headers = getClientAuthHeaders();
-    if (lastEtag) headers['If-None-Match'] = lastEtag;
-    const res = await fetch('/api/db', { headers });
+    if (!forceFresh && lastEtag) headers['If-None-Match'] = lastEtag;
+    const res = await fetch(forceFresh ? '/api/db?fresh=true' : '/api/db', {
+      headers,
+      ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
+    });
     if (res.status === 401) {
       try {
         localStorage.removeItem('authUser');
@@ -565,6 +581,21 @@ async function performDbFetch(isInitial: boolean): Promise<void> {
         parsed.jobs = [...parsed.jobs, ...extraMemJobs];
       }
 
+      if (memoryDb?.settings && parsed.settings && typeof parsed.settings === 'object') {
+        const mergedSettings: Record<string, string> = { ...parsed.settings };
+        for (const [k, memVal] of Object.entries(memoryDb.settings)) {
+          if (!k.startsWith('job_checklist:')) continue;
+          const serverVal = mergedSettings[k];
+          if (
+            serverVal === undefined ||
+            (!forceFresh && getChecklistUpdatedAtMs(memVal) > getChecklistUpdatedAtMs(serverVal))
+          ) {
+            mergedSettings[k] = memVal;
+          }
+        }
+        parsed.settings = mergedSettings;
+      }
+
       memoryDb = parseMockDb(parsed);
       isDbLoaded = true;
       if (lastServerSyncMs === 0) {
@@ -599,21 +630,36 @@ export const ensureDbLoaded = async () => {
   if (isDbLoaded) return;
   if (typeof window === 'undefined') return;
   if (!inFlightDbPromise) {
-    inFlightDbPromise = performDbFetch(true).finally(() => {
-      inFlightDbPromise = null;
+    inFlightDbIsFresh = false;
+    const reqPromise = performDbFetch(true).finally(() => {
+      if (inFlightDbPromise === reqPromise) {
+        inFlightDbPromise = null;
+        inFlightDbIsFresh = false;
+      }
     });
+    inFlightDbPromise = reqPromise;
   }
   return inFlightDbPromise;
 };
 
-export const refreshDb = async () => {
+export const refreshDb = async (options?: { fresh?: boolean }) => {
   if (typeof window === 'undefined') return;
-  if (!inFlightDbPromise) {
-    inFlightDbPromise = performDbFetch(!isDbLoaded).finally(() => {
-      inFlightDbPromise = null;
-    });
+  const forceFresh = Boolean(options?.fresh);
+  while (inFlightDbPromise) {
+    if (!forceFresh || inFlightDbIsFresh) {
+      return inFlightDbPromise;
+    }
+    await inFlightDbPromise.catch(() => {});
   }
-  return inFlightDbPromise;
+  inFlightDbIsFresh = forceFresh;
+  const reqPromise = performDbFetch(!isDbLoaded, forceFresh).finally(() => {
+    if (inFlightDbPromise === reqPromise) {
+      inFlightDbPromise = null;
+      inFlightDbIsFresh = false;
+    }
+  });
+  inFlightDbPromise = reqPromise;
+  return reqPromise;
 };
 
 // ─── Client SSE & Delta Reconciliation Engine ───────────────────────────────
@@ -771,6 +817,13 @@ export function startRealtimeConnection(forceReconnect = false, silentRotate = f
             api.applyServerCustomer(payload.customer);
           } else {
             api.reconcileDelta().catch(() => {});
+          }
+          return;
+        }
+
+        if (payload.type === 'setting.updated') {
+          if (typeof payload.settingKey === 'string' && payload.settingKey.startsWith('job_checklist:')) {
+            api.fetchAndApplyJobChecklist(payload.settingKey.slice('job_checklist:'.length)).catch(() => {});
           }
           return;
         }
@@ -1013,6 +1066,41 @@ export const api = {
     api.notify('jobs');
 
     return { changed: true, job: normalized };
+  },
+
+  /**
+   * Fetches a single job checklist from the database (coalesced) and applies it if newer than local memory.
+   */
+  async fetchAndApplyJobChecklist(jobId: string): Promise<string | null> {
+    if (typeof window === 'undefined' || !jobId) return null;
+    const trimmedId = String(jobId).trim();
+    if (!trimmedId) return null;
+
+    const existingFlight = inFlightChecklistFetches.get(trimmedId);
+    if (existingFlight) return existingFlight;
+
+    const promise = (async (): Promise<string | null> => {
+      try {
+        const remoteVal = await dbActions.getJobChecklistSettingAction(trimmedId);
+        if (typeof remoteVal === 'string' && remoteVal) {
+          const db = initDb();
+          const key = `job_checklist:${trimmedId}`;
+          const localVal = db.settings[key];
+          if (remoteVal !== localVal && (!localVal || getChecklistUpdatedAtMs(remoteVal) >= getChecklistUpdatedAtMs(localVal))) {
+            db.settings = { ...db.settings, [key]: remoteVal };
+            api.notify('settings');
+          }
+        }
+        return remoteVal ?? null;
+      } catch {
+        return null;
+      } finally {
+        inFlightChecklistFetches.delete(trimmedId);
+      }
+    })();
+
+    inFlightChecklistFetches.set(trimmedId, promise);
+    return promise;
   },
 
   /**

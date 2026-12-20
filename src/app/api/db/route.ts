@@ -7,6 +7,7 @@ import {
   formatJobRecord,
   sanitizeCustomerRecord,
   computeDeterministicEtag,
+  computeSettingsFingerprint,
   seedJobsIntoRevisionCache,
   EXCLUDED_DB_POLL_SETTING_KEYS,
   isSafeUiPollSettingKey,
@@ -534,6 +535,7 @@ export async function GET(request?: NextRequest) {
         customersCount: formattedCustomers.length,
         maxCustomerUpdated: maxCustUpdated,
         openShiftsCount: openShifts.length,
+        settingsHash: computeSettingsFingerprint(settings),
       });
 
       const payload = {

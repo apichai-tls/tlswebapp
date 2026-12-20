@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { prisma } from '@/lib/prisma';
 
 export interface DbCacheState {
@@ -173,12 +174,27 @@ export function sanitizeCustomerRecord(c: any) {
   };
 }
 
+export function computeSettingsFingerprint(settings: Record<string, string> | null | undefined): string {
+  if (!settings || typeof settings !== 'object') return '0';
+  const keys = Object.keys(settings).sort();
+  if (keys.length === 0) return '0';
+  const hash = crypto.createHash('sha1');
+  for (const k of keys) {
+    hash.update(k);
+    hash.update('=');
+    hash.update(String(settings[k] ?? ''));
+    hash.update('\n');
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
 export function computeDeterministicEtag(params: {
   jobsCount: number;
   maxJobUpdated: number;
   customersCount?: number;
   maxCustomerUpdated?: number;
   openShiftsCount?: number;
+  settingsHash?: string;
 }) {
   const {
     jobsCount,
@@ -186,8 +202,9 @@ export function computeDeterministicEtag(params: {
     customersCount = 0,
     maxCustomerUpdated = 0,
     openShiftsCount = 0,
+    settingsHash,
   } = params;
-  return `W/"j${jobsCount}-${maxJobUpdated}-c${customersCount}-${maxCustomerUpdated}-s${openShiftsCount}"`;
+  return `W/"j${jobsCount}-${maxJobUpdated}-c${customersCount}-${maxCustomerUpdated}-s${openShiftsCount}${settingsHash ? `-h${settingsHash}` : ''}"`;
 }
 
 /**
@@ -248,6 +265,7 @@ export function primeJobCache(rawOrFormattedJob: any) {
       customersCount: dbCache.payload.customers?.length || 0,
       maxCustomerUpdated: maxCustUpdated,
       openShiftsCount: dbCache.payload.openShifts?.length || 0,
+      settingsHash: computeSettingsFingerprint(dbCache.payload.settings),
     });
   }
 
@@ -461,7 +479,8 @@ function recomputeWarmPayloadEtag() {
     customersCount: dbCache.payload.customers?.length || 0,
     maxCustomerUpdated: maxCustUpdated,
     openShiftsCount: dbCache.payload.openShifts?.length || 0,
-  }) + `-v${dbCache.version}`;
+    settingsHash: computeSettingsFingerprint(dbCache.payload.settings),
+  });
 }
 
 /**

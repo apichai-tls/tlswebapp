@@ -2558,6 +2558,10 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
               waiter({
                 ok: Boolean(parsed.ok),
                 error: parsed.error || undefined,
+                ...(parsed.externalMessageId
+                  ? { externalMessageId: String(parsed.externalMessageId) }
+                  : {}),
+                ...(parsed.notOnWhatsApp ? { notOnWhatsApp: true } : {}),
                 ...(parsed.uncertain ? { uncertain: true } : {}),
               });
             }
@@ -2613,6 +2617,10 @@ async function ensureRelayPgListenerStarted(): Promise<void> {
               requestId: reqId,
               ok: sendRes.ok,
               error: sendRes.error,
+              ...(sendRes.externalMessageId
+                ? { externalMessageId: sendRes.externalMessageId }
+                : {}),
+              ...(sendRes.notOnWhatsApp ? { notOnWhatsApp: true } : {}),
               ...(sendRes.uncertain ? { uncertain: true } : {}),
             });
             await prisma.$executeRaw`SELECT pg_notify(${PG_QR_RELAY_CHANNEL}, ${ackPayload})`.catch(
@@ -2758,6 +2766,7 @@ async function relayWhatsAppQrSendToActiveInstance(
     text?: string;
     attachments?: SocialMessageAttachment[];
     messageId?: string;
+    skipOnWhatsAppCheck?: boolean;
   },
   targetInstanceId: string,
   timeoutMs = 4000,
@@ -2885,17 +2894,35 @@ async function sendBaileysMessageWithTimeout(
   payload: any,
   timeoutMs = 25_000
 ): Promise<any> {
-  return await Promise.race([
-    sock.sendMessage(jid, payload),
-    new Promise((_, reject) => {
-      const t = setTimeout(() => {
-        const err = new Error(`WhatsApp QR sendMessage timed out after ${timeoutMs}ms`);
-        (err as any).isSendTimeout = true;
-        reject(err);
-      }, timeoutMs);
-      (t as any)?.unref?.();
-    }),
-  ]);
+  const isMediaPayload = Boolean(
+    payload && (payload.image || payload.video || payload.document)
+  );
+  const attemptSend = () =>
+    Promise.race([
+      sock.sendMessage(jid, payload),
+      new Promise((_, reject) => {
+        const t = setTimeout(() => {
+          const err = new Error(`WhatsApp QR sendMessage timed out after ${timeoutMs}ms`);
+          (err as any).isSendTimeout = true;
+          reject(err);
+        }, timeoutMs);
+        (t as any)?.unref?.();
+      }),
+    ]);
+
+  try {
+    return await attemptSend();
+  } catch (err: any) {
+    const isTransientMediaUploadErr =
+      isMediaPayload &&
+      !err?.isSendTimeout &&
+      /fetch failed|ECONNRESET|EAI_AGAIN|socket hang up|UND_ERR_/i.test(String(err?.message || ''));
+    if (!isTransientMediaUploadErr) {
+      throw err;
+    }
+    await new Promise((r) => setTimeout(r, 600));
+    return await attemptSend();
+  }
 }
 
 async function executeLocalWhatsAppQrSend(params: {
@@ -2904,6 +2931,7 @@ async function executeLocalWhatsAppQrSend(params: {
   text?: string;
   attachments?: SocialMessageAttachment[];
   messageId?: string;
+  skipOnWhatsAppCheck?: boolean;
 }): Promise<WhatsAppQrSendResult> {
   const s = getSingleton();
   if (!s.sock || s.state.status !== 'connected') {
@@ -2942,7 +2970,7 @@ async function executeLocalWhatsAppQrSend(params: {
           }
         }
       }
-      if (!knownLid) {
+      if (!knownLid && !params.skipOnWhatsAppCheck) {
         const nowMs = Date.now();
         const cachedCheck = s.onWhatsAppCache.get(e164);
         const cacheTtlMs = cachedCheck?.exists ? 24 * 60 * 60 * 1000 : 30 * 60 * 1000;
@@ -3140,6 +3168,7 @@ export async function sendDirectWhatsAppQrMessage(params: {
   text?: string;
   attachments?: SocialMessageAttachment[];
   messageId?: string;
+  skipOnWhatsAppCheck?: boolean;
 }): Promise<WhatsAppQrSendResult> {
   if (isLiveMessagingDisabled()) {
     return { ok: false, error: getLiveMessagingDisabledReason('WhatsApp') };

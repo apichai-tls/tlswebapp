@@ -601,7 +601,17 @@ export async function syncLineOaFollowersInternal(
     const nowIso = new Date().toISOString();
     const newlySyncedRecords: LineContactRecord[] = [];
 
+    // Pre-count LINE displayNames across existing contacts so duplicate display names are never auto-linked blindly
+    const lineDisplayNameUsers = new Map<string, Set<string>>();
+    for (const ec of existingContacts) {
+      const nd = normalizeHandle(ec.displayName);
+      if (!nd || !ec.userId) continue;
+      if (!lineDisplayNameUsers.has(nd)) lineDisplayNameUsers.set(nd, new Set());
+      lineDisplayNameUsers.get(nd)!.add(ec.userId);
+    }
+
     const batchSize = 60;
+    const fetchedProfiles: NonNullable<Awaited<ReturnType<typeof getLineUserProfile>>>[] = [];
     for (let i = 0; i < idsToFetch.length; i += batchSize) {
       const slice = idsToFetch.slice(i, i + batchSize);
       const profiles = await Promise.all(
@@ -610,60 +620,74 @@ export async function syncLineOaFollowersInternal(
 
       for (const prof of profiles) {
         if (!prof || !prof.userId) continue;
-        const normDisplay = normalizeHandle(prof.displayName);
-
-        let matchedCust =
-          allCustomers.find((c) => c.lineId === prof.userId) ||
-          (normDisplay
-            ? allCustomers.find(
-                (c) =>
-                  c.lineId &&
-                  !isValidLineUserId(c.lineId) &&
-                  normalizeHandle(c.lineId) === normDisplay
-              )
-            : undefined);
-
-        if (!matchedCust && normDisplay) {
-          const nameMatches = allCustomers.filter(
-            (c) =>
-              normalizeHandle(c.name) === normDisplay ||
-              (c.nickName && normalizeHandle(c.nickName) === normDisplay)
-          );
-          if (nameMatches.length === 1) {
-            matchedCust = nameMatches[0];
-          } else if (
-            nameMatches.length > 1 &&
-            new Set(nameMatches.map((c) => normalizeHandle(c.name)).filter(Boolean)).size === 1
-          ) {
-            matchedCust = nameMatches[0];
-          }
-        }
-
-        if (matchedCust && matchedCust.lineId !== prof.userId) {
-          prisma.customer
-            .update({
-              where: { id: matchedCust.id },
-              data: { lineId: prof.userId },
-            })
-            .then((c) => primeCustomerCache(c))
-            .catch(() => {});
-          matchedCust.lineId = prof.userId;
-          linkedCustomerCount++;
-        }
-
-        const newRec: LineContactRecord = {
-          userId: prof.userId,
-          displayName: prof.displayName || "LINE User",
-          pictureUrl: prof.pictureUrl,
-          statusMessage: prof.statusMessage,
-          lastInteractionAt: nowIso,
-          linkedCustomerId: matchedCust?.id || null,
-          linkedCustomerName: matchedCust?.name || null,
-          linkedCustomerPhone: isValidPhoneNumber(matchedCust?.phone) ? matchedCust!.phone : null,
-        };
-        existingById.set(prof.userId, newRec);
-        newlySyncedRecords.push(newRec);
+        fetchedProfiles.push(prof);
+        const nd = normalizeHandle(prof.displayName);
+        if (!nd) continue;
+        if (!lineDisplayNameUsers.has(nd)) lineDisplayNameUsers.set(nd, new Set());
+        lineDisplayNameUsers.get(nd)!.add(prof.userId);
       }
+    }
+
+    for (const prof of fetchedProfiles) {
+      const normDisplay = normalizeHandle(prof.displayName);
+      const isUniqueLineDisplay = Boolean(normDisplay && (lineDisplayNameUsers.get(normDisplay)?.size ?? 0) <= 1);
+
+      let matchedCust = allCustomers.find((c) => c.lineId === prof.userId);
+
+      if (!matchedCust && isUniqueLineDisplay) {
+        const handleMatches = allCustomers.filter(
+          (c) =>
+            c.lineId &&
+            !isValidLineUserId(c.lineId) &&
+            normalizeHandle(c.lineId) === normDisplay
+        );
+        if (handleMatches.length === 1) {
+          matchedCust = handleMatches[0];
+        }
+      }
+
+      if (!matchedCust && isUniqueLineDisplay) {
+        const nameMatches = allCustomers.filter(
+          (c) =>
+            (!c.lineId || c.lineId === prof.userId) &&
+            (normalizeHandle(c.name) === normDisplay ||
+              (c.nickName && normalizeHandle(c.nickName) === normDisplay))
+        );
+        const allSameNameCount = allCustomers.filter(
+          (c) =>
+            normalizeHandle(c.name) === normDisplay ||
+            (c.nickName && normalizeHandle(c.nickName) === normDisplay)
+        ).length;
+        // Strictly require 1 unique customer AND 1 unique LINE display name (never guess when duplicates exist)
+        if (nameMatches.length === 1 && allSameNameCount === 1) {
+          matchedCust = nameMatches[0];
+        }
+      }
+
+      if (matchedCust && matchedCust.lineId !== prof.userId && (!matchedCust.lineId || !isValidLineUserId(matchedCust.lineId))) {
+        prisma.customer
+          .update({
+            where: { id: matchedCust.id },
+            data: { lineId: prof.userId },
+          })
+          .then((c) => primeCustomerCache(c))
+          .catch(() => {});
+        matchedCust.lineId = prof.userId;
+        linkedCustomerCount++;
+      }
+
+      const newRec: LineContactRecord = {
+        userId: prof.userId,
+        displayName: prof.displayName || "LINE User",
+        pictureUrl: prof.pictureUrl,
+        statusMessage: prof.statusMessage,
+        lastInteractionAt: nowIso,
+        linkedCustomerId: matchedCust?.id || null,
+        linkedCustomerName: matchedCust?.name || null,
+        linkedCustomerPhone: isValidPhoneNumber(matchedCust?.phone) ? matchedCust!.phone : null,
+      };
+      existingById.set(prof.userId, newRec);
+      newlySyncedRecords.push(newRec);
     }
 
     const mergedContacts = Array.from(existingById.values()).slice(0, 20000);
@@ -767,24 +791,23 @@ export async function getLineOaContactsInternal(): Promise<{
         select: { id: true, name: true, phone: true, lineId: true },
       });
       const byLineId = new Map<string, (typeof linkedCustomers)[number]>();
-      const lineIdCounts = new Map<string, Set<string>>();
+      const lineIdCustomerIds = new Map<string, Set<string>>();
       for (const lc of linkedCustomers) {
         if (!lc.lineId) continue;
-        const normName = normalizeHandle(lc.name);
-        if (!lineIdCounts.has(lc.lineId)) lineIdCounts.set(lc.lineId, new Set());
-        if (normName) lineIdCounts.get(lc.lineId)!.add(normName);
+        if (!lineIdCustomerIds.has(lc.lineId)) lineIdCustomerIds.set(lc.lineId, new Set());
+        lineIdCustomerIds.get(lc.lineId)!.add(lc.id);
         if (!byLineId.has(lc.lineId)) {
           byLineId.set(lc.lineId, lc);
         }
       }
       contacts = contacts.map((c) => {
-        const uniqueNamesCount = lineIdCounts.get(c.userId)?.size ?? 0;
-        const match = uniqueNamesCount <= 1 ? byLineId.get(c.userId) : undefined;
-        const candidatePhone = match?.phone || c.linkedCustomerPhone || null;
+        const uniqueCustomersCount = lineIdCustomerIds.get(c.userId)?.size ?? 0;
+        const match = uniqueCustomersCount === 1 ? byLineId.get(c.userId) : undefined;
+        const candidatePhone = match?.phone || (uniqueCustomersCount === 0 ? c.linkedCustomerPhone : null) || null;
         return {
           ...c,
-          linkedCustomerId: match?.id || c.linkedCustomerId || null,
-          linkedCustomerName: match?.name || c.linkedCustomerName || null,
+          linkedCustomerId: match?.id || (uniqueCustomersCount === 0 ? c.linkedCustomerId : null) || null,
+          linkedCustomerName: match?.name || (uniqueCustomersCount === 0 ? c.linkedCustomerName : null) || null,
           linkedCustomerPhone: isValidPhoneNumber(candidatePhone) ? candidatePhone : null,
         };
       });
@@ -837,6 +860,54 @@ export async function updateCachedLineContactsAfterLink(
           : c
       );
       cachedEnrichedContactsAt = Date.now();
+    }
+  } catch {}
+}
+
+export async function syncLineContactsForCustomerLineIdChange(
+  customerId: string,
+  nextLineId: string | null,
+  customerMeta?: { name: string; phone: string | null }
+): Promise<void> {
+  if (!customerId) return;
+  try {
+    await ensureLineContactTableAndMigrate();
+    const trimmedNext = (nextLineId || "").trim();
+    const hasValidNext = Boolean(trimmedNext && isValidLineUserId(trimmedNext));
+
+    await prisma.lineContact.updateMany({
+      where: hasValidNext
+        ? { linkedCustomerId: customerId, NOT: { userId: trimmedNext } }
+        : { linkedCustomerId: customerId },
+      data: {
+        linkedCustomerId: null,
+        linkedCustomerName: null,
+        linkedCustomerPhone: null,
+        updatedAt: new Date(),
+      },
+    });
+
+    if (cachedEnrichedContacts) {
+      cachedEnrichedContacts = cachedEnrichedContacts.map((c) => {
+        if (c.linkedCustomerId === customerId && (!hasValidNext || c.userId !== trimmedNext)) {
+          return {
+            ...c,
+            linkedCustomerId: null,
+            linkedCustomerName: null,
+            linkedCustomerPhone: null,
+          };
+        }
+        return c;
+      });
+      cachedEnrichedContactsAt = Date.now();
+    }
+
+    if (hasValidNext && customerMeta) {
+      await updateCachedLineContactsAfterLink(trimmedNext, {
+        id: customerId,
+        name: customerMeta.name,
+        phone: customerMeta.phone,
+      });
     }
   } catch {}
 }

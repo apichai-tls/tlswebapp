@@ -309,9 +309,20 @@ export async function claimAndStartChecklistOrder(
   operator: StaffOperatorOption,
   forcedDeptKey?: DepartmentStageKey
 ): Promise<JobLaundryChecklist> {
-  const existing = parseJobChecklist(job, settings);
+  const key = getChecklistSettingKey(job.id);
+  let effectiveSettings = settings;
+  try {
+    const remoteRaw = await getJobChecklistSettingAction(job.id);
+    if (remoteRaw) {
+      settingsStore.hydrateSettingLocal(key, remoteRaw);
+      effectiveSettings = { ...settings, [key]: remoteRaw };
+    }
+  } catch {
+    // Fall back to caller settings snapshot if network lookup fails
+  }
+  const existing = parseJobChecklist(job, effectiveSettings);
   const effectiveStage: ChecklistStage = resolveEffectiveChecklistStage(job, existing);
-  const baseRaw = settings[getChecklistSettingKey(job.id)];
+  const baseRaw = effectiveSettings[key];
 
   const deptKey = forcedDeptKey || getStageDepartmentKey(effectiveStage);
   const deptMeta = getDepartmentStageLabel(deptKey);
@@ -870,7 +881,6 @@ export function LaundryChecklistWorkspace({
   const loadedJobIdRef = useRef<string | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
-  const fetchedArchivedJobIdsRef = useRef<Set<string>>(new Set());
 
   const [activeTreatment, setActiveTreatment] = useState<GarmentTreatment>(() =>
     detectDefaultTreatment(job)
@@ -925,12 +935,14 @@ export function LaundryChecklistWorkspace({
       };
       const key = getChecklistSettingKey(targetJobId);
       const serialized = JSON.stringify(payload);
-      const baseRaw =
-        options?.explicitBaseRaw !== undefined
-          ? options.explicitBaseRaw
-          : lastSyncedRawRef.current;
 
       const executeWrite = async (): Promise<boolean> => {
+        const baseRaw =
+          options?.explicitBaseRaw !== undefined
+            ? options.explicitBaseRaw
+            : loadedJobIdRef.current === targetJobId
+            ? lastSyncedRawRef.current
+            : undefined;
         if (loadedJobIdRef.current === targetJobId) {
           setSaveStatus("saving");
           if (!options?.isBackground) setIsSaving(true);
@@ -947,6 +959,16 @@ export function LaundryChecklistWorkspace({
             if (localEditSeqRef.current === seqAtSave) {
               isDirtyRef.current = false;
               setSaveStatus("saved");
+              if (latestStoreRaw !== serialized) {
+                const mergedParsed = parseJobChecklist(
+                  { id: targetJobId } as Job,
+                  { [key]: latestStoreRaw }
+                );
+                if (mergedParsed) {
+                  draftRef.current = mergedParsed;
+                  setDraftChecklist(mergedParsed);
+                }
+              }
             }
           }
           // Auto-check & save any newly entered brands (single or per-piece) to database
@@ -979,6 +1001,30 @@ export function LaundryChecklistWorkspace({
           }
           const msg = err?.message || "Failed to save checklist";
           toast.error(msg.startsWith("CONFLICT:") ? msg.replace(/^CONFLICT:\s*/, "") : msg);
+          if (msg.startsWith("CONFLICT:")) {
+            void getJobChecklistSettingAction(targetJobId)
+              .then((remoteVal) => {
+                if (!remoteVal) return;
+                settingsStore.hydrateSettingLocal(key, remoteVal);
+                if (
+                  loadedJobIdRef.current === targetJobId &&
+                  localEditSeqRef.current === seqAtSave
+                ) {
+                  const parsedRemote = parseJobChecklist(
+                    { id: targetJobId } as Job,
+                    { [key]: remoteVal }
+                  );
+                  if (parsedRemote) {
+                    lastSyncedRawRef.current = remoteVal;
+                    isDirtyRef.current = false;
+                    draftRef.current = parsedRemote;
+                    setDraftChecklist(parsedRemote);
+                    setSaveStatus("saved");
+                  }
+                }
+              })
+              .catch(() => {});
+          }
           return false;
         } finally {
           if (loadedJobIdRef.current === targetJobId && !options?.isBackground) {
@@ -1108,21 +1154,33 @@ export function LaundryChecklistWorkspace({
       setDiscrepancyReason("");
       setOnlyUnchecked(false);
 
-      // On-demand load for archived orders not included in initial /api/db warm payload
-      if (!rawSavedChecklistStr && !fetchedArchivedJobIdsRef.current.has(job.id)) {
-        fetchedArchivedJobIdsRef.current.add(job.id);
-        const fetchingForJobId = job.id;
-        void getJobChecklistSettingAction(fetchingForJobId)
-          .then((remoteVal) => {
-            if (remoteVal && loadedJobIdRef.current === fetchingForJobId) {
-              settingsStore.hydrateSettingLocal(
-                getChecklistSettingKey(fetchingForJobId),
-                remoteVal
-              );
-            }
-          })
-          .catch(() => {});
-      }
+      // Always fetch the latest authoritative checklist from DB when opening/switching orders
+      const fetchingForJobId = job.id;
+      const fetchingKey = getChecklistSettingKey(fetchingForJobId);
+      void getJobChecklistSettingAction(fetchingForJobId)
+        .then((remoteVal) => {
+          if (!remoteVal || loadedJobIdRef.current !== fetchingForJobId) return;
+          const currentLocal = settingsStore.getSnapshot()[fetchingKey];
+          if (remoteVal === currentLocal) return;
+          let remoteMs = 0;
+          let localMs = 0;
+          try {
+            const rp = JSON.parse(remoteVal);
+            const rt = rp?.updatedAt ? Date.parse(rp.updatedAt) : 0;
+            remoteMs = isNaN(rt) ? 0 : rt;
+          } catch {}
+          if (currentLocal) {
+            try {
+              const lp = JSON.parse(currentLocal);
+              const lt = lp?.updatedAt ? Date.parse(lp.updatedAt) : 0;
+              localMs = isNaN(lt) ? 0 : lt;
+            } catch {}
+          }
+          if (!currentLocal || remoteMs >= localMs) {
+            settingsStore.hydrateSettingLocal(fetchingKey, remoteVal);
+          }
+        })
+        .catch(() => {});
       return;
     }
 

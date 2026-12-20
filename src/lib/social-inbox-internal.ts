@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { prisma } from '@/lib/prisma';
 import { uploadBufferToGcs, generateDownloadUrl, bucketName } from '@/lib/gcs';
-import { isWhatsAppNonPhoneId } from '@/lib/whatsapp-cloud-api';
+import { isWhatsAppBsuid, isWhatsAppNonPhoneId } from '@/lib/whatsapp-cloud-api';
 import type {
   SocialChannel,
   SocialChannelConfig,
@@ -2788,20 +2788,30 @@ export async function failoverFailedCloudApiMessageToQrInternal(input: {
     }
 
     const conv = await findSocialConversationById(row.conversationId);
-    const targetPhone = conv?.externalContactId || conv?.contactPhone || '';
+    const extId = (conv?.externalContactId || '').trim();
+    const fallbackPhone = (conv?.contactPhone || '').trim();
+    const targetPhone =
+      extId && isWhatsAppBsuid(extId) && fallbackPhone && !isWhatsAppNonPhoneId(fallbackPhone)
+        ? fallbackPhone
+        : extId || fallbackPhone;
     if (!targetPhone) return { rescued: false, reason: 'no_phone' };
 
     const msgObj = mapDbRowToMessage(row);
+    const rawMsgText = (msgObj.text || '').trim();
     const isSyntheticPlaceholder =
-      (msgObj.text === '📷 [Sent Photo / Attachment]' ||
-        msgObj.text === '📷 [Sent a photo via WhatsApp]') &&
-      Boolean(msgObj.attachments && msgObj.attachments.length > 0);
+      Boolean(msgObj.attachments && msgObj.attachments.length > 0) &&
+      (rawMsgText === '📷 [Sent Photo / Attachment]' ||
+        rawMsgText === '📷 [Sent a photo via WhatsApp]' ||
+        rawMsgText === '📷 [Sent a photo]' ||
+        rawMsgText === '🎥 [Sent a video]' ||
+        rawMsgText.startsWith('📎 [Sent a file:'));
 
     const qrRes = await sendDirectWhatsAppQrMessage({
       phone: targetPhone,
       countryCode: input.defaultCountryCode || '66',
       text: isSyntheticPlaceholder ? '' : msgObj.text,
       attachments: msgObj.attachments,
+      skipOnWhatsAppCheck: true,
     });
 
     if (!qrRes.ok) {
@@ -2815,6 +2825,7 @@ export async function failoverFailedCloudApiMessageToQrInternal(input: {
         status: 'delivered',
         deliveryMethod: 'whatsapp_gateway_api',
         externalError: null,
+        ...(qrRes.externalMessageId ? { externalMessageId: qrRes.externalMessageId } : {}),
       },
     });
     const rescuedMsg = mapDbRowToMessage(rescuedRow);
