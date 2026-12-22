@@ -748,6 +748,74 @@ export function parseJobChecklist(
   }
 }
 
+function mergeRemoteChecklistIntoDraft(
+  localDraft: JobLaundryChecklist,
+  remoteChecklist: JobLaundryChecklist,
+  deletedItemIds: Set<string>
+): { merged: JobLaundryChecklist; changed: boolean } {
+  const localIds = new Set(localDraft.items.map((it) => it.id));
+  const missingRemoteItems = (remoteChecklist.items || []).filter(
+    (it) => it?.id && !localIds.has(it.id) && !deletedItemIds.has(it.id)
+  );
+
+  const localHistory = Array.isArray(localDraft.history) ? localDraft.history : [];
+  const remoteHistory = Array.isArray(remoteChecklist.history) ? remoteChecklist.history : [];
+  const histMap = new Map<string, ChecklistHistoryEntry>();
+  for (const h of [...localHistory, ...remoteHistory]) {
+    if (h && h.id && !histMap.has(String(h.id))) {
+      histMap.set(String(h.id), h);
+    }
+  }
+  const mergedHistory = Array.from(histMap.values()).sort((a, b) =>
+    String(b?.timestamp || "").localeCompare(String(a?.timestamp || ""))
+  );
+
+  const localAssignees = localDraft.departmentAssignees || {};
+  const remoteAssignees = remoteChecklist.departmentAssignees || {};
+  const gainedAssigneeKey = Object.keys(remoteAssignees).some(
+    (k) => !Object.prototype.hasOwnProperty.call(localAssignees, k) && Boolean((remoteAssignees as any)[k])
+  );
+  const mergedAssignees =
+    Object.keys(remoteAssignees).length > 0 || Object.keys(localAssignees).length > 0
+      ? { ...remoteAssignees, ...localAssignees }
+      : undefined;
+
+  const mergedActiveAssignee = localDraft.activeAssignee || remoteChecklist.activeAssignee || null;
+  const gainedActiveAssignee = !localDraft.activeAssignee && Boolean(remoteChecklist.activeAssignee);
+
+  if (
+    missingRemoteItems.length === 0 &&
+    mergedHistory.length === localHistory.length &&
+    !gainedAssigneeKey &&
+    !gainedActiveAssignee
+  ) {
+    return { merged: localDraft, changed: false };
+  }
+
+  return {
+    merged: {
+      ...localDraft,
+      items:
+        missingRemoteItems.length > 0
+          ? [...localDraft.items, ...missingRemoteItems]
+          : localDraft.items,
+      requiresIroning:
+        localDraft.requiresIroning ||
+        missingRemoteItems.some(
+          (it) =>
+            it.treatment === "wash_iron" ||
+            it.treatment === "wash_iron_hang" ||
+            it.treatment === "iron_only" ||
+            it.treatment === "dry_clean"
+        ),
+      history: mergedHistory,
+      departmentAssignees: mergedAssignees,
+      activeAssignee: mergedActiveAssignee,
+    },
+    changed: true,
+  };
+}
+
 export function getStageMeta(stage: ChecklistStage): {
   label: string;
   labelTh: string;
@@ -875,6 +943,14 @@ export function LaundryChecklistWorkspace({
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const draftRef = useRef<JobLaundryChecklist | null>(null);
   draftRef.current = draftChecklist;
+  const onSubStatusChangeRef = useRef(onSubStatusChange);
+  onSubStatusChangeRef.current = onSubStatusChange;
+  const saveStatusRef = useRef(saveStatus);
+  saveStatusRef.current = saveStatus;
+  const ensureBrandsSavedInDbRef = useRef<
+    ((rawBrands: (string | undefined)[], showToast?: boolean) => Promise<void>) | null
+  >(null);
+  const deletedItemIdsRef = useRef<Set<string>>(new Set());
   const isDirtyRef = useRef(false);
   const localEditSeqRef = useRef(0);
   const lastSyncedRawRef = useRef<string | null>(null);
@@ -928,13 +1004,7 @@ export function LaundryChecklistWorkspace({
       }
     ): Promise<boolean> => {
       const seqAtSave = localEditSeqRef.current;
-      const clean = stripBlobPhotosFromChecklist(candidate);
-      const payload: JobLaundryChecklist = {
-        ...clean,
-        updatedAt: new Date().toISOString(),
-      };
       const key = getChecklistSettingKey(targetJobId);
-      const serialized = JSON.stringify(payload);
 
       const executeWrite = async (): Promise<boolean> => {
         const baseRaw =
@@ -943,6 +1013,73 @@ export function LaundryChecklistWorkspace({
             : loadedJobIdRef.current === targetJobId
             ? lastSyncedRawRef.current
             : undefined;
+
+        // Build payload inside the queued write so save #2 always sees server-merged items from save #1
+        let effectiveCandidate =
+          options?.isBackground && loadedJobIdRef.current === targetJobId && draftRef.current
+            ? draftRef.current
+            : candidate;
+
+        if (loadedJobIdRef.current === targetJobId && baseRaw) {
+          const baseParsed = parseJobChecklist(
+            { id: targetJobId } as Job,
+            { [key]: baseRaw }
+          );
+          if (baseParsed) {
+            if (baseParsed.stage === effectiveCandidate.stage) {
+              const { merged, changed } = mergeRemoteChecklistIntoDraft(
+                effectiveCandidate,
+                baseParsed,
+                deletedItemIdsRef.current
+              );
+              if (changed) {
+                effectiveCandidate = merged;
+                draftRef.current = merged;
+                setDraftChecklist(merged);
+              }
+            } else if (
+              (baseParsed.stage === "checking" || baseParsed.stage === "recheck_required") &&
+              (effectiveCandidate.stage === "washing_verify" ||
+                effectiveCandidate.stage === "ironing_verify")
+            ) {
+              const localIds = new Set(effectiveCandidate.items.map((it) => it.id));
+              const extraBaseItems = (baseParsed.items || [])
+                .filter(
+                  (it) =>
+                    it?.id &&
+                    !localIds.has(it.id) &&
+                    !deletedItemIdsRef.current.has(it.id)
+                )
+                .map((it) => ({
+                  ...it,
+                  washerQty: it.washerQty ?? it.checkerQty,
+                  ...(effectiveCandidate.stage === "ironing_verify"
+                    ? { ironerQty: it.ironerQty ?? it.checkerQty }
+                    : {}),
+                }));
+              if (extraBaseItems.length > 0) {
+                effectiveCandidate = {
+                  ...effectiveCandidate,
+                  items: [...effectiveCandidate.items, ...extraBaseItems],
+                };
+                draftRef.current = effectiveCandidate;
+                setDraftChecklist(effectiveCandidate);
+              }
+            }
+          }
+        }
+
+        const clean = stripBlobPhotosFromChecklist(effectiveCandidate);
+        const payload: JobLaundryChecklist = {
+          ...clean,
+          updatedAt: new Date().toISOString(),
+        };
+        const serialized = JSON.stringify(payload);
+        const seqUsedForSave =
+          options?.isBackground && loadedJobIdRef.current === targetJobId
+            ? localEditSeqRef.current
+            : seqAtSave;
+
         if (loadedJobIdRef.current === targetJobId) {
           setSaveStatus("saving");
           if (!options?.isBackground) setIsSaving(true);
@@ -954,36 +1091,54 @@ export function LaundryChecklistWorkspace({
             baseRaw !== null && baseRaw !== undefined ? { baseValue: baseRaw } : undefined
           );
           const latestStoreRaw = settingsStore.getSnapshot()[key] ?? serialized;
+          const mergedParsed = parseJobChecklist(
+            { id: targetJobId } as Job,
+            { [key]: latestStoreRaw }
+          );
           if (loadedJobIdRef.current === targetJobId) {
             lastSyncedRawRef.current = latestStoreRaw;
-            if (localEditSeqRef.current === seqAtSave) {
-              isDirtyRef.current = false;
-              setSaveStatus("saved");
-              if (latestStoreRaw !== serialized) {
-                const mergedParsed = parseJobChecklist(
-                  { id: targetJobId } as Job,
-                  { [key]: latestStoreRaw }
-                );
-                if (mergedParsed) {
-                  draftRef.current = mergedParsed;
-                  setDraftChecklist(mergedParsed);
+            if (mergedParsed) {
+              const serverIds = new Set(mergedParsed.items.map((it) => it.id));
+              for (const deletedId of Array.from(deletedItemIdsRef.current)) {
+                if (!serverIds.has(deletedId)) {
+                  deletedItemIdsRef.current.delete(deletedId);
                 }
               }
             }
-          }
-          // Auto-check & save any newly entered brands (single or per-piece) to database
-          const allEnteredBrands: (string | undefined)[] = [];
-          for (const it of payload.items) {
-            allEnteredBrands.push(it.brand);
-            if (Array.isArray(it.pieceDetails)) {
-              for (const p of it.pieceDetails) allEnteredBrands.push(p?.brand);
+            if (localEditSeqRef.current === seqUsedForSave) {
+              isDirtyRef.current = false;
+              setSaveStatus("saved");
+              if (latestStoreRaw !== serialized && mergedParsed) {
+                draftRef.current = mergedParsed;
+                setDraftChecklist(mergedParsed);
+              }
+            } else if (mergedParsed && draftRef.current) {
+              const { merged, changed } = mergeRemoteChecklistIntoDraft(
+                draftRef.current,
+                mergedParsed,
+                deletedItemIdsRef.current
+              );
+              if (changed) {
+                draftRef.current = merged;
+                setDraftChecklist(merged);
+              }
             }
           }
-          if (allEnteredBrands.some((b) => b && b.trim())) {
-            await ensureBrandsSavedInDb(allEnteredBrands, false);
+          // Only persist custom brands on explicit save/handoff actions (not mid-typing background auto-saves)
+          if (!options?.isBackground) {
+            const allEnteredBrands: (string | undefined)[] = [];
+            for (const it of payload.items) {
+              allEnteredBrands.push(it.brand);
+              if (Array.isArray(it.pieceDetails)) {
+                for (const p of it.pieceDetails) allEnteredBrands.push(p?.brand);
+              }
+            }
+            if (allEnteredBrands.some((b) => b && b.trim())) {
+              await ensureBrandsSavedInDbRef.current?.(allEnteredBrands, false);
+            }
           }
           if (options?.syncJobSubStatus) {
-            onSubStatusChange?.(options.syncJobSubStatus);
+            onSubStatusChangeRef.current?.(options.syncJobSubStatus);
             try {
               await jobStore.updateJob(targetJobId, { subStatus: options.syncJobSubStatus });
             } catch (subErr: any) {
@@ -1008,7 +1163,7 @@ export function LaundryChecklistWorkspace({
                 settingsStore.hydrateSettingLocal(key, remoteVal);
                 if (
                   loadedJobIdRef.current === targetJobId &&
-                  localEditSeqRef.current === seqAtSave
+                  localEditSeqRef.current === seqUsedForSave
                 ) {
                   const parsedRemote = parseJobChecklist(
                     { id: targetJobId } as Job,
@@ -1038,8 +1193,7 @@ export function LaundryChecklistWorkspace({
       inFlightSaveRef.current = nextPromise;
       return nextPromise;
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [onSubStatusChange]
+    []
   );
 
   const flushAutoSaveNow = useCallback(async () => {
@@ -1093,6 +1247,22 @@ export function LaundryChecklistWorkspace({
     };
   }, [runSaveChecklist]);
 
+  // Warn before reloading/closing the tab when checklist edits are unsaved, saving, or failed
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (
+        isDirtyRef.current ||
+        saveStatusRef.current === "saving" ||
+        saveStatusRef.current === "error"
+      ) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, []);
+
   // Sync draft state when opening, switching jobs, or receiving external real-time updates (never overwrite unsaved local edits!)
   React.useEffect(() => {
     if (!job) {
@@ -1109,6 +1279,7 @@ export function LaundryChecklistWorkspace({
       }
       loadedJobIdRef.current = null;
       isDirtyRef.current = false;
+      deletedItemIdsRef.current.clear();
       lastSyncedRawRef.current = null;
       setDraftChecklist(null);
       setSaveStatus("idle");
@@ -1135,6 +1306,7 @@ export function LaundryChecklistWorkspace({
 
       loadedJobIdRef.current = job.id;
       isDirtyRef.current = false;
+      deletedItemIdsRef.current.clear();
       localEditSeqRef.current = 0;
       lastSyncedRawRef.current = rawSavedChecklistStr;
       setSaveStatus(rawSavedChecklistStr ? "saved" : "idle");
@@ -1192,15 +1364,23 @@ export function LaundryChecklistWorkspace({
           setDraftChecklist(savedChecklist);
           setSaveStatus("saved");
         }
-      } else if (
-        savedChecklist &&
-        draftRef.current &&
-        savedChecklist.stage !== draftRef.current.stage
-      ) {
-        const remoteActor = savedChecklist.history?.[0]?.actorName || "Another staff member";
-        toast.info(
-          `${remoteActor} updated checklist stage to "${getStageMeta(savedChecklist.stage).labelTh}" while you have unsaved edits.`
-        );
+      } else if (savedChecklist && draftRef.current) {
+        if (savedChecklist.stage !== draftRef.current.stage) {
+          const remoteActor = savedChecklist.history?.[0]?.actorName || "Another staff member";
+          toast.info(
+            `${remoteActor} updated checklist stage to "${getStageMeta(savedChecklist.stage).labelTh}" while you have unsaved edits.`
+          );
+        } else {
+          const { merged, changed } = mergeRemoteChecklistIntoDraft(
+            draftRef.current,
+            savedChecklist,
+            deletedItemIdsRef.current
+          );
+          if (changed) {
+            draftRef.current = merged;
+            setDraftChecklist(merged);
+          }
+        }
       }
     }
   }, [job?.id, rawSavedChecklistStr, savedChecklist, runSaveChecklist]);
@@ -1340,7 +1520,10 @@ export function LaundryChecklistWorkspace({
    * if missing, persist them into settingsStore (DB) automatically.
    */
   const ensureBrandsSavedInDb = async (rawBrands: (string | undefined)[], showToast = true) => {
-    const existingLower = new Set(allBrands.map((b) => b.toLowerCase()));
+    const latestCustomBrands = parseCustomBrands(settingsStore.getSnapshot());
+    const existingLower = new Set(
+      [...POPULAR_BRANDS, ...latestCustomBrands].map((b) => b.toLowerCase())
+    );
     const toAdd: string[] = [];
     for (const raw of rawBrands) {
       const cleaned = String(raw || "").trim();
@@ -1352,7 +1535,7 @@ export function LaundryChecklistWorkspace({
       }
     }
     if (toAdd.length === 0) return;
-    const nextCustomBrands = [...customBrands, ...toAdd];
+    const nextCustomBrands = [...latestCustomBrands, ...toAdd];
     try {
       await settingsStore.updateSetting(
         CUSTOM_BRANDS_SETTING_KEY,
@@ -1369,6 +1552,7 @@ export function LaundryChecklistWorkspace({
       // Non-blocking
     }
   };
+  ensureBrandsSavedInDbRef.current = ensureBrandsSavedInDb;
 
   const scheduleAutoSave = (nextPayload: JobLaundryChecklist) => {
     if (!job?.id) return;
@@ -1897,6 +2081,9 @@ export function LaundryChecklistWorkspace({
   };
 
   const updateRowField = (rowId: string, patch: Partial<ChecklistGarmentLine>) => {
+    if (patch.checkerQty !== undefined && patch.checkerQty <= 0) {
+      deletedItemIdsRef.current.add(rowId);
+    }
     mutateDraft((prev) => {
       const nextItems = prev.items
         .map((it) => (it.id === rowId ? { ...it, ...patch } : it))
@@ -1910,6 +2097,7 @@ export function LaundryChecklistWorkspace({
   };
 
   const removeRow = (rowId: string) => {
+    deletedItemIdsRef.current.add(rowId);
     mutateDraft((prev) => {
       const nextItems = prev.items.filter((it) => it.id !== rowId);
       return {
@@ -4306,10 +4494,16 @@ export function LaundryChecklistWorkspace({
               </span>
             )}
             {saveStatus === "error" && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-600">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => persistChecklist(draftChecklist, undefined, "Checklist saved!")}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-600 hover:text-rose-700 hover:underline disabled:opacity-50 cursor-pointer"
+                title="Click to retry saving checklist"
+              >
                 <AlertTriangle size={12} />
-                Save failed
-              </span>
+                Save failed — Retry
+              </button>
             )}
             <span className="text-xs sm:text-sm text-slate-600 font-semibold">
               Total:{" "}

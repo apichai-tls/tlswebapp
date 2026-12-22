@@ -74,7 +74,7 @@ import { getUsers } from "@/actions/users";
 interface PettyCashTx {
   id: string;
   txNumber?: string | null;
-  type: "EXPENSE" | "TOPUP" | "TRANSFER_OUT" | "TRANSFER_IN" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
+  type: "EXPENSE" | "INCOME" | "TOPUP" | "TRANSFER_OUT" | "TRANSFER_IN" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
   direction: "DEBIT" | "CREDIT";
   amount: number;
   balanceBefore: number;
@@ -197,6 +197,18 @@ const EXPENSE_DOC_TYPE_CONFIG: Record<
     descriptionPlaceholder: "e.g. Monthly salary, part-time wages, overtime (OT)...",
   },
 };
+
+const PETTY_CASH_INCOME_CATEGORY = "Other Income (รายรับอื่นๆ / ดอกเบี้ย)";
+
+function isIncomeCategory(cat: string): boolean {
+  const lower = (cat || "").toLowerCase().trim();
+  return (
+    lower === PETTY_CASH_INCOME_CATEGORY.toLowerCase() ||
+    lower.includes("other income") ||
+    lower.includes("รายรับ") ||
+    lower.includes("ดอกเบี้ย")
+  );
+}
 
 function isVehicleExpenseCategory(cat: string): boolean {
   const lower = (cat || "").toLowerCase();
@@ -742,7 +754,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           entry.totalTopup = Math.round((entry.totalTopup + amt) * 100) / 100;
           if (t.type === "TRANSFER_IN") {
             entry.transferIn = Math.round((entry.transferIn + amt) * 100) / 100;
-          } else {
+          } else if (t.type === "TOPUP" || t.type === "ADJUST_ADD") {
             entry.companyTopup = Math.round((entry.companyTopup + amt) * 100) / 100;
           }
         } else {
@@ -894,7 +906,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         totalCredit = Math.round((totalCredit + amt) * 100) / 100;
         if (t.type === "TRANSFER_IN") {
           transferredToStoreTotal = Math.round((transferredToStoreTotal + amt) * 100) / 100;
-        } else {
+        } else if (t.type !== "INCOME") {
           companyTopupTotal = Math.round((companyTopupTotal + amt) * 100) / 100;
         }
       } else {
@@ -1484,9 +1496,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     return Math.round((baseBal + refundSelf) * 100) / 100;
   }, [holderSummaries, formHolderId, editingTx]);
 
+  const isIncomeEntry = editingTx
+    ? editingTx.type === "INCOME"
+    : txMode === "EXPENSE" && canApproveOrTopUp && isIncomeCategory(formCategory);
+
   const parsedFormAmount = parseFloat(formAmount);
   const isExpenseOverdrawn =
     (txMode === "EXPENSE" || txMode === "RETURN") &&
+    !isIncomeEntry &&
     !isNaN(parsedFormAmount) &&
     parsedFormAmount > 0 &&
     Math.round((availableWalletBalance - parsedFormAmount) * 100) / 100 < 0;
@@ -1502,7 +1519,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       toast.error("ไม่พบข้อมูลผู้ทำรายการ");
       return;
     }
-    if ((txMode === "EXPENSE" || txMode === "RETURN") && Math.round((availableWalletBalance - amt) * 100) / 100 < 0) {
+    if ((txMode === "EXPENSE" || txMode === "RETURN") && !isIncomeEntry && Math.round((availableWalletBalance - amt) * 100) / 100 < 0) {
       toast.error(
         `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`
       );
@@ -1568,7 +1585,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           description: formDescription.trim(),
           vendorName: formVendorName.trim() || null,
           invoiceNo: formInvoiceNo.trim() || null,
-          vehiclePlate: txMode === "EXPENSE" && isVehicleExpenseCategory(formCategory) ? (formVehiclePlate.trim() || null) : null,
+          vehiclePlate: txMode === "EXPENSE" && !isIncomeEntry && isVehicleExpenseCategory(formCategory) ? (formVehiclePlate.trim() || null) : null,
           paymentMethod: formPaymentMethod,
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
@@ -1647,7 +1664,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             : formPaymentMethod;
 
         const res = await createPettyCashTransactionAction({
-          type: txMode,
+          type: isIncomeEntry ? "INCOME" : txMode,
           amount: amt,
           holderId: formHolderId,
           holderName: formHolderName,
@@ -1656,7 +1673,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           description: effectiveDescription,
           vendorName: formVendorName.trim() || null,
           invoiceNo: formInvoiceNo.trim() || null,
-          vehiclePlate: txMode === "EXPENSE" && isVehicleExpenseCategory(formCategory) ? (formVehiclePlate.trim() || null) : null,
+          vehiclePlate: txMode === "EXPENSE" && !isIncomeEntry && isVehicleExpenseCategory(formCategory) ? (formVehiclePlate.trim() || null) : null,
           paymentMethod: effectiveMethod,
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
@@ -1667,9 +1684,11 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           return;
         }
         toast.success(
-          txMode === "TOPUP"
-            ? `เติมเงินสดย่อย +฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${formTopupSourceAccount}) เข้ากระเป๋า ${formHolderName} สำเร็จ`
-            : `บันทึกเบิกจ่าย -฿${amt.toLocaleString()} (${formHolderName}) และตัดยอดคงเหลือทันทีเรียบร้อยแล้ว`
+          isIncomeEntry
+            ? `บันทึกรายรับ +฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${formHolderName}) เพิ่มยอดคงเหลือและอนุมัติเรียบร้อยแล้ว`
+            : txMode === "TOPUP"
+              ? `เติมเงินสดย่อย +฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${formTopupSourceAccount}) เข้ากระเป๋า ${formHolderName} สำเร็จ`
+              : `บันทึกเบิกจ่าย -฿${amt.toLocaleString()} (${formHolderName}) และตัดยอดคงเหลือทันทีเรียบร้อยแล้ว`
         );
       }
 
@@ -1772,7 +1791,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           t.holderId === targetHolderId &&
           !t.replenishmentReportId &&
           (t.type === "EXPENSE" ? t.status === "REVIEWED" : t.status === "REVIEWED" || t.status === "APPROVED") &&
-          (t.direction === "DEBIT" || t.type === "TRANSFER_IN" || t.type === "RETURN" || t.type === "ADJUST_ADD")
+          (t.direction === "DEBIT" || t.type === "TRANSFER_IN" || t.type === "RETURN" || t.type === "ADJUST_ADD" || t.type === "INCOME")
       );
     },
     [transactions]
@@ -2008,6 +2027,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
     let txWithAttachments = 0;
     let expenseTxCount = 0;
+    let incomeTxCount = 0;
     let topupTxCount = 0;
     let transferTxCount = 0;
     let approvedExpenseTotal = 0;
@@ -2024,6 +2044,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
       if (t.type === "TOPUP") {
         topupTxCount += 1;
+      } else if (t.type === "INCOME") {
+        incomeTxCount += 1;
       } else if (t.type === "TRANSFER_IN" || t.type === "TRANSFER_OUT") {
         transferTxCount += 1;
         if (t.type === "TRANSFER_OUT" && accountingIds.has(t.holderId)) {
@@ -2085,6 +2107,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       activeValidCount,
       attachmentCompliancePct,
       expenseTxCount,
+      incomeTxCount,
       topupTxCount,
       transferTxCount,
       approvedExpenseTotal,
@@ -5266,6 +5289,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             {[
                               { id: "ALL", label: "All", count: filteredTransactions.length },
                               { id: "EXPENSE", label: "Expenses", count: dashboardDetails.expenseTxCount },
+                              { id: "INCOME", label: "Income (+)", count: dashboardDetails.incomeTxCount },
                               { id: "TOPUP", label: "Top-ups", count: dashboardDetails.topupTxCount },
                               { id: "TRANSFER_OUT", label: "Transfers", count: dashboardDetails.transferTxCount },
                             ].map((tab) => (
@@ -6471,6 +6495,17 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </div>
                   <span>{editingTx ? "Edit Transfer (แก้ไขรายการโอนวงเงินสดย่อย)" : "Transfer Petty Cash (โอนวงเงินสดย่อย)"}</span>
                 </>
+              ) : isIncomeEntry ? (
+                <>
+                  <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <ArrowDownLeft size={18} />
+                  </div>
+                  <span>
+                    {editingTx
+                      ? "Edit Income (แก้ไขรายการรายรับ)"
+                      : "Record Income — Other Income (บันทึกรายรับอื่นๆ)"}
+                  </span>
+                </>
               ) : (
                 <>
                   <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
@@ -6489,7 +6524,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 ? "Record petty cash received from the company into the selected custodian's wallet (บันทึกยอดโอนจากบริษัทเข้ากระเป๋าผู้ถือเงินสดย่อย)"
                 : txMode === "TRANSFER"
                   ? "Deducts from your wallet and credits the recipient's wallet automatically (หักยอดจากกระเป๋าของคุณและเพิ่มเข้ากระเป๋าผู้รับโอนอัตโนมัติ)"
-                  : EXPENSE_DOC_TYPE_CONFIG[expenseDocType].subtitle}
+                  : isIncomeEntry
+                    ? "Record other income such as bank interest or rebates — auto-approved & credits wallet immediately (+)"
+                    : EXPENSE_DOC_TYPE_CONFIG[expenseDocType].subtitle}
             </DialogDescription>
           </DialogHeader>
 
@@ -6510,13 +6547,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     </span>
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-[10.5px] font-mono font-bold text-emerald-700 whitespace-nowrap shrink-0">
                       คงเหลือ: ฿{(
-                        txMode === "TOPUP"
+                        txMode === "TOPUP" || isIncomeEntry
                           ? (holderSummaries.find((h) => h.holderId === formHolderId)?.currentBalance ?? 0)
                           : currentUserBalance
                       ).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
                   </Label>
-                  {txMode === "TOPUP" && canApproveOrTopUp ? (
+                  {(txMode === "TOPUP" || isIncomeEntry) && canApproveOrTopUp ? (
                     <select
                       value={formHolderId}
                       onChange={(e) => {
@@ -6625,8 +6662,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     Amount (จำนวนเงิน) <span className="text-rose-500">*</span>
                   </Label>
                   <div className="relative">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400 pointer-events-none">
-                      ฿
+                    <span className={`absolute left-3 top-1/2 -translate-y-1/2 text-sm font-black pointer-events-none ${isIncomeEntry ? "text-emerald-600" : "text-slate-400"}`}>
+                      {isIncomeEntry ? "+฿" : "฿"}
                     </span>
                     <Input
                       type="number"
@@ -6635,13 +6672,20 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       value={formAmount}
                       onChange={(e) => setFormAmount(e.target.value)}
                       placeholder="0.00"
-                      className={`h-10 pl-7 rounded-xl font-mono font-black text-base bg-white shadow-2xs ${
-                        isExpenseOverdrawn
-                          ? "border-rose-400 text-rose-700 focus:border-rose-500"
-                          : "border-slate-300 focus:border-indigo-500"
+                      className={`h-10 ${isIncomeEntry ? "pl-9" : "pl-7"} rounded-xl font-mono font-black text-base bg-white shadow-2xs ${
+                        isIncomeEntry
+                          ? "border-emerald-300 text-emerald-700 focus:border-emerald-500"
+                          : isExpenseOverdrawn
+                            ? "border-rose-400 text-rose-700 focus:border-rose-500"
+                            : "border-slate-300 focus:border-indigo-500"
                       }`}
                     />
                   </div>
+                  {isIncomeEntry && (
+                    <p className="text-[11px] font-semibold text-emerald-700 leading-snug">
+                      ยอดนี้จะถูกบวก (+) เข้ากระเป๋าเงินสดย่อยและอนุมัติอัตโนมัติ
+                    </p>
+                  )}
                   {isExpenseOverdrawn && (
                     <p className="text-[11px] font-semibold text-rose-600 leading-snug">
                       ยอดเกินเงินคงเหลือในกระเป๋า (คงเหลือ ฿{availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ห้ามติดลบ
@@ -6650,7 +6694,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 </div>
 
                 <div className="md:col-span-5 space-y-1.5">
-                  <Label className="text-[11px] font-bold text-slate-700">Payment Method (ช่องทางจ่าย)</Label>
+                  <Label className="text-[11px] font-bold text-slate-700">
+                    {isIncomeEntry ? "Payment Method (ช่องทางรับเงิน)" : "Payment Method (ช่องทางจ่าย)"}
+                  </Label>
                   <div className="h-10 grid grid-cols-3 gap-1 p-1 rounded-xl bg-white border border-slate-200 shadow-2xs">
                     {[
                       { value: "Cash", label: "เงินสด" },
@@ -6712,16 +6758,41 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 <select
                   value={formCategory}
                   onChange={(e) => setFormCategory(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+                  className={`h-9 w-full rounded-xl border bg-white px-2.5 text-xs font-bold outline-none ${
+                    isIncomeEntry
+                      ? "border-emerald-300 text-emerald-800 focus:border-emerald-500"
+                      : "border-slate-200 text-slate-800 focus:border-indigo-500"
+                  }`}
                 >
-                  {categories.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                  {formCategory && !categories.includes(formCategory) && (
-                    <option value={formCategory}>{formCategory}</option>
+                  {(!editingTx || editingTx.type !== "INCOME") &&
+                    categories
+                      .filter((cat) => !isIncomeCategory(cat))
+                      .map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                  {canApproveOrTopUp && (!editingTx || editingTx.type === "INCOME") && (
+                    <optgroup label="── รายรับ (+) / Income ──">
+                      {!categories.some((c) => c.toLowerCase().trim() === PETTY_CASH_INCOME_CATEGORY.toLowerCase()) && (
+                        <option value={PETTY_CASH_INCOME_CATEGORY}>
+                          + {PETTY_CASH_INCOME_CATEGORY}
+                        </option>
+                      )}
+                      {categories
+                        .filter((cat) => isIncomeCategory(cat))
+                        .map((cat) => (
+                          <option key={`inc-${cat}`} value={cat}>
+                            + {cat}
+                          </option>
+                        ))}
+                    </optgroup>
                   )}
+                  {formCategory &&
+                    !categories.includes(formCategory) &&
+                    formCategory.toLowerCase().trim() !== PETTY_CASH_INCOME_CATEGORY.toLowerCase() && (
+                      <option value={formCategory}>{formCategory}</option>
+                    )}
                 </select>
               )}
 
@@ -6746,7 +6817,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             </div>
 
             {/* Row 3.5: Vehicle License Plate (shown when Category is Transport/Fuel or Maintenance/Repair) */}
-            {txMode === "EXPENSE" && isVehicleExpenseCategory(formCategory) && (
+            {txMode === "EXPENSE" && !isIncomeEntry && isVehicleExpenseCategory(formCategory) && (
               <div className="space-y-1 p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/90">
                 <div className="flex items-center justify-between">
                   <Label className="text-[11px] font-bold text-amber-950 flex items-center gap-1.5">
@@ -6812,7 +6883,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       ? "e.g. Weekly petty cash top-up from company (รับโอนวงเงินสดย่อยประจำสัปดาห์)..."
                       : txMode === "TRANSFER"
                         ? "e.g. Petty cash allocation to store (โอนวงเงินสดย่อยให้หน้าร้าน)..."
-                        : EXPENSE_DOC_TYPE_CONFIG[expenseDocType].descriptionPlaceholder
+                        : isIncomeEntry
+                          ? "e.g. ดอกเบี้ยจากธนาคาร (Bank interest), ส่วนลด/เงินคืน..."
+                          : EXPENSE_DOC_TYPE_CONFIG[expenseDocType].descriptionPlaceholder
                   }
                   className="h-10 rounded-xl text-xs"
                 />
@@ -7063,7 +7136,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               disabled={isSubmittingTx || isUploadingReceipts || isUploadingSlips || isExpenseOverdrawn}
               onClick={handleSubmitTransaction}
               className={`h-10 px-5 text-xs font-bold rounded-xl text-white cursor-pointer shadow-sm ${
-                txMode === "TOPUP"
+                txMode === "TOPUP" || isIncomeEntry
                   ? "bg-emerald-600 hover:bg-emerald-700"
                   : "bg-indigo-600 hover:bg-indigo-700"
               }`}
@@ -7075,7 +7148,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   ? "Confirm Top-up (ยืนยันรับเงินจากบริษัท)"
                   : txMode === "TRANSFER"
                     ? "Confirm Transfer (ยืนยันโอนเงินให้หน้าร้าน)"
-                    : "Confirm Expense (ยืนยันเบิกจ่าย-ตัดยอดทันที)"}
+                    : isIncomeEntry
+                      ? "Confirm Income (ยืนยันบันทึกรายรับ +)"
+                      : "Confirm Expense (ยืนยันเบิกจ่าย-ตัดยอดทันที)"}
             </Button>
           </DialogFooter>
             </>

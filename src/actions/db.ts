@@ -5672,6 +5672,12 @@ export async function updateSettingAction(key: string, value: string, options?: 
     prevStage: string | null;
     nextStage: string | null;
     totalPieces: number;
+    prevTotalPieces: number;
+    prevLineCount: number;
+    nextLineCount: number;
+    removedItems: Array<{ id: string; name: string; qty: number }>;
+    hadBaseValue: boolean;
+    wasConcurrentEdit: boolean;
     latestAction: string | null;
   } | null = null;
 
@@ -5692,17 +5698,37 @@ export async function updateSettingAction(key: string, value: string, options?: 
         if (incomingObj && typeof incomingObj === 'object') {
           incomingObj = sanitizeChecklistBlobUrls(incomingObj);
 
-          // Guard: prevent accidental empty wipe of an already-counted active department checklist
+          const isNonCheckerStage = (s: unknown) =>
+            typeof s === 'string' && s !== 'checking' && s !== 'recheck_required';
+
+          // Guard: prevent accidental empty wipe of an already-counted active department checklist,
+          // and preserve any missing garment lines in non-checker stages (no delete-row UI exists there).
           if (
             existingObj &&
             Array.isArray(existingObj.items) &&
             existingObj.items.length > 0 &&
-            Array.isArray(incomingObj.items) &&
-            incomingObj.items.length === 0 &&
-            incomingObj.stage !== 'checking' &&
-            incomingObj.stage !== 'recheck_required'
+            Array.isArray(incomingObj.items)
           ) {
-            incomingObj.items = existingObj.items;
+            if (
+              incomingObj.items.length === 0 &&
+              incomingObj.stage !== 'checking' &&
+              incomingObj.stage !== 'recheck_required'
+            ) {
+              incomingObj.items = existingObj.items;
+            } else if (
+              isNonCheckerStage(existingObj.stage) &&
+              isNonCheckerStage(incomingObj.stage)
+            ) {
+              const incomingIds = new Set(
+                incomingObj.items.map((it: any) => (it?.id ? String(it.id) : ''))
+              );
+              const missingInIncoming = existingObj.items.filter(
+                (it: any) => it?.id && !incomingIds.has(String(it.id))
+              );
+              if (missingInIncoming.length > 0) {
+                incomingObj.items = [...incomingObj.items, ...missingInIncoming];
+              }
+            }
           }
 
           // OCC: check if another staff member modified this checklist concurrently (including when baseValue is missing/empty)
@@ -5773,14 +5799,35 @@ export async function updateSettingAction(key: string, value: string, options?: 
           incomingObj.updatedAt = new Date(monotonicUpdatedMs).toISOString();
 
           finalValue = JSON.stringify(incomingObj);
-          const totalPieces = Array.isArray(incomingObj.items)
-            ? incomingObj.items.reduce((s: number, it: any) => s + (Number(it?.checkerQty) || 0), 0)
-            : 0;
+          const prevItems = Array.isArray(existingObj?.items) ? existingObj.items : [];
+          const nextItems = Array.isArray(incomingObj.items) ? incomingObj.items : [];
+          const prevTotalPieces = prevItems.reduce(
+            (s: number, it: any) => s + (Number(it?.checkerQty) || 0),
+            0
+          );
+          const totalPieces = nextItems.reduce(
+            (s: number, it: any) => s + (Number(it?.checkerQty) || 0),
+            0
+          );
+          const nextItemIds = new Set(nextItems.map((it: any) => (it?.id ? String(it.id) : '')));
+          const removedItems = prevItems
+            .filter((it: any) => it?.id && !nextItemIds.has(String(it.id)))
+            .map((it: any) => ({
+              id: String(it.id),
+              name: String(it.name || ''),
+              qty: Number(it?.checkerQty) || 0,
+            }));
           checklistAuditMeta = {
             jobId: key.slice('job_checklist:'.length),
             prevStage: existingObj?.stage || null,
             nextStage: incomingObj.stage || null,
             totalPieces,
+            prevTotalPieces,
+            prevLineCount: prevItems.length,
+            nextLineCount: nextItems.length,
+            removedItems,
+            hadBaseValue: Boolean(baseObj),
+            wasConcurrentEdit: isConcurrentEdit,
             latestAction: incomingObj.history?.[0]?.action || null,
           };
         }
@@ -5839,6 +5886,50 @@ export async function updateSettingAction(key: string, value: string, options?: 
             toStage: meta.nextStage,
             totalPieces: meta.totalPieces,
             latestAction: meta.latestAction,
+          }),
+        },
+      })
+      .catch(() => {});
+  }
+
+  if (
+    isJobChecklistKey &&
+    checklistAuditMeta &&
+    (checklistAuditMeta as any).prevLineCount > 0 &&
+    ((checklistAuditMeta as any).nextLineCount < (checklistAuditMeta as any).prevLineCount ||
+      (checklistAuditMeta as any).totalPieces < (checklistAuditMeta as any).prevTotalPieces)
+  ) {
+    const meta = checklistAuditMeta as {
+      jobId: string;
+      prevStage: string | null;
+      nextStage: string | null;
+      totalPieces: number;
+      prevTotalPieces: number;
+      prevLineCount: number;
+      nextLineCount: number;
+      removedItems: Array<{ id: string; name: string; qty: number }>;
+      hadBaseValue: boolean;
+      wasConcurrentEdit: boolean;
+      latestAction: string | null;
+    };
+    await prisma.activityLog
+      .create({
+        data: {
+          entityType: 'job',
+          entityId: meta.jobId,
+          action: 'checklist_items_reduced',
+          userId: authUser.id,
+          userName: authUser.name || authUser.email,
+          details: JSON.stringify({
+            stage: meta.nextStage,
+            prevStage: meta.prevStage,
+            prevLineCount: meta.prevLineCount,
+            nextLineCount: meta.nextLineCount,
+            prevTotalPieces: meta.prevTotalPieces,
+            nextTotalPieces: meta.totalPieces,
+            removedItems: meta.removedItems,
+            hadBaseValue: meta.hadBaseValue,
+            wasConcurrentEdit: meta.wasConcurrentEdit,
           }),
         },
       })
@@ -11273,7 +11364,7 @@ export async function getPettyCashDataAction(): Promise<{
 }
 
 export async function createPettyCashTransactionAction(data: {
-  type: "EXPENSE" | "TOPUP" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
+  type: "EXPENSE" | "INCOME" | "TOPUP" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
   amount: number;
   holderId: string;
   holderName: string;
@@ -11300,14 +11391,20 @@ export async function createPettyCashTransactionAction(data: {
       return { success: false, error: "\u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E1C\u0E39\u0E49\u0E16\u0E37\u0E2D\u0E40\u0E07\u0E34\u0E19\u0E2A\u0E14\u0E22\u0E48\u0E2D\u0E22 (\u0E23\u0E32\u0E22\u0E1A\u0E38\u0E04\u0E04\u0E25)" };
     }
 
-    const isCredit = data.type === "TOPUP" || data.type === "ADJUST_ADD";
+    const isCredit = data.type === "TOPUP" || data.type === "ADJUST_ADD" || data.type === "INCOME";
     const direction = isCredit ? "CREDIT" : "DEBIT";
 
     if (isCredit) {
       const role = (authUser.role || "").toLowerCase();
       const canTopUp = role === "admin" || role === "superadmin" || role === "accounting" || (authUser.permissions || []).includes("approve-petty-cash");
       if (!canTopUp) {
-        return { success: false, error: "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถทำรายการ Company Top-up ได้" };
+        return {
+          success: false,
+          error:
+            data.type === "INCOME"
+              ? "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถบันทึกรายรับได้"
+              : "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถทำรายการ Company Top-up ได้",
+        };
       }
     } else {
       const balRows: any[] = await prisma.$queryRaw`
@@ -11359,7 +11456,7 @@ export async function createPettyCashTransactionAction(data: {
       data: {
         userId: authUser.id,
         userName: actorName,
-        action: isCredit ? "PETTY_CASH_TOPUP" : "PETTY_CASH_EXPENSE",
+        action: data.type === "INCOME" ? "PETTY_CASH_INCOME" : isCredit ? "PETTY_CASH_TOPUP" : "PETTY_CASH_EXPENSE",
         entityType: "petty_cash",
         entityId: id,
         details: `[${txNumber}] ${isCredit ? "+" : "-"}฿${amt.toLocaleString()} (${data.holderName}) - ${data.category}: ${data.description}`,

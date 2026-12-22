@@ -35,7 +35,7 @@ const ENABLE_MOBILE_AI_OCR = false;
 export interface MobilePettyCashTx {
   id: string;
   txNumber?: string | null;
-  type: "EXPENSE" | "TOPUP" | "TRANSFER_OUT" | "TRANSFER_IN" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
+  type: "EXPENSE" | "INCOME" | "TOPUP" | "TRANSFER_OUT" | "TRANSFER_IN" | "RETURN" | "ADJUST_ADD" | "ADJUST_DEDUCT";
   direction: "DEBIT" | "CREDIT";
   amount: number;
   balanceBefore: number;

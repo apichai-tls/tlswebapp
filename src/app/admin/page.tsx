@@ -14991,7 +14991,7 @@ function AdminPageContent() {
         onOpenChange={setShowChecklistModal}
         job={editingJobId ? jobs.find((j) => j.id === editingJobId) || null : null}
         actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
-        onSubStatusChange={(newSubStatus) => setEditingSubStatus(newSubStatus)}
+        onSubStatusChange={setEditingSubStatus}
       />
 
       {/* Silent Background Auto-Recurring Orders Worker */}
