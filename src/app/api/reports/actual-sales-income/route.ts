@@ -3,6 +3,7 @@ import { startOfDay, endOfDay, subDays, differenceInCalendarDays } from "date-fn
 import { prisma } from "@/lib/prisma";
 import { resolveRequestUser, canAccessFinancialData } from "@/lib/server-auth";
 import { normalizePaymentChannel } from "@/lib/sales-forecast-engine";
+import { getJobProcessingBranchId } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -322,6 +323,59 @@ export interface ActualSalesIncomeReport {
     vatAmount: number;
   };
   netBalanceAfterVat: number;
+  bkkBranchSplit?: BkkBranchSplitSummary;
+}
+
+export interface BkkBranchFlowCell {
+  key:
+    | "walkin_15sr_to_15sr"
+    | "walkin_15sr_to_pk"
+    | "walkin_pk_to_pk"
+    | "walkin_pk_to_15sr"
+    | "online_to_pk"
+    | "online_to_15sr";
+  label: string;
+  origin: "walkin_15sr" | "walkin_pk" | "online_bkk";
+  processedAt: "15sr" | "pk";
+  isCrossBranchWalkIn: boolean;
+  orderCount: number;
+  retailCashAmt: number;
+  packageUsageAmt: number;
+  corporateAmt: number;
+  transportAmt: number;
+  totalCashRevenueAmt: number;
+  totalJobValueAmt: number;
+}
+
+export interface BkkCrossBranchJobItem {
+  id: string;
+  billNo: string;
+  date: string;
+  customerName: string;
+  origin: "walkin_15sr" | "walkin_pk";
+  processedAt: "15sr" | "pk";
+  retailCashAmt: number;
+  packageUsageAmt: number;
+  corporateAmt: number;
+  transportAmt: number;
+  totalCashRevenueAmt: number;
+  totalJobValueAmt: number;
+  isCorporate: boolean;
+}
+
+export interface BkkBranchSplitSummary {
+  flows: BkkBranchFlowCell[];
+  crossBranchJobs: BkkCrossBranchJobItem[];
+  crossBranchTotalCount: number;
+  onlineDefaultedTo15srCount: number;
+  onlineDefaultedTo15srJobValueAmt: number;
+  onlineDefaultedTo15srCashAmt: number;
+  bkkTopUpCash: {
+    walkin15sr: number;
+    walkinPk: number;
+    onlineBkk: number;
+    total: number;
+  };
 }
 
 export async function GET(request: NextRequest) {
@@ -709,6 +763,81 @@ export async function GET(request: NextRequest) {
       return "NEW";
     };
 
+    // Pre-seed the 6 canonical BKK Revenue Flow cells (Origin × Processing Branch)
+    const bkkFlowOrder: Array<{
+      key: BkkBranchFlowCell["key"];
+      label: string;
+      origin: BkkBranchFlowCell["origin"];
+      processedAt: BkkBranchFlowCell["processedAt"];
+      isCrossBranchWalkIn: boolean;
+    }> = [
+      {
+        key: "walkin_15sr_to_15sr",
+        label: "Walk-In 15 Sukhumvit → ซักที่ 15 Sukhumvit",
+        origin: "walkin_15sr",
+        processedAt: "15sr",
+        isCrossBranchWalkIn: false,
+      },
+      {
+        key: "walkin_15sr_to_pk",
+        label: "Walk-In 15 Sukhumvit → โอนซักที่ Phattanakarn",
+        origin: "walkin_15sr",
+        processedAt: "pk",
+        isCrossBranchWalkIn: true,
+      },
+      {
+        key: "walkin_pk_to_pk",
+        label: "Walk-In Phattanakarn → ซักที่ Phattanakarn",
+        origin: "walkin_pk",
+        processedAt: "pk",
+        isCrossBranchWalkIn: false,
+      },
+      {
+        key: "walkin_pk_to_15sr",
+        label: "Walk-In Phattanakarn → โอนซักที่ 15 Sukhumvit",
+        origin: "walkin_pk",
+        processedAt: "15sr",
+        isCrossBranchWalkIn: true,
+      },
+      {
+        key: "online_to_pk",
+        label: "Online BKK → ซักที่ Phattanakarn",
+        origin: "online_bkk",
+        processedAt: "pk",
+        isCrossBranchWalkIn: false,
+      },
+      {
+        key: "online_to_15sr",
+        label: "Online BKK → ซักที่ 15 Sukhumvit",
+        origin: "online_bkk",
+        processedAt: "15sr",
+        isCrossBranchWalkIn: false,
+      },
+    ];
+    const bkkFlowMap = new Map<BkkBranchFlowCell["key"], BkkBranchFlowCell>();
+    for (const def of bkkFlowOrder) {
+      bkkFlowMap.set(def.key, {
+        ...def,
+        orderCount: 0,
+        retailCashAmt: 0,
+        packageUsageAmt: 0,
+        corporateAmt: 0,
+        transportAmt: 0,
+        totalCashRevenueAmt: 0,
+        totalJobValueAmt: 0,
+      });
+    }
+    const bkkCrossBranchJobs: BkkCrossBranchJobItem[] = [];
+    let bkkCrossBranchTotalCount = 0;
+    let bkkOnlineDefaultedTo15srCount = 0;
+    let bkkOnlineDefaultedTo15srJobValueAmt = 0;
+    let bkkOnlineDefaultedTo15srCashAmt = 0;
+    const bkkTopUpCash = {
+      walkin15sr: 0,
+      walkinPk: 0,
+      onlineBkk: 0,
+    };
+
     const recordBucketTopUp = (
       bucket: BranchAcc,
       pkgType: "NEW" | "RENEW" | "SPECIAL",
@@ -726,6 +855,13 @@ export async function GET(request: NextRequest) {
         bucket.packageSpecialAmt += cashPaid;
       }
       bucket.packageBonusCredits += bonus;
+      if (bucket.branchId === "branch_15_sukhumvit") {
+        bkkTopUpCash.walkin15sr += cashPaid;
+      } else if (bucket.branchId === "branch_phattanakarn") {
+        bkkTopUpCash.walkinPk += cashPaid;
+      } else if (bucket.branchId === "online_bkk") {
+        bkkTopUpCash.onlineBkk += cashPaid;
+      }
     };
 
     // 1. WalletTransaction TOPUPs
@@ -848,6 +984,8 @@ export async function GET(request: NextRequest) {
       const transportFee = rawFee;
       const serviceExclTransport = total >= rawFee ? total - rawFee : total;
       const payments = extractJobPayments(job);
+      let jobDirectServiceShare = 0;
+      let jobRedemptionServiceShare = 0;
 
       if (corp) {
         corporateSalesExclTransport += serviceExclTransport;
@@ -891,6 +1029,8 @@ export async function GET(request: NextRequest) {
             ? Math.min(serviceExclTransport, (jobRedeemedTotal / totalPaySum) * serviceExclTransport)
             : 0;
         const directServiceShare = Math.max(0, serviceExclTransport - redemptionServiceShare);
+        jobDirectServiceShare = directServiceShare;
+        jobRedemptionServiceShare = redemptionServiceShare;
 
         retailMemberRedeemedPortion += redemptionServiceShare;
         retailDirectSalesIncome += directServiceShare;
@@ -931,6 +1071,83 @@ export async function GET(request: NextRequest) {
           cur.amount += chServiceAmt;
           cur.count += 1;
           retailChannelMap.set(p.channel, cur);
+        }
+      }
+
+      // Track BKK 2-branch split (Origin × Processing Branch) for prototype evaluation report
+      if (
+        bucket.branchId === "branch_15_sukhumvit" ||
+        bucket.branchId === "branch_phattanakarn" ||
+        bucket.branchId === "online_bkk"
+      ) {
+        const origin: BkkBranchFlowCell["origin"] =
+          bucket.branchId === "branch_15_sukhumvit"
+            ? "walkin_15sr"
+            : bucket.branchId === "branch_phattanakarn"
+              ? "walkin_pk"
+              : "online_bkk";
+        const explicitProcId = getJobProcessingBranchId(job);
+        const effectiveProcId = explicitProcId || job.branchId;
+        const procCanonical = resolveCanonicalPhysicalBranch(
+          effectiveProcId ? shopMap.get(effectiveProcId)?.name : null,
+          effectiveProcId
+        );
+        const processedAt: "15sr" | "pk" =
+          procCanonical.key === "branch_phattanakarn" ? "pk" : "15sr";
+        const flowKey: BkkBranchFlowCell["key"] =
+          origin === "walkin_15sr"
+            ? processedAt === "pk"
+              ? "walkin_15sr_to_pk"
+              : "walkin_15sr_to_15sr"
+            : origin === "walkin_pk"
+              ? processedAt === "pk"
+                ? "walkin_pk_to_pk"
+                : "walkin_pk_to_15sr"
+              : processedAt === "pk"
+                ? "online_to_pk"
+                : "online_to_15sr";
+
+        const cell = bkkFlowMap.get(flowKey)!;
+        const jobRetailCash = corp ? 0 : jobDirectServiceShare;
+        const jobPkgUsage = corp ? 0 : jobRedemptionServiceShare;
+        const jobCorp = corp ? serviceExclTransport : 0;
+        const jobTransport = transportFee;
+        const jobCashRevenue = jobRetailCash + jobCorp + jobTransport;
+        const jobTotalValue = jobRetailCash + jobPkgUsage + jobCorp + jobTransport;
+
+        cell.orderCount += 1;
+        cell.retailCashAmt += jobRetailCash;
+        cell.packageUsageAmt += jobPkgUsage;
+        cell.corporateAmt += jobCorp;
+        cell.transportAmt += jobTransport;
+        cell.totalCashRevenueAmt += jobCashRevenue;
+        cell.totalJobValueAmt += jobTotalValue;
+
+        if (origin === "online_bkk" && !explicitProcId && processedAt === "15sr") {
+          bkkOnlineDefaultedTo15srCount += 1;
+          bkkOnlineDefaultedTo15srJobValueAmt += jobTotalValue;
+          bkkOnlineDefaultedTo15srCashAmt += jobCashRevenue;
+        }
+
+        if (cell.isCrossBranchWalkIn && (origin === "walkin_15sr" || origin === "walkin_pk")) {
+          bkkCrossBranchTotalCount += 1;
+          if (bkkCrossBranchJobs.length < 100) {
+            bkkCrossBranchJobs.push({
+              id: job.id,
+              billNo: job.billNo || job.id.slice(0, 8).toUpperCase(),
+              date: paidDate.toISOString(),
+              customerName: job.customerName || "Walk-In Customer",
+              origin,
+              processedAt,
+              retailCashAmt: round2(jobRetailCash),
+              packageUsageAmt: round2(jobPkgUsage),
+              corporateAmt: round2(jobCorp),
+              transportAmt: round2(jobTransport),
+              totalCashRevenueAmt: round2(jobCashRevenue),
+              totalJobValueAmt: round2(jobTotalValue),
+              isCorporate: corp,
+            });
+          }
         }
       }
     }
@@ -1190,6 +1407,33 @@ export async function GET(request: NextRequest) {
         vatAmount,
       },
       netBalanceAfterVat,
+      bkkBranchSplit: {
+        flows: bkkFlowOrder.map((def) => {
+          const c = bkkFlowMap.get(def.key)!;
+          return {
+            ...c,
+            retailCashAmt: round2(c.retailCashAmt),
+            packageUsageAmt: round2(c.packageUsageAmt),
+            corporateAmt: round2(c.corporateAmt),
+            transportAmt: round2(c.transportAmt),
+            totalCashRevenueAmt: round2(c.totalCashRevenueAmt),
+            totalJobValueAmt: round2(c.totalJobValueAmt),
+          };
+        }),
+        crossBranchJobs: bkkCrossBranchJobs,
+        crossBranchTotalCount: bkkCrossBranchTotalCount,
+        onlineDefaultedTo15srCount: bkkOnlineDefaultedTo15srCount,
+        onlineDefaultedTo15srJobValueAmt: round2(bkkOnlineDefaultedTo15srJobValueAmt),
+        onlineDefaultedTo15srCashAmt: round2(bkkOnlineDefaultedTo15srCashAmt),
+        bkkTopUpCash: {
+          walkin15sr: round2(bkkTopUpCash.walkin15sr),
+          walkinPk: round2(bkkTopUpCash.walkinPk),
+          onlineBkk: round2(bkkTopUpCash.onlineBkk),
+          total: round2(
+            bkkTopUpCash.walkin15sr + bkkTopUpCash.walkinPk + bkkTopUpCash.onlineBkk
+          ),
+        },
+      },
     };
 
     return NextResponse.json({ report });

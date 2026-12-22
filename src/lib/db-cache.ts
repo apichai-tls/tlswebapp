@@ -362,6 +362,7 @@ export const EXCLUDED_DB_POLL_SETTING_KEYS = [
   'whatsapp_qr_recent_sent_msgs',
   'whatsapp_qr_socket_lease',
   'whatsapp_qr_pending_qr',
+  'whatsapp_qr_lid_ext_map',
   'lineOaContacts',
   'TLS_SOCIAL_MESSAGES_V1',
   'TLS_SOCIAL_CONVERSATIONS_V1',

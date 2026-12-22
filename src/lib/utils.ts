@@ -993,39 +993,17 @@ export function resolveCustomerPhones(params: {
 }
 
 /**
- * Safely appends customer's room number to a location string if the location is not a shop
- * and does not already contain room information.
+ * Returns a normalized location string for a Job without overwriting or injecting
+ * a customer's CRM room number (since a job may be at a different hotel or have
+ * its room number intentionally left blank).
  */
 export function formatLocationWithRoom(
   location: string | null | undefined,
-  customer?: { roomNo?: string | null; secondaryAddress?: string | null } | null,
-  shopLocations?: Array<{ address?: string | null; name?: string | null }>
+  _customer?: { roomNo?: string | null; secondaryAddress?: string | null } | null,
+  _shopLocations?: Array<{ address?: string | null; name?: string | null }>
 ): string {
   if (!location || !location.trim() || location === "-") return location || "-";
-  const loc = location.trim();
-
-  // If this is a shop / POS counter location, do not append customer room
-  if (
-    loc.includes("POS Counter") ||
-    shopLocations?.some(s => (s.address && s.address.trim() === loc) || (s.name && s.name.trim() === loc))
-  ) {
-    return loc;
-  }
-
-  // If location already contains room information (e.g. "(Room 101)", "Room 101", "ห้อง 101", "#101")
-  if (/\(Room\s*.*?\)/i.test(loc) || /\b(room|ห้อง|#)\s*\w+/i.test(loc)) {
-    return loc;
-  }
-
-  // Extract room from customer
-  const cleanRoom = customer?.roomNo?.trim() || 
-    (customer?.secondaryAddress ? customer.secondaryAddress.replace(/^Room\s*/i, '').trim() : "");
-
-  if (cleanRoom) {
-    return `${loc} (Room ${cleanRoom})`;
-  }
-
-  return loc;
+  return location.trim();
 }
 
 /**

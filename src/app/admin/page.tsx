@@ -2995,8 +2995,9 @@ function AdminPageContent() {
     const d = isDeliveryService ? parseRoom(sourceJob.dropoffLocation || "") : { base: "", room: "" };
 
     const cleanCustAddr = foundCustomer?.defaultAddress && foundCustomer.defaultAddress.trim() !== "--" && foundCustomer.defaultAddress.trim() !== "-" ? foundCustomer.defaultAddress : "";
+    const hasSourceJobAddr = Boolean(p.base || d.base);
     const fallbackAddr = p.base || d.base || cleanCustAddr || "";
-    const fallbackRoom = p.room || d.room || custRoom || "";
+    const fallbackRoom = hasSourceJobAddr ? (p.room || d.room || "") : (custRoom || "");
     const fallbackCoords = sourceJob.pickupCoords || sourceJob.dropoffCoords || foundCustomer?.defaultCoords || null;
 
     const isWalkInSource = sourceJob.source === "pos" || sourceJob.type === "in_store";
@@ -3948,16 +3949,14 @@ function AdminPageContent() {
       return { base: loc, room: "" };
     };
 
-    const custRoom = (foundCustomer?.roomNo || (foundCustomer?.secondaryAddress ? foundCustomer.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim();
-
     const p = isPickupService ? parseRoom(job.pickupLocation || "") : { base: "", room: "" };
     setPickupLoc(p.base);
-    setPickupRoom(p.room || custRoom || "");
+    setPickupRoom(p.room || "");
     setPickupCoords(isPickupService ? job.pickupCoords || null : null);
     
     const d = isDeliveryService ? parseRoom(job.dropoffLocation || "") : { base: "", room: "" };
     setDeliveryLoc(d.base);
-    setDeliveryRoom(d.room || custRoom || "");
+    setDeliveryRoom(d.room || "");
     if (isDeliveryService && job.dropoffCoords) setDeliveryCoords(job.dropoffCoords);
     else setDeliveryCoords(null);
     const isDifferentAddr = Boolean(
@@ -9560,13 +9559,14 @@ function AdminPageContent() {
                                       setIsDelivery(nextChecked);
                                       if (nextChecked && isPickup) setIsWalkIn(false);
                                       if (nextChecked && !deliveryLoc.trim()) {
+                                        const hasPickupAddr = Boolean(pickupLoc.trim());
                                         const fallbackAddr =
                                           pickupLoc.trim() ||
                                           (selectedProfileCustomer?.defaultAddress || "").replace(/\s*\(Room\s*[^)]+\)$/i, "").trim();
                                         if (fallbackAddr) {
                                           setDeliveryLoc(fallbackAddr);
                                           if (!deliveryRoom.trim()) {
-                                            setDeliveryRoom(pickupRoom || selectedProfileCustomer?.roomNo || "");
+                                            setDeliveryRoom(hasPickupAddr ? pickupRoom : (selectedProfileCustomer?.roomNo || ""));
                                           }
                                           if (!deliveryCoords && (pickupCoords || selectedProfileCustomer?.defaultCoords)) {
                                             setDeliveryCoords(pickupCoords || selectedProfileCustomer?.defaultCoords || null);

@@ -49,6 +49,7 @@ interface GlobalWhatsAppSingleton {
   lidToPhoneMap: Map<string, string>;
   lidToExternalIdMap: Map<string, string>;
   externalIdToLidMap: Map<string, string>;
+  lidExtMapSaveTimer: ReturnType<typeof setTimeout> | null;
   backfilledChatJids: Map<string, number>;
   connectedAtMs: number;
   autoStartChecked: boolean;
@@ -95,6 +96,9 @@ const DB_AUTH_BACKUP_KEY = 'whatsapp_baileys_auth_backup';
 const DB_RECENT_SENT_MSGS_KEY = 'whatsapp_qr_recent_sent_msgs';
 const DB_SOCKET_LEASE_KEY = 'whatsapp_qr_socket_lease';
 const DB_PENDING_QR_KEY = 'whatsapp_qr_pending_qr';
+const DB_LID_EXT_MAP_KEY = 'whatsapp_qr_lid_ext_map';
+const LID_TO_PHONE_CACHE_MAX = 10_000;
+const DB_LID_EXT_MAP_MAX_ITEMS = 1_500;
 const PG_QR_RELAY_CHANNEL = 'tls_wa_qr_relay';
 const SOCKET_LEASE_TTL_MS = 65_000;
 const PENDING_QR_TTL_MS = 65_000;
@@ -132,6 +136,7 @@ function getSingleton(): GlobalWhatsAppSingleton {
       lidToPhoneMap: new Map<string, string>(),
       lidToExternalIdMap: new Map<string, string>(),
       externalIdToLidMap: new Map<string, string>(),
+      lidExtMapSaveTimer: null,
       backfilledChatJids: new Map<string, number>(),
       connectedAtMs: 0,
       autoStartChecked: false,
@@ -167,6 +172,7 @@ function getSingleton(): GlobalWhatsAppSingleton {
   if (!inst.lidToPhoneMap) inst.lidToPhoneMap = new Map<string, string>();
   if (!inst.lidToExternalIdMap) inst.lidToExternalIdMap = new Map<string, string>();
   if (!inst.externalIdToLidMap) inst.externalIdToLidMap = new Map<string, string>();
+  if (inst.lidExtMapSaveTimer === undefined) inst.lidExtMapSaveTimer = null;
   if (!inst.backfilledChatJids) inst.backfilledChatJids = new Map<string, number>();
   if (!inst.pendingRelayWaiters) inst.pendingRelayWaiters = new Map();
   if (!inst.onWhatsAppCache) inst.onWhatsAppCache = new Map();
@@ -570,6 +576,98 @@ async function hydrateRecentSentMessagesFromDb(
   }
 }
 
+function parseLidReverseValue(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw);
+    const digits = String(parsed || '').replace(/\D/g, '');
+    return digits.length >= 7 && digits.length <= 15 ? digits : '';
+  } catch {
+    const digits = String(raw || '').replace(/\D/g, '');
+    return digits.length >= 7 && digits.length <= 15 ? digits : '';
+  }
+}
+
+function cacheLidToPhoneEntry(lidKey: string, phoneDigits: string): void {
+  if (!lidKey || !phoneDigits || phoneDigits.length < 7) return;
+  const s = getSingleton();
+  s.lidToPhoneMap.set(lidKey, phoneDigits);
+  while (s.lidToPhoneMap.size > LID_TO_PHONE_CACHE_MAX) {
+    const oldest = s.lidToPhoneMap.keys().next().value;
+    if (oldest) s.lidToPhoneMap.delete(oldest);
+    else break;
+  }
+}
+
+function scheduleSaveLidExtMapToDb(): void {
+  const s = getSingleton();
+  if (s.isShuttingDown || s.replacedByAnotherInstance) return;
+  if (s.lidExtMapSaveTimer) return;
+  const timer = setTimeout(() => {
+    s.lidExtMapSaveTimer = null;
+    if (s.isShuttingDown || s.replacedByAnotherInstance) return;
+    const entries = Array.from(s.lidToExternalIdMap.entries()).slice(-DB_LID_EXT_MAP_MAX_ITEMS);
+    if (entries.length === 0) return;
+    const obj: Record<string, string> = {};
+    for (const [lidKey, extId] of entries) {
+      obj[lidKey] = extId;
+    }
+    const payload = JSON.stringify(obj);
+    prisma.setting
+      .upsert({
+        where: { key: DB_LID_EXT_MAP_KEY },
+        update: { value: payload },
+        create: { key: DB_LID_EXT_MAP_KEY, value: payload },
+      })
+      .catch(() => {});
+  }, 10_000);
+  if (typeof (timer as any).unref === 'function') {
+    (timer as any).unref();
+  }
+  s.lidExtMapSaveTimer = timer;
+}
+
+async function preloadLidMappingsFromAuthDir(authDir: string): Promise<void> {
+  const s = getSingleton();
+  try {
+    const entries = await fs.promises.readdir(authDir).catch(() => [] as string[]);
+    const revFiles = entries.filter((name) => /^lid-mapping-(\d+)_reverse\.json$/.test(name));
+    const BATCH_SIZE = 256;
+    for (let i = 0; i < revFiles.length; i += BATCH_SIZE) {
+      await Promise.all(
+        revFiles.slice(i, i + BATCH_SIZE).map(async (fileName) => {
+          const m = fileName.match(/^lid-mapping-(\d+)_reverse\.json$/);
+          if (!m?.[1]) return;
+          if (s.lidToPhoneMap.has(m[1])) return;
+          try {
+            const raw = await fs.promises.readFile(path.join(authDir, fileName), 'utf8');
+            const digits = parseLidReverseValue(raw);
+            if (digits) cacheLidToPhoneEntry(m[1], digits);
+          } catch {}
+        })
+      );
+    }
+  } catch {}
+
+  try {
+    const row = await prisma.setting.findUnique({ where: { key: DB_LID_EXT_MAP_KEY } });
+    if (row?.value) {
+      const parsed = JSON.parse(row.value) as Record<string, string>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [lidKey, extId] of Object.entries(parsed)) {
+          const cleanLid = String(lidKey || '').trim();
+          const cleanExt = String(extId || '').trim();
+          if (!cleanLid || !cleanExt) continue;
+          s.lidToExternalIdMap.set(cleanLid, cleanExt);
+          s.externalIdToLidMap.set(cleanExt, cleanLid);
+          if (/^\d{7,15}$/.test(cleanExt) && cleanExt !== cleanLid) {
+            cacheLidToPhoneEntry(cleanLid, cleanExt);
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
 export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb = false): Promise<boolean> {
   try {
     const credsPath = path.join(authDir, 'creds.json');
@@ -603,6 +701,13 @@ export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb 
     const otherEntries = Object.entries(filesMap).filter(
       ([fileName]) => fileName !== 'creds.json' && isTrackedAuthFileName(fileName)
     );
+    for (const [fileName, fileContent] of otherEntries) {
+      const m = fileName.match(/^lid-mapping-(\d+)_reverse\.json$/);
+      if (m?.[1]) {
+        const digits = parseLidReverseValue(fileContent);
+        if (digits) cacheLidToPhoneEntry(m[1], digits);
+      }
+    }
     for (let i = 0; i < otherEntries.length; i += BATCH_SIZE) {
       await Promise.all(
         otherEntries.slice(i, i + BATCH_SIZE).map(([fileName, fileContent]) =>
@@ -723,9 +828,15 @@ function scheduleBackupAuthDirToDb(authDir: string, delayMs = 45000): void {
 async function clearAuthFromDiskAndDb(): Promise<void> {
   const s = getSingleton();
   cancelPendingBackupTimer();
+  if (s.lidExtMapSaveTimer) {
+    clearTimeout(s.lidExtMapSaveTimer);
+    s.lidExtMapSaveTimer = null;
+  }
   s.cachedCredsMeta = null;
   s.sentMessagesById.clear();
   s.sentMessageIds.clear();
+  s.lidToExternalIdMap.clear();
+  s.externalIdToLidMap.clear();
   s.recentSentDirty = false;
   s.recentSentHydrated = false;
   const candidates = [
@@ -742,7 +853,7 @@ async function clearAuthFromDiskAndDb(): Promise<void> {
 
   try {
     await prisma.setting.deleteMany({
-      where: { key: { in: [DB_AUTH_BACKUP_KEY, DB_RECENT_SENT_MSGS_KEY] } },
+      where: { key: { in: [DB_AUTH_BACKUP_KEY, DB_RECENT_SENT_MSGS_KEY, DB_LID_EXT_MAP_KEY] } },
     });
   } catch {}
 }
@@ -763,11 +874,7 @@ function rememberLidMapping(a?: string | null, b?: string | null): void {
     }
   }
   if (lidKey && phoneDigits) {
-    s.lidToPhoneMap.set(lidKey, phoneDigits);
-    if (s.lidToPhoneMap.size > 5000) {
-      const oldest = s.lidToPhoneMap.keys().next().value;
-      if (oldest) s.lidToPhoneMap.delete(oldest);
-    }
+    cacheLidToPhoneEntry(lidKey, phoneDigits);
   }
 }
 
@@ -820,6 +927,32 @@ async function resolvePhoneDigitsAsync(
           const digits = String(pn).split('@')[0].split(':')[0].replace(/\D/g, '');
           if (digits.length >= 7) return digits;
         }
+        const bareLidJid = `${lidKey}@lid`;
+        if (bareLidJid !== jid) {
+          const pnBare = await sock?.signalRepository?.lidMapping?.getPNForLID?.(bareLidJid);
+          if (pnBare) {
+            rememberLidMapping(bareLidJid, pnBare);
+            const digits = String(pnBare).split('@')[0].split(':')[0].replace(/\D/g, '');
+            if (digits.length >= 7) return digits;
+          }
+        }
+      } catch {}
+      const cachedExt = s.lidToExternalIdMap.get(lidKey);
+      if (cachedExt && /^\d{7,15}$/.test(cachedExt) && cachedExt !== lidKey) {
+        cacheLidToPhoneEntry(lidKey, cachedExt);
+        return cachedExt;
+      }
+      try {
+        const authDir = s.resolvedAuthDir || (await resolveWritableAuthDir());
+        const revPath = path.join(authDir, `lid-mapping-${lidKey}_reverse.json`);
+        if (fs.existsSync(revPath)) {
+          const raw = await fs.promises.readFile(revPath, 'utf8');
+          const digits = parseLidReverseValue(raw);
+          if (digits) {
+            rememberLidMapping(jid, digits);
+            return digits;
+          }
+        }
       } catch {}
     } else {
       return s.lidToPhoneMap.get(lidKey)!;
@@ -854,8 +987,12 @@ function extractWhatsAppMessageTimestampIso(m: any): string {
 
 function unwrapWhatsAppMessageContent(rawMsg: any): any {
   let inner = rawMsg;
-  for (let i = 0; i < 4 && inner; i++) {
-    if (inner.ephemeralMessage?.message) {
+  for (let i = 0; i < 6 && inner; i++) {
+    if (inner.deviceSentMessage?.message) {
+      inner = inner.deviceSentMessage.message;
+    } else if (inner.associatedChildMessage?.message) {
+      inner = inner.associatedChildMessage.message;
+    } else if (inner.ephemeralMessage?.message) {
       inner = inner.ephemeralMessage.message;
     } else if (inner.viewOnceMessage?.message) {
       inner = inner.viewOnceMessage.message;
@@ -1159,6 +1296,7 @@ export async function startWhatsAppQrConnection(
       if (!resetAuth) {
         await restoreAuthDirFromDbIfNeeded(authDir, forceRefreshFromDb);
       }
+      await preloadLidMappingsFromAuthDir(authDir).catch(() => {});
 
       const logger = pino({ level: 'silent' });
       const { state: rawAuthState, saveCreds } = await useMultiFileAuthState(authDir);
@@ -1506,6 +1644,11 @@ export async function startWhatsAppQrConnection(
           return;
         }
 
+        const deviceSentDestJid =
+          typeof m?.message?.deviceSentMessage?.destinationJid === 'string'
+            ? m.message.deviceSentMessage.destinationJid
+            : null;
+
         const editPayload = extractWhatsAppEditedMessagePayload(m.message);
         if (editPayload.isEdit) {
           if (!editPayload.editedText) return;
@@ -1514,7 +1657,7 @@ export async function startWhatsAppQrConnection(
             sock,
             remoteJid,
             m.key.remoteJidAlt,
-            [m.key.senderPn, m.key.participantAlt, m.key.participant]
+            [deviceSentDestJid, m.key.senderPn, m.key.participantAlt, m.key.participant]
           );
           let externalContactIdForEdit = editPhoneDigits || '';
           if (remoteJid.endsWith('@lid')) {
@@ -1578,7 +1721,7 @@ export async function startWhatsAppQrConnection(
           sock,
           remoteJid,
           m.key.remoteJidAlt,
-          [m.key.senderPn, m.key.participantAlt, m.key.participant]
+          [deviceSentDestJid, m.key.senderPn, m.key.participantAlt, m.key.participant]
         );
         if (!phoneDigits || phoneDigits.length < 6) return;
 
@@ -1586,6 +1729,7 @@ export async function startWhatsAppQrConnection(
 
         const rememberLidExternalIdPair = (lidDigitsKey: string, extId: string) => {
           if (!lidDigitsKey || !extId) return;
+          const changed = s.lidToExternalIdMap.get(lidDigitsKey) !== extId;
           s.lidToExternalIdMap.set(lidDigitsKey, extId);
           if (s.lidToExternalIdMap.size > 5000) {
             const oldest = s.lidToExternalIdMap.keys().next().value;
@@ -1595,6 +1739,9 @@ export async function startWhatsAppQrConnection(
           if (s.externalIdToLidMap.size > 5000) {
             const oldest = s.externalIdToLidMap.keys().next().value;
             if (oldest) s.externalIdToLidMap.delete(oldest);
+          }
+          if (changed) {
+            scheduleSaveLidExtMapToDb();
           }
         };
 
@@ -1857,6 +2004,9 @@ export async function startWhatsAppQrConnection(
           }
         }
 
+        if (!textBody && attachments.length === 0 && inner?.imageMessage) {
+          textBody = '📷 [Sent a photo via WhatsApp]';
+        }
         if (!textBody && attachments.length === 0) return;
 
         const fromMe = Boolean(m.key.fromMe);
@@ -1887,6 +2037,7 @@ export async function startWhatsAppQrConnection(
             text: textBody || '📷 [Sent a photo via WhatsApp]',
             attachments: attachments.length > 0 ? attachments : undefined,
             messageId: msgId ? `msg_wa_in_${msgId}` : undefined,
+            externalMessageId: msgId || undefined,
             createdAt: createdAtIso,
             isHistorySync: opts.isHistorySync,
           });
@@ -1901,13 +2052,14 @@ export async function startWhatsAppQrConnection(
             attachments: attachments.length > 0 ? attachments : undefined,
             senderName: 'Admin (WhatsApp App)',
             messageId: msgId ? `msg_wa_echo_${msgId}` : undefined,
+            externalMessageId: msgId || undefined,
             createdAt: createdAtIso,
             isHistorySync: opts.isHistorySync,
           });
         }
 
         // On-demand gap backfill: the first time an active chat emits a live message on this socket
-        // (e.g. after reconnect), pull the preceding 15 messages from the primary device so any
+        // (e.g. after reconnect), pull the preceding 30 messages from the primary device so any
         // WA Web replies sent during a disconnect window are recovered into Omnichannel Hub!
         if (
           !opts.isHistorySync &&
@@ -1916,7 +2068,7 @@ export async function startWhatsAppQrConnection(
           typeof sock?.fetchMessageHistory === 'function'
         ) {
           const prevBackfill = s.backfilledChatJids.get(remoteJid) || 0;
-          if (Date.now() - prevBackfill > 15 * 60 * 1000) {
+          if (Date.now() - prevBackfill > 5 * 60 * 1000) {
             s.backfilledChatJids.set(remoteJid, Date.now());
             if (s.backfilledChatJids.size > 500) {
               const firstKey = s.backfilledChatJids.keys().next().value;
@@ -1925,7 +2077,7 @@ export async function startWhatsAppQrConnection(
             // WAProto.HistorySyncOnDemandRequest.oldestMsgTimestampMs expects epoch milliseconds
             const anchorMs =
               Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now();
-            sock.fetchMessageHistory(15, m.key, anchorMs).catch(() => {});
+            sock.fetchMessageHistory(30, m.key, anchorMs).catch(() => {});
           }
         }
       };
@@ -1947,6 +2099,7 @@ export async function startWhatsAppQrConnection(
         try {
           if (!Array.isArray(chatList) || chatList.length === 0) return;
           const readPhones: string[] = [];
+          let recoveredMsgCount = 0;
           for (const ch of chatList) {
             const jid = String(ch?.id || '');
             if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) {
@@ -1958,6 +2111,7 @@ export async function startWhatsAppQrConnection(
                 const msgObj = rawItem?.message?.key ? rawItem.message : rawItem;
                 if (msgObj?.key && msgObj?.message) {
                   await ingestWhatsAppMessage(msgObj, { isHistorySync: true });
+                  recoveredMsgCount++;
                 }
               }
             }
@@ -1971,6 +2125,23 @@ export async function startWhatsAppQrConnection(
                 readPhones.push(digits);
               }
             }
+          }
+          if (recoveredMsgCount > 0) {
+            try {
+              const { bumpSocialStoreVersion } = await import('@/lib/social-inbox-internal');
+              const { publishOrderEvent } = await import('@/lib/realtime-bus');
+              const version = await bumpSocialStoreVersion();
+              await publishOrderEvent({
+                type: 'social.updated',
+                jobId: `__SOCIAL_WA_CHATSYNC_${Date.now()}`,
+                updatedAt: new Date(),
+                socialPayload: {
+                  kind: 'history_sync' as any,
+                  channel: 'whatsapp',
+                  version,
+                },
+              });
+            } catch {}
           }
           if (readPhones.length > 0) {
             const { syncExternalReadStatesInternal } = await import('@/lib/social-inbox-internal');

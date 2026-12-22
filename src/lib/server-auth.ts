@@ -733,6 +733,7 @@ export async function assertServerActionAuthorized(options?: {
   requireWrite?: boolean;
   requireAdmin?: boolean;
   requiredPermission?: string;
+  requiredAnyPermission?: string[];
   targetBranchId?: string | null;
   forbidRoles?: string[];
   allowedRoles?: string[];
@@ -784,6 +785,19 @@ export async function assertServerActionAuthorized(options?: {
       user.permissions.includes(options.requiredPermission);
     if (!hasPerm) {
       throw new Error(`Forbidden: Missing required permission (${options.requiredPermission})`);
+    }
+  }
+
+  if (options?.requiredAnyPermission && options.requiredAnyPermission.length > 0) {
+    const hasAnyPerm =
+      role === 'admin' ||
+      role === 'superadmin' ||
+      user.permissions.includes('users') ||
+      options.requiredAnyPermission.some((perm) => user.permissions.includes(perm));
+    if (!hasAnyPerm) {
+      throw new Error(
+        `Forbidden: Missing required permission (${options.requiredAnyPermission.join(' or ')})`
+      );
     }
   }
 

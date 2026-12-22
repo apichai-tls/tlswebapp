@@ -24,6 +24,7 @@ import {
   Gift,
   Coins,
   TrendingUp,
+  ArrowLeftRight,
 } from "lucide-react";
 import {
   format,
@@ -42,7 +43,13 @@ interface ReportsActualSalesIncomeProps {
 }
 
 type DatePreset = "today" | "yesterday" | "7days" | "30days" | "thisMonth" | "lastMonth" | "custom";
-type WorkspaceTab = "branches" | "statement" | "redemptions" | "topups";
+type WorkspaceTab = "branches" | "bkk-split" | "statement" | "redemptions" | "topups";
+type BkkRevenueBasis = "job_value" | "cash_only";
+type BkkOnlineMode = "by_processing" | "separate_online";
+
+function round2(n: number): number {
+  return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+}
 
 interface OperatingInputs {
   unusedPackageBf: number;
@@ -88,6 +95,9 @@ export function ReportsActualSalesIncome({
   const [customEnd, setCustomEnd] = useState(() => format(new Date(), "yyyy-MM-dd"));
   const [branchId, setBranchId] = useState<string>(selectedBranch || "all");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("branches");
+  const [bkkRevenueBasis, setBkkRevenueBasis] = useState<BkkRevenueBasis>("job_value");
+  const [bkkWalkInStorePct, setBkkWalkInStorePct] = useState<number>(40);
+  const [bkkOnlineMode, setBkkOnlineMode] = useState<BkkOnlineMode>("by_processing");
 
   const [report, setReport] = useState<ActualSalesIncomeReport | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -270,6 +280,207 @@ export function ReportsActualSalesIncome({
     const sum = (fn: (r: (typeof rows)[number]) => number) =>
       Math.round(rows.reduce((s, r) => s + fn(r), 0) * 100) / 100;
 
+    const bkkSplit = report.bkkBranchSplit;
+    let bkkSplitDerived: {
+      rows: Array<{
+        key: string;
+        label: string;
+        origin: "walkin_15sr" | "walkin_pk" | "online_bkk";
+        processedAt: "15sr" | "pk";
+        isCrossBranchWalkIn: boolean;
+        orderCount: number;
+        retailCashAmt: number;
+        packageUsageAmt: number;
+        corporateAmt: number;
+        transportAmt: number;
+        basisTotal: number;
+        alloc15sr: number;
+        allocPk: number;
+        allocOnline: number;
+      }>;
+      totals: {
+        orderCount: number;
+        retailCashAmt: number;
+        packageUsageAmt: number;
+        corporateAmt: number;
+        transportAmt: number;
+        basisTotal: number;
+        alloc15sr: number;
+        allocPk: number;
+        allocOnline: number;
+      };
+      breakdown15sr: {
+        walkInOwn: number;
+        crossBranchShare: number;
+        onlineWashedHere: number;
+        interBranchNet: number;
+        total: number;
+      };
+      breakdownPk: {
+        walkInOwn: number;
+        crossBranchShare: number;
+        onlineWashedHere: number;
+        interBranchNet: number;
+        total: number;
+      };
+      onlineWashedAtPk: number;
+      onlineWashedAt15sr: number;
+      onlineTotal: number;
+      grandTotal: number;
+      reconciledDiff: number;
+      crossBranchRows: Array<{
+        id: string;
+        billNo: string;
+        date: string;
+        customerName: string;
+        origin: "walkin_15sr" | "walkin_pk";
+        processedAt: "15sr" | "pk";
+        basisAmt: number;
+        storeAmt: number;
+        laundryAmt: number;
+        isCorporate: boolean;
+      }>;
+    } | null = null;
+
+    if (bkkSplit) {
+      const storeRatio = bkkWalkInStorePct / 100;
+      const splitRows = bkkSplit.flows.map((f) => {
+        const basisTotal =
+          bkkRevenueBasis === "job_value" ? f.totalJobValueAmt : f.totalCashRevenueAmt;
+        let alloc15sr = 0;
+        let allocPk = 0;
+        let allocOnline = 0;
+
+        if (f.origin === "online_bkk") {
+          if (bkkOnlineMode === "separate_online") {
+            allocOnline = basisTotal;
+          } else if (f.processedAt === "pk") {
+            allocPk = basisTotal;
+          } else {
+            alloc15sr = basisTotal;
+          }
+        } else if (!f.isCrossBranchWalkIn) {
+          if (f.origin === "walkin_15sr") alloc15sr = basisTotal;
+          else allocPk = basisTotal;
+        } else {
+          const storeAmt = round2(basisTotal * storeRatio);
+          const laundryAmt = round2(basisTotal - storeAmt);
+          if (f.origin === "walkin_15sr") {
+            alloc15sr = storeAmt;
+            allocPk = laundryAmt;
+          } else {
+            allocPk = storeAmt;
+            alloc15sr = laundryAmt;
+          }
+        }
+
+        return {
+          key: f.key,
+          label: f.label,
+          origin: f.origin,
+          processedAt: f.processedAt,
+          isCrossBranchWalkIn: f.isCrossBranchWalkIn,
+          orderCount: f.orderCount,
+          retailCashAmt: f.retailCashAmt,
+          packageUsageAmt: f.packageUsageAmt,
+          corporateAmt: f.corporateAmt,
+          transportAmt: f.transportAmt,
+          basisTotal: round2(basisTotal),
+          alloc15sr: round2(alloc15sr),
+          allocPk: round2(allocPk),
+          allocOnline: round2(allocOnline),
+        };
+      });
+
+      const totals = splitRows.reduce(
+        (acc, r) => ({
+          orderCount: acc.orderCount + r.orderCount,
+          retailCashAmt: round2(acc.retailCashAmt + r.retailCashAmt),
+          packageUsageAmt: round2(acc.packageUsageAmt + r.packageUsageAmt),
+          corporateAmt: round2(acc.corporateAmt + r.corporateAmt),
+          transportAmt: round2(acc.transportAmt + r.transportAmt),
+          basisTotal: round2(acc.basisTotal + r.basisTotal),
+          alloc15sr: round2(acc.alloc15sr + r.alloc15sr),
+          allocPk: round2(acc.allocPk + r.allocPk),
+          allocOnline: round2(acc.allocOnline + r.allocOnline),
+        }),
+        {
+          orderCount: 0,
+          retailCashAmt: 0,
+          packageUsageAmt: 0,
+          corporateAmt: 0,
+          transportAmt: 0,
+          basisTotal: 0,
+          alloc15sr: 0,
+          allocPk: 0,
+          allocOnline: 0,
+        }
+      );
+
+      const getRow = (k: string) => splitRows.find((r) => r.key === k);
+      const r15Own = getRow("walkin_15sr_to_15sr");
+      const r15ToPk = getRow("walkin_15sr_to_pk");
+      const rPkOwn = getRow("walkin_pk_to_pk");
+      const rPkTo15 = getRow("walkin_pk_to_15sr");
+      const rOnlinePk = getRow("online_to_pk");
+      const rOnline15 = getRow("online_to_15sr");
+
+      const transferOut15 = r15ToPk ? r15ToPk.allocPk : 0;
+      const transferIn15 = rPkTo15 ? rPkTo15.alloc15sr : 0;
+      const interBranchNet15sr = round2(transferIn15 - transferOut15);
+      const interBranchNetPk = round2(transferOut15 - transferIn15);
+
+      const onlineWashedAtPk = rOnlinePk ? rOnlinePk.basisTotal : 0;
+      const onlineWashedAt15sr = rOnline15 ? rOnline15.basisTotal : 0;
+      const onlineTotal = round2(onlineWashedAtPk + onlineWashedAt15sr);
+      const grandTotal = round2(totals.alloc15sr + totals.allocPk + totals.allocOnline);
+      const reconciledDiff = round2(grandTotal - totals.basisTotal);
+
+      const crossBranchRows = bkkSplit.crossBranchJobs.map((j) => {
+        const basisAmt =
+          bkkRevenueBasis === "job_value" ? j.totalJobValueAmt : j.totalCashRevenueAmt;
+        const storeAmt = round2(basisAmt * storeRatio);
+        const laundryAmt = round2(basisAmt - storeAmt);
+        return {
+          id: j.id,
+          billNo: j.billNo,
+          date: j.date,
+          customerName: j.customerName,
+          origin: j.origin,
+          processedAt: j.processedAt,
+          basisAmt: round2(basisAmt),
+          storeAmt,
+          laundryAmt,
+          isCorporate: j.isCorporate,
+        };
+      });
+
+      bkkSplitDerived = {
+        rows: splitRows,
+        totals,
+        breakdown15sr: {
+          walkInOwn: r15Own ? r15Own.basisTotal : 0,
+          crossBranchShare: round2((r15ToPk?.alloc15sr || 0) + (rPkTo15?.alloc15sr || 0)),
+          onlineWashedHere: bkkOnlineMode === "by_processing" ? onlineWashedAt15sr : 0,
+          interBranchNet: interBranchNet15sr,
+          total: totals.alloc15sr,
+        },
+        breakdownPk: {
+          walkInOwn: rPkOwn ? rPkOwn.basisTotal : 0,
+          crossBranchShare: round2((r15ToPk?.allocPk || 0) + (rPkTo15?.allocPk || 0)),
+          onlineWashedHere: bkkOnlineMode === "by_processing" ? onlineWashedAtPk : 0,
+          interBranchNet: interBranchNetPk,
+          total: totals.allocPk,
+        },
+        onlineWashedAtPk,
+        onlineWashedAt15sr,
+        onlineTotal,
+        grandTotal,
+        reconciledDiff,
+        crossBranchRows,
+      };
+    }
+
     return {
       pillars,
       totalOperatingCosts,
@@ -288,8 +499,9 @@ export function ReportsActualSalesIncome({
         avgPerDay:
           Math.round((sum((r) => r.countBalance) / Math.max(1, report.daySpan)) * 100) / 100,
       },
+      bkkSplitDerived,
     };
-  }, [report, opInputs]);
+  }, [report, opInputs, bkkRevenueBasis, bkkWalkInStorePct, bkkOnlineMode]);
 
   const filteredRedemptions = useMemo(() => {
     const list = report?.memberRedemptions.transactions || [];
@@ -652,6 +864,7 @@ export function ReportsActualSalesIncome({
               {(
                 [
                   { id: "branches", label: "Branches & Online (BKK / PTY)", icon: MapPin },
+                  { id: "bkk-split", label: "BKK Split (15SR vs PK)", icon: ArrowLeftRight },
                   { id: "statement", label: "P&L Statement & Profit Calculator", icon: Calculator },
                   {
                     id: "redemptions",
@@ -932,6 +1145,525 @@ export function ReportsActualSalesIncome({
                       </tbody>
                     </table>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 1B: BKK SPLIT PROTOTYPE (15 SUKHUMVIT VS PHATTANAKARN) */}
+            {activeTab === "bkk-split" && report.bkkBranchSplit && derived.bkkSplitDerived && (
+              <div className="p-5 space-y-5">
+                {/* Interactive Simulation Controls */}
+                <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 bg-gradient-to-br from-indigo-50/60 via-white to-amber-50/40 dark:from-indigo-950/20 dark:via-slate-850 dark:to-amber-950/10 p-4 space-y-3.5">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                        <ArrowLeftRight size={16} />
+                      </div>
+                      <div>
+                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">
+                          BKK Revenue Split Prototype — 15 Sukhumvit vs Phattanakarn
+                        </h4>
+                        <p className="text-[11px] font-medium text-slate-500">
+                          ดึงจากข้อมูลจริงในระบบ (branchId + source + processingBranchId) • ทดลองปรับสัดส่วนเพื่อเปรียบเทียบตัวเลขได้ทันที
+                        </p>
+                      </div>
+                    </div>
+                    {branchId !== "all" && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-[10.5px] font-bold">
+                        <AlertTriangle size={12} /> แนะนำเลือก Branch: All Branches เพื่อเห็นยอดข้ามสาขาครบ
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-1">
+                    {/* Basis Selector */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        1. ฐานยอดรายได้ (Revenue Basis)
+                      </div>
+                      <div className="flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => setBkkRevenueBasis("job_value")}
+                          className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                            bkkRevenueBasis === "job_value"
+                              ? "bg-indigo-600 text-white shadow-2xs"
+                              : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          }`}
+                        >
+                          ยอดบริการรวม (รวมใช้แพ็กเกจ)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBkkRevenueBasis("cash_only")}
+                          className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                            bkkRevenueBasis === "cash_only"
+                              ? "bg-indigo-600 text-white shadow-2xs"
+                              : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          }`}
+                        >
+                          เฉพาะเงินสด/ขายตรง
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Walk-In Cross-Branch Split */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        2. สัดส่วน Walk-In ข้ามสาขา (หน้าร้าน / โรงซัก)
+                      </div>
+                      <div className="flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                        {[
+                          { pct: 100, label: "100/0" },
+                          { pct: 50, label: "50/50" },
+                          { pct: 40, label: "40/60" },
+                          { pct: 30, label: "30/70" },
+                          { pct: 0, label: "0/100" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.pct}
+                            type="button"
+                            onClick={() => setBkkWalkInStorePct(opt.pct)}
+                            className={`flex-1 py-1.5 px-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                              bkkWalkInStorePct === opt.pct
+                                ? "bg-amber-500 text-white shadow-2xs"
+                                : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                            }`}
+                            title={
+                              opt.pct === 100
+                                ? "ยึดสาขาที่รับผ้า 100%"
+                                : opt.pct === 0
+                                  ? "ยึดสาขาที่ซักจริง 100%"
+                                  : `หน้าร้าน ${opt.pct}% / โรงซัก ${100 - opt.pct}%`
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Online BKK Mode */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        3. การปันยอด Online BKK
+                      </div>
+                      <div className="flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => setBkkOnlineMode("by_processing")}
+                          className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                            bkkOnlineMode === "by_processing"
+                              ? "bg-emerald-600 text-white shadow-2xs"
+                              : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          }`}
+                        >
+                          ปันเข้าสาขาที่ซักจริง
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBkkOnlineMode("separate_online")}
+                          className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                            bkkOnlineMode === "separate_online"
+                              ? "bg-emerald-600 text-white shadow-2xs"
+                              : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          }`}
+                        >
+                          แยกคอลัมน์ Online
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Reconciliation Summary Cards */}
+                <div
+                  className={`grid grid-cols-1 md:grid-cols-2 ${
+                    bkkOnlineMode === "separate_online" ? "xl:grid-cols-4" : "xl:grid-cols-3"
+                  } gap-4`}
+                >
+                  {/* 15 Sukhumvit Card */}
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-850 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
+                        15 Sukhumvit Residences
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                          derived.bkkSplitDerived.breakdown15sr.interBranchNet < 0
+                            ? "bg-rose-50 text-rose-700 border border-rose-200"
+                            : derived.bkkSplitDerived.breakdown15sr.interBranchNet > 0
+                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        Inter-Branch:{" "}
+                        {derived.bkkSplitDerived.breakdown15sr.interBranchNet > 0 ? "+" : ""}
+                        {formatMoneyCompact(derived.bkkSplitDerived.breakdown15sr.interBranchNet)}
+                      </span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 dark:text-white">
+                      {formatMoney(derived.bkkSplitDerived.breakdown15sr.total)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                      <div className="flex justify-between">
+                        <span>Walk-In ซักเอง</span>
+                        <span className="font-bold text-slate-700 dark:text-slate-300">
+                          {formatMoney(derived.bkkSplitDerived.breakdown15sr.walkInOwn)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>ส่วนแบ่ง Walk-In ข้ามสาขา ({bkkWalkInStorePct}%)</span>
+                        <span className="font-bold text-amber-700 dark:text-amber-400">
+                          {formatMoney(derived.bkkSplitDerived.breakdown15sr.crossBranchShare)}
+                        </span>
+                      </div>
+                      {bkkOnlineMode === "by_processing" && (
+                        <div className="flex justify-between">
+                          <span>Online ที่ซักที่ 15SR</span>
+                          <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                            {formatMoney(derived.bkkSplitDerived.breakdown15sr.onlineWashedHere)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Phattanakarn Card */}
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-850 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
+                        Phattanakarn (PK Hub)
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                          derived.bkkSplitDerived.breakdownPk.interBranchNet > 0
+                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                            : derived.bkkSplitDerived.breakdownPk.interBranchNet < 0
+                              ? "bg-rose-50 text-rose-700 border border-rose-200"
+                              : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        Inter-Branch:{" "}
+                        {derived.bkkSplitDerived.breakdownPk.interBranchNet > 0 ? "+" : ""}
+                        {formatMoneyCompact(derived.bkkSplitDerived.breakdownPk.interBranchNet)}
+                      </span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 dark:text-white">
+                      {formatMoney(derived.bkkSplitDerived.breakdownPk.total)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                      <div className="flex justify-between">
+                        <span>Walk-In ซักเอง</span>
+                        <span className="font-bold text-slate-700 dark:text-slate-300">
+                          {formatMoney(derived.bkkSplitDerived.breakdownPk.walkInOwn)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>รับโอนซักจาก 15SR ({100 - bkkWalkInStorePct}%)</span>
+                        <span className="font-bold text-amber-700 dark:text-amber-400">
+                          {formatMoney(derived.bkkSplitDerived.breakdownPk.crossBranchShare)}
+                        </span>
+                      </div>
+                      {bkkOnlineMode === "by_processing" && (
+                        <div className="flex justify-between">
+                          <span>Online ที่ซักที่ PK</span>
+                          <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                            {formatMoney(derived.bkkSplitDerived.breakdownPk.onlineWashedHere)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Online BKK Separate Card */}
+                  {bkkOnlineMode === "separate_online" && (
+                    <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                          Online BKK (แยกช่องทาง)
+                        </span>
+                        <Globe size={14} className="text-indigo-600" />
+                      </div>
+                      <div className="text-2xl font-black text-indigo-900 dark:text-indigo-100">
+                        {formatMoney(derived.bkkSplitDerived.onlineTotal)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 space-y-0.5 pt-1 border-t border-indigo-200/60 dark:border-indigo-900/40">
+                        <div className="flex justify-between">
+                          <span>ซักที่ PK</span>
+                          <span className="font-bold text-slate-700 dark:text-slate-300">
+                            {formatMoney(derived.bkkSplitDerived.onlineWashedAtPk)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>ซักที่ 15SR</span>
+                          <span className="font-bold text-slate-700 dark:text-slate-300">
+                            {formatMoney(derived.bkkSplitDerived.onlineWashedAt15sr)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Grand Total Reconciliation Card */}
+                  <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                        BKK Grand Total
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
+                        <CheckCircle2 size={11} />
+                        {Math.abs(derived.bkkSplitDerived.reconciledDiff) < 0.01
+                          ? "ตรง 100% ไม่นับซ้ำ"
+                          : `Diff ${formatMoney(derived.bkkSplitDerived.reconciledDiff)}`}
+                      </span>
+                    </div>
+                    <div className="text-2xl font-black text-emerald-900 dark:text-emerald-100">
+                      {formatMoney(derived.bkkSplitDerived.grandTotal)}
+                    </div>
+                    <div className="text-[11px] text-emerald-900/80 dark:text-emerald-200/80 space-y-0.5 pt-1 border-t border-emerald-200/70 dark:border-emerald-900/40">
+                      <div className="flex justify-between">
+                        <span>จำนวนบิลทั้งหมด</span>
+                        <span className="font-bold">
+                          {derived.bkkSplitDerived.totals.orderCount.toLocaleString()} บิล
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>อ้างอิง: เติมแพ็กเกจ BKK (ไม่รวมด้านบน)</span>
+                        <span className="font-bold">
+                          {formatMoney(report.bkkBranchSplit.bkkTopUpCash.total)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Data Audit Callout for Online orders defaulting to 15SR */}
+                {report.bkkBranchSplit.onlineDefaultedTo15srCount > 0 && (
+                  <div className="flex items-start gap-2.5 p-3.5 rounded-2xl border border-amber-200 bg-amber-50/80 dark:bg-amber-950/20 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200">
+                    <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                    <div className="space-y-0.5">
+                      <div className="font-black">
+                        จุดตรวจสอบข้อมูล: งาน Online BKK จำนวน{" "}
+                        {report.bkkBranchSplit.onlineDefaultedTo15srCount.toLocaleString()} บิล
+                        ไม่ได้ระบุสาขาที่ซักจริง (processingBranchId ว่าง)
+                      </div>
+                      <div className="text-[11px] opacity-90">
+                        ระบบจึงจัดไปอยู่ฝั่ง <strong>15 Sukhumvit</strong> โดยอัตโนมัติ (มูลค่า{" "}
+                        <strong>
+                          {formatMoney(
+                            bkkRevenueBasis === "job_value"
+                              ? report.bkkBranchSplit.onlineDefaultedTo15srJobValueAmt
+                              : report.bkkBranchSplit.onlineDefaultedTo15srCashAmt
+                          )}
+                        </strong>
+                        ) — แนะนำเช็คกับทีมว่าบิลกลุ่มนี้ซักที่ 15SR จริงทั้งหมดหรือไม่ หากบางส่วนซักที่ PK ให้กดเลือก{" "}
+                        <strong>Processing Branch = Phattanakarn</strong> เพื่อความแม่นยำครับ
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Table 1: BKK Revenue Flow Matrix */}
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-850">
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
+                    <h5 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">
+                      1. ตารางแยกยอดตามเส้นทางผ้า (จุดรับงาน × สาขาที่ซักจริง)
+                    </h5>
+                    <span className="text-[10.5px] font-bold text-slate-500">
+                      {bkkRevenueBasis === "job_value"
+                        ? "ฐาน: ขายตรง + ใช้แพ็กเกจ + Corporate + ค่าส่ง"
+                        : "ฐาน: เฉพาะเงินสด/ขายตรง + Corporate + ค่าส่ง"}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] font-black uppercase tracking-wider text-slate-500 bg-slate-50/40 dark:bg-slate-800/20">
+                          <th className="py-2.5 px-4">ช่องทาง / เส้นทางผ้า</th>
+                          <th className="py-2.5 px-2 text-right">บิล</th>
+                          <th className="py-2.5 px-2 text-right">ขายตรง</th>
+                          <th className="py-2.5 px-2 text-right">ใช้แพ็กเกจ</th>
+                          <th className="py-2.5 px-2 text-right">Corporate</th>
+                          <th className="py-2.5 px-2 text-right">ค่าส่ง</th>
+                          <th className="py-2.5 px-3 text-right">ยอดรวม (ฐานที่เลือก)</th>
+                          <th className="py-2.5 px-3 text-right text-indigo-700 dark:text-indigo-400">
+                            ปันเข้า 15SR
+                          </th>
+                          <th className="py-2.5 px-3 text-right text-amber-700 dark:text-amber-400">
+                            ปันเข้า PK
+                          </th>
+                          {bkkOnlineMode === "separate_online" && (
+                            <th className="py-2.5 px-3 text-right text-emerald-700 dark:text-emerald-400">
+                              Online BKK
+                            </th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {derived.bkkSplitDerived.rows.map((r) => (
+                          <tr
+                            key={r.key}
+                            className={
+                              r.isCrossBranchWalkIn
+                                ? "bg-amber-50/50 dark:bg-amber-950/15"
+                                : "hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
+                            }
+                          >
+                            <td className="py-2.5 px-4 font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span>{r.label}</span>
+                                {r.isCrossBranchWalkIn && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-900 text-[9.5px] font-black">
+                                    โอนซักข้ามสาขา ({bkkWalkInStorePct}/{100 - bkkWalkInStorePct})
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
+                              {r.orderCount.toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono">
+                              {formatMoney(r.retailCashAmt)}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono text-slate-500">
+                              {formatMoney(r.packageUsageAmt)}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono">
+                              {formatMoney(r.corporateAmt)}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono">
+                              {formatMoney(r.transportAmt)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900 dark:text-white">
+                              {formatMoney(r.basisTotal)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-700 dark:text-indigo-400">
+                              {formatMoney(r.alloc15sr)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-700 dark:text-amber-400">
+                              {formatMoney(r.allocPk)}
+                            </td>
+                            {bkkOnlineMode === "separate_online" && (
+                              <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                                {formatMoney(r.allocOnline)}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                        <tr className="bg-slate-100/90 dark:bg-slate-800/80 font-black text-slate-900 dark:text-white border-t-2 border-slate-300 dark:border-slate-600">
+                          <td className="py-3 px-4">รวมทั้งหมด (BKK Total)</td>
+                          <td className="py-3 px-2 text-right font-mono">
+                            {derived.bkkSplitDerived.totals.orderCount.toLocaleString()}
+                          </td>
+                          <td className="py-3 px-2 text-right font-mono">
+                            {formatMoney(derived.bkkSplitDerived.totals.retailCashAmt)}
+                          </td>
+                          <td className="py-3 px-2 text-right font-mono">
+                            {formatMoney(derived.bkkSplitDerived.totals.packageUsageAmt)}
+                          </td>
+                          <td className="py-3 px-2 text-right font-mono">
+                            {formatMoney(derived.bkkSplitDerived.totals.corporateAmt)}
+                          </td>
+                          <td className="py-3 px-2 text-right font-mono">
+                            {formatMoney(derived.bkkSplitDerived.totals.transportAmt)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono">
+                            {formatMoney(derived.bkkSplitDerived.totals.basisTotal)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-indigo-700 dark:text-indigo-300">
+                            {formatMoney(derived.bkkSplitDerived.totals.alloc15sr)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-amber-700 dark:text-amber-300">
+                            {formatMoney(derived.bkkSplitDerived.totals.allocPk)}
+                          </td>
+                          {bkkOnlineMode === "separate_online" && (
+                            <td className="py-3 px-3 text-right font-mono text-emerald-700 dark:text-emerald-300">
+                              {formatMoney(derived.bkkSplitDerived.totals.allocOnline)}
+                            </td>
+                          )}
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Table 2: Cross-Branch Walk-In Drilldown */}
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-850">
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
+                    <h5 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">
+                      2. รายการบิล Walk-In ที่โอนซักข้ามสาขา (
+                      {report.bkkBranchSplit.crossBranchTotalCount.toLocaleString()} บิล)
+                    </h5>
+                    {report.bkkBranchSplit.crossBranchTotalCount >
+                      report.bkkBranchSplit.crossBranchJobs.length && (
+                      <span className="text-[10.5px] font-bold text-slate-500">
+                        แสดงล่าสุด {report.bkkBranchSplit.crossBranchJobs.length} รายการ
+                      </span>
+                    )}
+                  </div>
+                  {derived.bkkSplitDerived.crossBranchRows.length === 0 ? (
+                    <div className="py-10 text-center text-xs font-semibold text-slate-400">
+                      ไม่พบบิล Walk-In ที่โอนซักข้ามสาขาในช่วงวันที่ที่เลือก
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 z-10">
+                          <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                            <th className="py-2.5 px-4">วันที่</th>
+                            <th className="py-2.5 px-3">เลขบิล</th>
+                            <th className="py-2.5 px-3">ลูกค้า</th>
+                            <th className="py-2.5 px-3">เส้นทาง</th>
+                            <th className="py-2.5 px-3 text-right">ยอดรวมบิล</th>
+                            <th className="py-2.5 px-3 text-right">
+                              ส่วนหน้าร้าน ({bkkWalkInStorePct}%)
+                            </th>
+                            <th className="py-2.5 px-4 text-right">
+                              ส่วนโรงซัก ({100 - bkkWalkInStorePct}%)
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {derived.bkkSplitDerived.crossBranchRows.map((j) => (
+                            <tr
+                              key={j.id}
+                              className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                            >
+                              <td className="py-2 px-4 font-mono text-slate-500 whitespace-nowrap">
+                                {format(new Date(j.date), "dd MMM yyyy, HH:mm")}
+                              </td>
+                              <td className="py-2 px-3 font-mono font-bold text-indigo-600 dark:text-indigo-400 whitespace-nowrap">
+                                {j.billNo}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-100">
+                                {j.customerName}
+                                {j.isCorporate && (
+                                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-black">
+                                    CORP
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold">
+                                  {j.origin === "walkin_15sr" ? "15SR → PK" : "PK → 15SR"}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-bold">
+                                {formatMoney(j.basisAmt)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-indigo-700 dark:text-indigo-400 font-bold">
+                                {formatMoney(j.storeAmt)}
+                              </td>
+                              <td className="py-2 px-4 text-right font-mono text-amber-700 dark:text-amber-400 font-bold">
+                                {formatMoney(j.laundryAmt)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

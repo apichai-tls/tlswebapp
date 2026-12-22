@@ -4730,17 +4730,17 @@ async function updateJobActionInternal(id: string, updates: any) {
 
 // SERVICES
 export async function addServiceAction(data: any) {
-  await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services'] });
   return prisma.serviceItem.create({ data });
 }
 
 export async function updateServiceAction(id: string, data: any) {
-  await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services'] });
   return prisma.serviceItem.update({ where: { id }, data });
 }
 
 export async function deleteServiceAction(id: string) {
-  await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services'] });
   return prisma.serviceItem.delete({ where: { id } });
 }
 
@@ -4915,7 +4915,7 @@ function areCustomItemsEqual(a: any, b: any): boolean {
 }
 
 export async function addPriceListAction(data: any) {
-  await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services', 'settings'] });
   let sPrices = "{}";
   if (typeof data.servicePrices === "string") {
     sPrices = data.servicePrices;
@@ -4940,7 +4940,7 @@ export async function addPriceListAction(data: any) {
 }
 
 export async function updatePriceListAction(id: string, updates: any) {
-  const authUser = await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  const authUser = await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services', 'settings'] });
   return withPriceListUpdateLock(id, async () => {
     const txResult = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "PriceList" WHERE id = ${id} FOR UPDATE`;
@@ -5188,7 +5188,7 @@ export async function updatePriceListAction(id: string, updates: any) {
 }
 
 export async function deletePriceListAction(id: string) {
-  await assertServerActionAuthorized({ requireWrite: true, requireAdmin: true });
+  await assertServerActionAuthorized({ requireWrite: true, requiredAnyPermission: ['services', 'settings'] });
   await prisma.priceList.delete({ where: { id } });
   // Also update customers to default
   await prisma.customer.updateMany({
