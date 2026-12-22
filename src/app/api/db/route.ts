@@ -354,6 +354,7 @@ export async function GET(request?: NextRequest) {
                   NOT: [
                     { key: { startsWith: 'rider_gps_at:' } },
                     { key: { startsWith: 'TLS_' } },
+                    { key: { startsWith: 'orders_report_snapshot:' } },
                   ],
                 },
               }),

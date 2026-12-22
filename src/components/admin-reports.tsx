@@ -43,7 +43,8 @@ import {
   Receipt,
   Banknote,
   RefreshCw,
-  Wallet
+  Wallet,
+  CalendarDays
 } from "lucide-react";
 import { getTopUpTransactionsAction } from "@/actions/db";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
@@ -52,6 +53,7 @@ import { format, subDays, startOfDay, endOfDay } from "date-fns";
 
 const ReportsSalesSummary = dynamic(() => import("@/components/reports-sales-summary").then((m) => m.ReportsSalesSummary), { ssr: false });
 const ReportsActualSalesIncome = dynamic(() => import("@/components/reports-actual-sales-income").then((m) => m.ReportsActualSalesIncome), { ssr: false });
+const ReportsDailyMonthlyOrders = dynamic(() => import("@/components/reports-daily-monthly-orders").then((m) => m.ReportsDailyMonthlyOrders), { ssr: false });
 const ReportsSalesForecast = dynamic(() => import("@/components/reports-sales-forecast").then((m) => m.ReportsSalesForecast), { ssr: false });
 const ReportsSalesByItem = dynamic(() => import("@/components/reports-sales-by-item").then((m) => m.ReportsSalesByItem), { ssr: false });
 const ReportsSalesByCategory = dynamic(() => import("@/components/reports-sales-by-category").then((m) => m.ReportsSalesByCategory), { ssr: false });
@@ -127,7 +129,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
   const pendingWalletMap = useSyncExternalStore(walletApprovalStore.subscribe, walletApprovalStore.getSnapshot, walletApprovalStore.getSnapshot);
 
   // Sub-tabs state
-  const [subTab, setSubTab] = useState<"overview" | "actual-sales-income" | "sales-summary" | "sales-forecast" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "shift" | "order" | "pos" | "petty-cash">("overview");
+  const [subTab, setSubTab] = useState<"overview" | "actual-sales-income" | "daily-monthly-orders" | "sales-summary" | "sales-forecast" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "shift" | "order" | "pos" | "petty-cash">("overview");
   const [saleReportSubTab, setSaleReportSubTab] = useState<"item" | "category" | "employee" | "payment-type">("item");
 
   // Filters State
@@ -1541,6 +1543,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
           {[
             { id: "overview", label: "Overview Dashboard", icon: BarChart2, activeMatch: (t: string) => t === "overview" },
             { id: "actual-sales-income", label: "Actual Sales Income", icon: DollarSign, activeMatch: (t: string) => t === "actual-sales-income" },
+            { id: "daily-monthly-orders", label: "Daily & Monthly Orders", icon: CalendarDays, activeMatch: (t: string) => t === "daily-monthly-orders" },
             { id: "sales-summary", label: "Sales Summary", icon: TrendingUp, activeMatch: (t: string) => t === "sales-summary" },
             { id: "sales-forecast", label: "Sales Forecast", icon: Sparkles, activeMatch: (t: string) => t === "sales-forecast" },
             { id: "sale-report", label: "Sale Report", icon: ShoppingBag, activeMatch: (t: string) => ["sale-report", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type"].includes(t) },
@@ -2456,6 +2459,11 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
       {/* 1.5 ACTUAL SALES INCOME STATEMENT (8-Section VAT & Net Balance) */}
       {subTab === "actual-sales-income" && (
         <ReportsActualSalesIncome selectedBranch={selectedBranch} />
+      )}
+
+      {/* 1.6 DAILY & MONTHLY ORDERS REPORT (Recorded Ledger) */}
+      {subTab === "daily-monthly-orders" && (
+        <ReportsDailyMonthlyOrders selectedBranch={selectedBranch} />
       )}
 
       {/* 2. SALES SUMMARY (Loyverse style) */}

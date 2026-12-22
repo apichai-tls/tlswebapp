@@ -8,10 +8,10 @@ import {
   Banknote, Coins, ArrowUpRight, ClipboardCheck, Trophy, AlertTriangle,
   Search, Layers, Package, Receipt, Droplets, XCircle, RotateCcw,
   Sparkles, Shirt, Footprints, BedDouble, Wind, ShoppingBag, Store,
-  CreditCard, Crown, Filter, CheckCircle, AlertCircle
+  CreditCard, Crown, Filter, CheckCircle, AlertCircle, Loader2
 } from "lucide-react";
-import { format, isSameDay, subDays } from "date-fns";
-import { shopStore, settingsStore, type Job, type JobStatus, type Customer } from "@/lib/store";
+import { format, isSameDay, subDays, startOfDay, endOfDay } from "date-fns";
+import { jobStore, shopStore, settingsStore, type Job, type JobStatus, type Customer } from "@/lib/store";
 import { useCustomers } from "@/lib/use-customers";
 import { AdminLiveMap } from "@/components/map-loader";
 import { useState, useEffect, useMemo, useSyncExternalStore, useCallback, memo, useDeferredValue } from "react";
@@ -32,6 +32,7 @@ import {
 } from "@/components/admin-tasks";
 import { getJobKanbanColumn, getJobBillingMeta, getBranchShortName, type KanbanColumnId } from "@/components/admin-all-jobs";
 import { isItemMatchingCategory } from "@/lib/promotions";
+import { normalizePaymentChannel } from "@/lib/sales-forecast-engine";
 
 type PipelineStageKey = "all" | "tba" | "pending" | "pickup" | "billing" | "process" | "delivery" | "completed" | "cancel";
 
@@ -564,8 +565,97 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [segmentScopedJobs, activeStage, selectedServiceCat, deferredSearchQuery, getJobStageKey, jobCategoryMap]);
 
-  // Financial Summary (based on selected segment across all jobs + financePeriod)
-  const { filteredCompletedJobs, monthlyRevenue, monthlyRiderPayout, platformProfit } = useMemo(() => {
+  // Load historical jobs when Dashboard dateScope needs data beyond /api/db's 2-day completed window
+  useEffect(() => {
+    if (dateScope !== "yesterday" && dateScope !== "this_month") return;
+    const now = new Date();
+    const start =
+      dateScope === "yesterday"
+        ? startOfDay(subDays(now, 1))
+        : new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const end = dateScope === "yesterday" ? endOfDay(subDays(now, 1)) : endOfDay(now);
+
+    const timer = setTimeout(() => {
+      jobStore.fetchHistoricalJobs(start, end).catch((err) => {
+        console.error("Failed to load historical jobs for dashboard:", err);
+      });
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [dateScope]);
+
+  // Server-authoritative Completed Financial Performance (queries full DB, not limited to /api/db's 2-day window)
+  const [serverFinance, setServerFinance] = useState<{
+    completedCount: number;
+    grossRevenue: number;
+    memberUsage: number;
+    memberUsageOrders: number;
+    riderCommissions: number;
+    netPlatformEarnings: number;
+  } | null>(null);
+  const [loadingFinance, setLoadingFinance] = useState(false);
+
+  // Lightweight live signature of completed jobs so Financial Performance auto-refreshes when a job completes or updates
+  const completedJobsSignature = useMemo(() => {
+    let count = 0;
+    let sum = 0;
+    let latestMs = 0;
+    for (const j of jobs) {
+      if (j.status !== "completed") continue;
+      count++;
+      sum += Number(j.totalAmount) || 0;
+      const t = j.updatedAt ? new Date(j.updatedAt).getTime() : 0;
+      if (t > latestMs) latestMs = t;
+    }
+    return `${count}:${Math.round(sum * 100)}:${latestMs}`;
+  }, [jobs]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const controller = new AbortController();
+    let active = true;
+
+    const timer = setTimeout(async () => {
+      setLoadingFinance(true);
+      try {
+        const params = new URLSearchParams({
+          period: financePeriod,
+          branchId: selectedBranchId,
+          segment: customerSegment,
+        });
+        const res = await fetch(`/api/dashboard/financial-summary?${params.toString()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active && data?.success) {
+          setServerFinance({
+            completedCount: Number(data.completedCount) || 0,
+            grossRevenue: Number(data.grossRevenue) || 0,
+            memberUsage: Number(data.memberUsage) || 0,
+            memberUsageOrders: Number(data.memberUsageOrders) || 0,
+            riderCommissions: Number(data.riderCommissions) || 0,
+            netPlatformEarnings: Number(data.netPlatformEarnings) || 0,
+          });
+        }
+      } catch (err: any) {
+        if (err?.name !== "AbortError") {
+          console.error("Failed to load dashboard financial summary:", err);
+        }
+      } finally {
+        if (active) setLoadingFinance(false);
+      }
+    }, 180);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isAdmin, financePeriod, selectedBranchId, customerSegment, completedJobsSignature]);
+
+  // Fallback client-side Financial Summary (only used before first server response resolves)
+  const localFinanceFallback = useMemo(() => {
     const now = new Date();
     const currentMonth = now.getMonth();
     const currentYear = now.getFullYear();
@@ -575,6 +665,7 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
 
     const filtered = jobs.filter((j) => {
       if (j.status !== "completed") return false;
+      if (String(j.id).toUpperCase().startsWith("TU-")) return false;
       if (selectedBranchId !== "ALL" && j.branchId !== selectedBranchId) return false;
 
       if (customerSegment !== "all") {
@@ -598,20 +689,141 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       return true; // all_time
     });
 
-    const revenue = filtered.reduce((sum, j) => sum + (j.totalAmount || 0), 0);
-    const riderPayout = filtered.reduce((sum, j) => {
-      const comm = (Number(j.pickupCommission) || 0) + (Number(j.deliveryCommission) || 0);
-      return sum + comm;
-    }, 0);
-    const profit = revenue - riderPayout;
+    const revenue = Math.round(filtered.reduce((sum, j) => sum + Math.max(0, Number(j.totalAmount) || 0), 0) * 100) / 100;
+    let memberUsageSum = 0;
+    let memberUsageOrders = 0;
+    for (const j of filtered) {
+      const total = Math.max(0, Number(j.totalAmount) || 0);
+      let used = 0;
+      let parsedSplit = false;
+      if (j.adminNotesJson) {
+        try {
+          const parsed = JSON.parse(j.adminNotesJson);
+          if (Array.isArray(parsed?.payments) && parsed.payments.length > 0) {
+            parsedSplit = true;
+            for (const p of parsed.payments) {
+              const ch = normalizePaymentChannel(p?.channel || p?.method);
+              if (ch === "Deduct Member") {
+                used += Math.max(0, Number(p?.amount) || 0);
+              }
+            }
+          }
+        } catch {}
+      }
+      if (!parsedSplit) {
+        const ch = normalizePaymentChannel(j.paymentChannel || j.paymentMethod);
+        if (ch === "Deduct Member") {
+          used = total;
+        }
+      }
+      used = Math.min(total, used);
+      if (used > 0) {
+        memberUsageSum += used;
+        memberUsageOrders += 1;
+      }
+    }
+    const memberUsage = Math.round(memberUsageSum * 100) / 100;
+    const riderPayout = Math.round(
+      filtered.reduce((sum, j) => {
+        const comm = Math.max(0, Number(j.pickupCommission) || 0) + Math.max(0, Number(j.deliveryCommission) || 0);
+        return sum + comm;
+      }, 0) * 100
+    ) / 100;
+    const profit = Math.round((revenue - memberUsage - riderPayout) * 100) / 100;
 
     return {
-      filteredCompletedJobs: filtered,
-      monthlyRevenue: revenue,
-      monthlyRiderPayout: riderPayout,
-      platformProfit: profit,
+      completedCount: filtered.length,
+      grossRevenue: revenue,
+      memberUsage,
+      memberUsageOrders,
+      riderCommissions: riderPayout,
+      netPlatformEarnings: profit,
     };
   }, [jobs, selectedBranchId, customerSegment, getJobCustomerInfo, financePeriod]);
+
+  const completedOrdersCount = serverFinance ? serverFinance.completedCount : localFinanceFallback.completedCount;
+  const monthlyRevenue = serverFinance ? serverFinance.grossRevenue : localFinanceFallback.grossRevenue;
+  const monthlyMemberUsage = serverFinance ? serverFinance.memberUsage : localFinanceFallback.memberUsage;
+  const monthlyMemberUsageOrders = serverFinance ? serverFinance.memberUsageOrders : localFinanceFallback.memberUsageOrders;
+  const monthlyRiderPayout = serverFinance ? serverFinance.riderCommissions : localFinanceFallback.riderCommissions;
+  const platformProfit = serverFinance ? serverFinance.netPlatformEarnings : localFinanceFallback.netPlatformEarnings;
+
+  // Daily Order Intake & Open Backlog (New Orders Created Today, Pending & Unpaid, Total Not Completed)
+  const dailyOrderPulse = useMemo(() => {
+    const BKK_OFFSET_MS = 7 * 60 * 60 * 1000;
+    const nowBkk = new Date(Date.now() + BKK_OFFSET_MS);
+    const todayBkkStartMs = Date.UTC(nowBkk.getUTCFullYear(), nowBkk.getUTCMonth(), nowBkk.getUTCDate()) - BKK_OFFSET_MS;
+    const todayBkkEndMs = todayBkkStartMs + 24 * 60 * 60 * 1000;
+
+    let newTodayCount = 0;
+    let newTodayAmount = 0;
+    let newTodayOnline = 0;
+    let newTodayPos = 0;
+    let newTodayCompleted = 0;
+
+    let notCompletedCount = 0;
+    let notCompletedAmount = 0;
+    let unpaidNotCompletedCount = 0;
+    let unpaidNotCompletedAmount = 0;
+    let paidNotCompletedCount = 0;
+    let paidNotCompletedAmount = 0;
+
+    for (const j of jobs) {
+      if (j.status === "topup" || String(j.id).toUpperCase().startsWith("TU-")) continue;
+      if (j.status === "cancel" || j.status === "return") continue;
+      if (selectedBranchId !== "ALL" && j.branchId !== selectedBranchId) continue;
+
+      if (customerSegment !== "all") {
+        const info = getJobCustomerInfo(j);
+        if (customerSegment === "corporate" && !info.isCorp) continue;
+        if (customerSegment === "retail" && info.isCorp) continue;
+        if (customerSegment === "member" && !info.isMember) continue;
+        if (customerSegment === "vip" && !info.isVIP) continue;
+      }
+
+      const amt = Math.max(0, Number(j.totalAmount) || 0);
+      const isPaid = Boolean(j.isPaid || j.isShopPaid);
+      const isPos = j.source === "pos" || j.type === "in_store";
+
+      // 1. New Orders Created Today (BKK day)
+      const createdMs = j.createdAt ? new Date(j.createdAt).getTime() : 0;
+      if (createdMs >= todayBkkStartMs && createdMs < todayBkkEndMs) {
+        newTodayCount++;
+        newTodayAmount += amt;
+        if (isPos) newTodayPos++;
+        else newTodayOnline++;
+        if (j.status === "completed") newTodayCompleted++;
+      }
+
+      // 2. Not Completed (Open / Active Pipeline) & Pending Unpaid
+      if (j.status !== "completed") {
+        notCompletedCount++;
+        notCompletedAmount += amt;
+        if (isPaid) {
+          paidNotCompletedCount++;
+          paidNotCompletedAmount += amt;
+        } else {
+          unpaidNotCompletedCount++;
+          unpaidNotCompletedAmount += amt;
+        }
+      }
+    }
+
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    return {
+      newTodayCount,
+      newTodayAmount: r2(newTodayAmount),
+      newTodayOnline,
+      newTodayPos,
+      newTodayCompleted,
+      notCompletedCount,
+      notCompletedAmount: r2(notCompletedAmount),
+      unpaidNotCompletedCount,
+      unpaidNotCompletedAmount: r2(unpaidNotCompletedAmount),
+      paidNotCompletedCount,
+      paidNotCompletedAmount: r2(paidNotCompletedAmount),
+    };
+  }, [jobs, selectedBranchId, customerSegment, getJobCustomerInfo]);
 
   // Task KPI count for top banner
   const { activeTasksCount, stuckOverdueTasksCount } = useMemo(() => {
@@ -935,6 +1147,72 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
             </div>
           </div>
 
+          {/* 1B. Daily Order Intake & Open Backlog Summary */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="bg-white rounded-2xl border border-sky-200/80 p-3.5 shadow-2xs flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-sky-700">
+                  <Sparkles size={12} />
+                  <span>New Orders Created Today</span>
+                </div>
+                <div className="flex items-baseline gap-2 mt-1 flex-wrap">
+                  <span className="text-2xl font-black text-slate-900">{dailyOrderPulse.newTodayCount.toLocaleString()}</span>
+                  <span className="text-xs font-extrabold text-sky-700">
+                    ฿{dailyOrderPulse.newTodayAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 font-medium mt-1">
+                  {dailyOrderPulse.newTodayOnline} Online · {dailyOrderPulse.newTodayPos} POS · {dailyOrderPulse.newTodayCompleted} completed today
+                </p>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-200/80 text-sky-600 flex items-center justify-center shrink-0">
+                <ShoppingBag size={18} />
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-amber-200/90 p-3.5 shadow-2xs flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-amber-700">
+                  <AlertCircle size={12} />
+                  <span>Pending & Unpaid (Not Completed)</span>
+                </div>
+                <div className="flex items-baseline gap-2 mt-1 flex-wrap">
+                  <span className="text-2xl font-black text-amber-950">{dailyOrderPulse.unpaidNotCompletedCount.toLocaleString()}</span>
+                  <span className="text-xs font-extrabold text-amber-700">
+                    ฿{dailyOrderPulse.unpaidNotCompletedAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 font-medium mt-1">
+                  Active orders awaiting payment & completion
+                </p>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-200/80 text-amber-600 flex items-center justify-center shrink-0">
+                <Receipt size={18} />
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-indigo-200/80 p-3.5 shadow-2xs flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-indigo-700">
+                  <Clock size={12} />
+                  <span>All Not Completed (Open Orders)</span>
+                </div>
+                <div className="flex items-baseline gap-2 mt-1 flex-wrap">
+                  <span className="text-2xl font-black text-indigo-950">{dailyOrderPulse.notCompletedCount.toLocaleString()}</span>
+                  <span className="text-xs font-extrabold text-indigo-700">
+                    ฿{dailyOrderPulse.notCompletedAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 font-medium mt-1">
+                  {dailyOrderPulse.paidNotCompletedCount} Paid (฿{dailyOrderPulse.paidNotCompletedAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) · {dailyOrderPulse.unpaidNotCompletedCount} Unpaid
+                </p>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200/80 text-indigo-600 flex items-center justify-center shrink-0">
+                <Package size={18} />
+              </div>
+            </div>
+          </div>
+
           {/* 2. ALL OPERATIONAL PIPELINE STAGE CATEGORIES (9 Interactive Cards) */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -1092,8 +1370,9 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Banknote size={15} className="text-emerald-600" />
-                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-800">
-                      Completed Financial Performance ({filteredCompletedJobs.length} Completed Orders)
+                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+                      <span>Completed Financial Performance ({completedOrdersCount.toLocaleString()} Completed Orders)</span>
+                      {loadingFinance && <Loader2 size={12} className="animate-spin text-indigo-500" />}
                     </h2>
                   </div>
                   <select
@@ -1108,29 +1387,41 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
                   </select>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="bg-gradient-to-br from-slate-900 to-slate-800 rounded-xl p-4 text-white relative overflow-hidden">
                     <div className="absolute -right-4 -top-4 text-white/5">
                       <Coins size={90} />
                     </div>
                     <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Gross Revenue</p>
-                    <div className="flex items-baseline gap-2 mt-1">
-                      <h3 className="text-2xl font-black">฿{monthlyRevenue.toLocaleString()}</h3>
+                    <div className="flex items-baseline gap-2 mt-1 flex-wrap">
+                      <h3 className="text-xl font-black">฿{monthlyRevenue.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</h3>
                       <span className="text-[10px] text-emerald-400 font-bold bg-emerald-500/15 px-1.5 py-0.5 rounded flex items-center gap-0.5">
                         <ArrowUpRight size={10} />
                         Gross
                       </span>
                     </div>
                     <p className="text-[10px] text-slate-400 mt-2 font-medium">
-                      From {filteredCompletedJobs.length} completed orders
+                      From {completedOrdersCount.toLocaleString()} completed orders
+                    </p>
+                  </div>
+
+                  <div className="bg-amber-50/70 rounded-xl p-4 border border-amber-200/80 flex flex-col justify-between">
+                    <div>
+                      <p className="text-amber-700/80 text-[10px] font-bold uppercase tracking-widest">Member Usage</p>
+                      <h3 className="text-xl font-black text-amber-700 mt-1">
+                        -฿{monthlyMemberUsage.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </h3>
+                    </div>
+                    <p className="text-[10px] text-amber-800/70 mt-2 font-medium">
+                      Deduct Member ({monthlyMemberUsageOrders.toLocaleString()} orders)
                     </p>
                   </div>
 
                   <div className="bg-slate-50/80 rounded-xl p-4 border border-slate-200/80 flex flex-col justify-between">
                     <div>
                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Rider Commissions</p>
-                      <h3 className="text-2xl font-black text-indigo-600 mt-1">
-                        ฿{monthlyRiderPayout.toLocaleString()}
+                      <h3 className="text-xl font-black text-indigo-600 mt-1">
+                        -฿{monthlyRiderPayout.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </h3>
                     </div>
                     <p className="text-[10px] text-slate-500 mt-2 font-medium">
@@ -1143,9 +1434,9 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
                       <Banknote size={90} />
                     </div>
                     <p className="text-indigo-200 text-[10px] font-bold uppercase tracking-widest">Net Platform Earnings</p>
-                    <h3 className="text-2xl font-black text-white mt-1">฿{platformProfit.toLocaleString()}</h3>
+                    <h3 className="text-xl font-black text-white mt-1">฿{platformProfit.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</h3>
                     <p className="text-[10px] text-indigo-100/80 mt-2 font-medium">
-                      Net after rider commissions
+                      Gross − Member Usage − Rider Comm.
                     </p>
                   </div>
                 </div>
