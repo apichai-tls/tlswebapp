@@ -10,8 +10,10 @@ import {
   assertServerActionAuthorized,
   resolveServerActionUser,
   revokeSessionToken,
-  revokeAllUserSessions
+  revokeAllUserSessions,
+  resolveUserRequiresDailyRelogin
 } from "@/lib/server-auth";
+import { getSecondsUntilNextBangkokMidnight } from "@/lib/daily-branch-session";
 import { checkRateLimit, resetRateLimit } from "@/lib/rate-limit";
 import { TRUST_DEVICE_COOKIE_NAME, evaluateStaffLoginTwoFactor } from "@/lib/telegram-auth";
 
@@ -118,6 +120,7 @@ export async function loginUser(email: string, password?: string, rememberMe?: b
     }
 
     const isRememberMe = Boolean(rememberMe);
+    const requiresDailyRelogin = await resolveUserRequiresDailyRelogin(user);
     const sessionToken = signStaffSessionToken({
       id: user.id,
       email: user.email,
@@ -135,7 +138,11 @@ export async function loginUser(email: string, password?: string, rememberMe?: b
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",
         path: "/",
-        maxAge: isRememberMe ? 60 * 60 * 24 * 30 : 60 * 60 * 18,
+        maxAge: requiresDailyRelogin
+          ? getSecondsUntilNextBangkokMidnight()
+          : isRememberMe
+          ? 60 * 60 * 24 * 30
+          : 60 * 60 * 18,
       });
     } catch {
       // Ignore when invoked outside request cookie context
@@ -155,6 +162,7 @@ export async function loginUser(email: string, password?: string, rememberMe?: b
         branchId: user.branchId || null,
         sessionToken,
         rememberMe: isRememberMe,
+        requiresDailyRelogin,
       }
     };
   } catch (error: any) {
@@ -246,7 +254,11 @@ export async function logoutUserAction() {
   return { success: true };
 }
 
-export async function syncSessionCookieAction(token: string, rememberMe?: boolean): Promise<{ success: boolean }> {
+export async function syncSessionCookieAction(
+  token: string,
+  rememberMe?: boolean,
+  requiresDailyRelogin?: boolean
+): Promise<{ success: boolean }> {
   try {
     const verified = verifyStaffSessionToken(token);
     if (verified?.id && !isTokenRevoked(token, verified)) {
@@ -258,7 +270,11 @@ export async function syncSessionCookieAction(token: string, rememberMe?: boolea
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",
         path: "/",
-        maxAge: rememberMe ? Math.max(remainingSecs, 60 * 60 * 24 * 30) : remainingSecs,
+        maxAge: requiresDailyRelogin
+          ? getSecondsUntilNextBangkokMidnight()
+          : rememberMe
+          ? Math.max(remainingSecs, 60 * 60 * 24 * 30)
+          : remainingSecs,
       });
       return { success: true };
     }

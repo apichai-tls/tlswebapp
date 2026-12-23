@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { gzipSync, gunzipSync } from 'zlib';
 import { Client as PgClient } from 'pg';
 import QRCode from 'qrcode';
 import pino from 'pino';
@@ -93,6 +94,25 @@ interface GlobalWhatsAppSingleton {
 }
 
 const DB_AUTH_BACKUP_KEY = 'whatsapp_baileys_auth_backup';
+const AUTH_BACKUP_GZIP_PREFIX = 'gz:';
+
+function encodeAuthBackupPayload(filesMap: Record<string, string>): string {
+  const jsonBuf = Buffer.from(JSON.stringify(filesMap), 'utf8');
+  return AUTH_BACKUP_GZIP_PREFIX + gzipSync(jsonBuf).toString('base64');
+}
+
+function decodeAuthBackupPayload(raw: string): Record<string, string> | null {
+  try {
+    if (raw.startsWith(AUTH_BACKUP_GZIP_PREFIX)) {
+      const gzBuf = Buffer.from(raw.slice(AUTH_BACKUP_GZIP_PREFIX.length), 'base64');
+      const jsonStr = gunzipSync(gzBuf).toString('utf8');
+      return JSON.parse(jsonStr) as Record<string, string>;
+    }
+    return JSON.parse(raw) as Record<string, string>;
+  } catch {
+    return null;
+  }
+}
 const DB_RECENT_SENT_MSGS_KEY = 'whatsapp_qr_recent_sent_msgs';
 const DB_SOCKET_LEASE_KEY = 'whatsapp_qr_socket_lease';
 const DB_PENDING_QR_KEY = 'whatsapp_qr_pending_qr';
@@ -677,7 +697,7 @@ export async function restoreAuthDirFromDbIfNeeded(authDir: string, forceFromDb 
     const row = await prisma.setting.findUnique({ where: { key: DB_AUTH_BACKUP_KEY } });
     if (!row?.value) return fs.existsSync(credsPath);
 
-    const filesMap = JSON.parse(row.value) as Record<string, string>;
+    const filesMap = decodeAuthBackupPayload(row.value);
     if (!filesMap || typeof filesMap !== 'object' || !filesMap['creds.json']) {
       return fs.existsSync(credsPath);
     }
@@ -769,10 +789,11 @@ async function performBackupAuthDirToDbNow(authDir: string): Promise<void> {
       });
     }
     if (getSingleton().replacedByAnotherInstance) return;
+    const encoded = encodeAuthBackupPayload(filesMap);
     await prisma.setting.upsert({
       where: { key: DB_AUTH_BACKUP_KEY },
-      update: { value: JSON.stringify(filesMap) },
-      create: { key: DB_AUTH_BACKUP_KEY, value: JSON.stringify(filesMap) },
+      update: { value: encoded },
+      create: { key: DB_AUTH_BACKUP_KEY, value: encoded },
     });
     await persistRecentSentMessagesToDb().catch(() => {});
   } catch (err) {
@@ -1130,7 +1151,7 @@ async function readSavedCredsMetadata(): Promise<{
     } else {
       const row = await prisma.setting.findUnique({ where: { key: DB_AUTH_BACKUP_KEY } });
       if (row?.value) {
-        const filesMap = JSON.parse(row.value) as Record<string, string>;
+        const filesMap = decodeAuthBackupPayload(row.value);
         if (filesMap && typeof filesMap['creds.json'] === 'string') {
           rawCreds = filesMap['creds.json'];
         }
@@ -1318,9 +1339,9 @@ export async function startWhatsAppQrConnection(
             (cat) => data[cat] && Object.keys(data[cat]).length > 0
           );
           if (categories.some((cat) => CRITICAL_SIGNAL_CATEGORIES.has(cat))) {
-            scheduleBackupAuthDirToDb(authDir, 15_000);
+            scheduleBackupAuthDirToDb(authDir, 60_000);
           } else if (categories.length > 0) {
-            scheduleBackupAuthDirToDb(authDir, 45_000);
+            scheduleBackupAuthDirToDb(authDir, 120_000);
           }
         },
         ...(typeof rawAuthState.keys.clear === 'function'

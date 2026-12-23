@@ -10,6 +10,7 @@ import {
   computeSettingsFingerprint,
   seedJobsIntoRevisionCache,
   EXCLUDED_DB_POLL_SETTING_KEYS,
+  SAFE_UI_SETTING_EXACT_KEY_LIST,
   isSafeUiPollSettingKey,
   isRiderAllowedSettingKey,
 } from '@/lib/db-cache';
@@ -350,11 +351,10 @@ export async function GET(request?: NextRequest) {
               prisma.shopLocation.findMany(),
               prisma.setting.findMany({
                 where: {
-                  key: { notIn: [...EXCLUDED_DB_POLL_SETTING_KEYS] },
-                  NOT: [
-                    { key: { startsWith: 'rider_gps_at:' } },
-                    { key: { startsWith: 'TLS_' } },
-                    { key: { startsWith: 'orders_report_snapshot:' } },
+                  OR: [
+                    { key: { in: SAFE_UI_SETTING_EXACT_KEY_LIST } },
+                    { key: { startsWith: 'promptpayId_' } },
+                    { key: { startsWith: 'promptpayName_' } },
                   ],
                 },
               }),
@@ -484,6 +484,20 @@ export async function GET(request?: NextRequest) {
         }
         settings[s.key] = s.value;
       });
+
+      const activeChecklistKeys = jobsRaw
+        .filter((j: any) => j.status !== 'cancel' && j.status !== 'topup')
+        .map((j: any) => `job_checklist:${j.id}`);
+      if (activeChecklistKeys.length > 0) {
+        const checklistRows = await prisma.setting.findMany({
+          where: { key: { in: activeChecklistKeys } },
+        });
+        checklistRows.forEach((s: any) => {
+          if (!isSafeUiPollSettingKey(s.key)) return;
+          if (!loadedJobIds.has(s.key.slice('job_checklist:'.length))) return;
+          settings[s.key] = s.value;
+        });
+      }
 
       const formattedCustomers = customers.map((c: any) => sanitizeCustomerRecord(c));
 

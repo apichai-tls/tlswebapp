@@ -12,6 +12,8 @@ let inFlightResetPromise: Promise<boolean> | null = null;
 let gpsTimestampsCache: Map<string, string> | null = null;
 let gpsTimestampsLoadedAt = 0;
 const GPS_CACHE_TTL_MS = 30000;
+const GPS_DB_WRITE_THROTTLE_MS = 150_000; // 2.5 minutes per rider
+const lastGpsDbWriteAtMs = new Map<string, number>();
 
 let lastInactiveCheckAt = 0;
 let inFlightInactivePromise: Promise<boolean> | null = null;
@@ -281,7 +283,8 @@ export async function ensureDailyRiderOfflineReset(now: Date = new Date()): Prom
  */
 export async function recordRiderGpsTimestamp(
   riderId: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options?: { force?: boolean }
 ): Promise<string> {
   const iso = now.toISOString();
   const key = `${GPS_SETTING_PREFIX}${riderId}`;
@@ -290,12 +293,19 @@ export async function recordRiderGpsTimestamp(
     gpsTimestampsCache.set(riderId, iso);
   }
 
+  const nowMs = now.getTime();
+  const lastWritten = lastGpsDbWriteAtMs.get(riderId) ?? 0;
+  if (!options?.force && lastWritten > 0 && nowMs - lastWritten < GPS_DB_WRITE_THROTTLE_MS) {
+    return iso;
+  }
+
   try {
     await prisma.setting.upsert({
       where: { key },
       create: { key, value: iso },
       update: { value: iso },
     });
+    lastGpsDbWriteAtMs.set(riderId, nowMs);
   } catch (err) {
     console.error(`[RiderPresence] Failed to persist GPS timestamp for ${riderId}:`, err);
   }

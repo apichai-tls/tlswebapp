@@ -3,7 +3,7 @@
 import { after } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { listFilesForJob } from '@/lib/gcs';
-import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate, isExpressIncludedInItemPrice, getCommissionRate, resolveFirstProformaIssuedAt } from '@/lib/utils';
+import { calculateWalletExpiryDate, CREDIT_NOTE_SEQ_KEY, generateCreditNoteNumber, TOPUP_SEQ_KEY, generateTopUpReceiptNumber, generateProformaBaseNumber, computeCartHash, formatJobDisplayId, isPaidTodayOrYesterday, getJobPaymentDate, normalizePhone, findDuplicateCustomerByPhone, computeMembershipExpiryDate, isExpressIncludedInItemPrice, isExpressExcludedItem, safeCeil, getCommissionRate, resolveFirstProformaIssuedAt } from '@/lib/utils';
 import { createTask, addTaskNote } from '@/actions/tasks';
 import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
@@ -86,6 +86,93 @@ export async function getNextMemberIdAction(branchId?: string | null): Promise<s
   }
 
   return `${prefix}${maxNum + 1}`;
+}
+
+export async function lookupCustomerByPhoneAction(
+  rawPhone: string
+): Promise<{ success: boolean; customer: any | null; error?: string }> {
+  try {
+    const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    const cleanedRaw = String(rawPhone || '').trim();
+    const digits = cleanedRaw.replace(/\D/g, '');
+    if (digits.length < 6) {
+      return { success: true, customer: null };
+    }
+
+    const tailConditions: any[] = [];
+    if (digits.length >= 7) {
+      const tail = digits.slice(-7);
+      tailConditions.push({ phone: { contains: tail } });
+      tailConditions.push({ secondaryPhone: { contains: tail } });
+    } else {
+      tailConditions.push({ phone: { contains: digits } });
+      tailConditions.push({ secondaryPhone: { contains: digits } });
+    }
+
+    const candidates = await prisma.customer.findMany({
+      where: { OR: tailConditions },
+      take: 15,
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        secondaryPhone: true,
+        defaultAddress: true,
+        defaultLat: true,
+        defaultLng: true,
+        roomNo: true,
+        secondaryAddress: true,
+        branchId: true,
+        priceListId: true,
+        creditBalance: true,
+        tier: true,
+        isMember: true,
+        memberId: true,
+        isVIP: true,
+        isCorporate: true,
+        isFreeDelivery: true,
+        isWhatsapp: true,
+        whatsappId: true,
+        lineId: true,
+        email: true,
+        remark: true,
+        isNew: true,
+        brand: true,
+        sourceSystem: true,
+      },
+    });
+
+    const duplicate = findDuplicateCustomerByPhone({
+      phone: cleanedRaw,
+      customers: candidates,
+    });
+    if (!duplicate?.customer) {
+      return { success: true, customer: null };
+    }
+
+    const matched: any = duplicate.customer;
+    if (!canAccessCustomerRecords(authUser, matched.branchId || null)) {
+      return { success: true, customer: null };
+    }
+
+    return {
+      success: true,
+      customer: {
+        ...matched,
+        defaultAddress: matched.defaultAddress || '',
+        defaultCoords: {
+          lat: Number(matched.defaultLat) || 0,
+          lng: Number(matched.defaultLng) || 0,
+        },
+      },
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      customer: null,
+      error: err?.message || 'Failed to look up customer',
+    };
+  }
 }
 
 export async function addCustomerAction(data: any): Promise<{ success: boolean; customer?: any; error?: string }> {
@@ -5587,6 +5674,7 @@ function isAdminOnlySettingKey(key: string): boolean {
     key === 'googleMapsApiKey' ||
     key === 'enableGoogleApi' ||
     key === 'enableCustomerPortal' ||
+    key === 'walkinCustomerPopupBranchIds' ||
     key === 'sessionTimeoutMinutes' ||
     key === 'riderCommissionPerKm' ||
     key === 'riderCommissionPerKm_BKK' ||
@@ -10398,6 +10486,7 @@ export async function evaluateAndIssuePromotionCouponsAction(data: {
     // Calculate subtotals (with and without delivery, excluding PACKAGE/Top-up items)
     let subtotalWithoutDelivery = 0;
     let subtotalWithDelivery = 0;
+    let expressEligibleSubtotal = 0;
     let hasDeliveryItemInJson = false;
     if (job.itemsJson) {
       try {
@@ -10409,23 +10498,27 @@ export async function evaluateAndIssuePromotionCouponsAction(data: {
             if (cat === "PACKAGE" || sid.includes("topup") || (it.name || "").toUpperCase() === "PACKAGE") {
               return;
             }
-            const lineTotal = Math.ceil((Number(it.price) || 0) * (Number(it.quantity) || 1));
+            const lineTotal = safeCeil((Number(it.price) || 0) * (Number(it.quantity) || 1));
             subtotalWithDelivery += lineTotal;
             if (sid.includes("delivery") || cat === "DELIVERY") {
               hasDeliveryItemInJson = true;
             } else {
               subtotalWithoutDelivery += lineTotal;
+              if (!isExpressExcludedItem(it)) {
+                expressEligibleSubtotal += lineTotal;
+              }
             }
           });
         }
       } catch {}
     }
 
-    // Include Express surcharge if applicable (skip when Express rate is already baked into NoName item prices)
+    // Include Express surcharge if applicable (skip when Express rate is already baked into NoName item prices,
+    // and exclude Express-exempt add-ons such as HANGERS and LAUNDRY BAG)
     const expressMatch = job.remark?.match(/Express\s*(\d+)%/i);
     const expressPercent = expressMatch ? parseInt(expressMatch[1], 10) : 0;
-    if (!isExpressIncludedInItemPrice(job) && expressPercent > 0 && subtotalWithoutDelivery > 0) {
-      const surcharge = Math.ceil(subtotalWithoutDelivery * (expressPercent / 100));
+    if (!isExpressIncludedInItemPrice(job) && expressPercent > 0 && expressEligibleSubtotal > 0) {
+      const surcharge = safeCeil(expressEligibleSubtotal * (expressPercent / 100));
       subtotalWithoutDelivery += surcharge;
       subtotalWithDelivery += surcharge;
     }

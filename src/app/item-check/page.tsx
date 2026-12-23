@@ -6,6 +6,7 @@ import { ProtectedRoute } from "@/components/protected-route";
 import { useJobs } from "@/lib/use-jobs";
 import { shopStore, settingsStore, type Job } from "@/lib/store";
 import { useAuth } from "@/providers/auth-provider";
+import { getUserAssignedBranchIds } from "@/components/branch-filter-dropdown";
 import { getClientAuthHeaders } from "@/lib/client-auth";
 import { formatJobDisplayId } from "@/lib/utils";
 import { FitScreenToggle } from "@/components/fit-screen-toggle";
@@ -91,8 +92,12 @@ const DEPARTMENT_PAGE_META: Record<
 
 export function ItemCheckDepartmentStation({
   fixedDepartment,
+  embedded = false,
+  externalFlushRef,
 }: {
   fixedDepartment?: DedicatedDepartmentSlug;
+  embedded?: boolean;
+  externalFlushRef?: React.MutableRefObject<(() => Promise<void>) | null>;
 }) {
   const { user, logout } = useAuth();
   const jobs = useJobs();
@@ -117,27 +122,47 @@ export function ItemCheckDepartmentStation({
   const baseRoute = fixedDepartment ? `/item-check/${fixedDepartment}` : "/item-check";
 
   const [selectedJobId, setSelectedJobId] = useState<string | null>(
-    () => searchParams.get("jobId") || null
+    () => (embedded ? null : searchParams.get("jobId") || null)
   );
   const [selectedStageTab, setSelectedStageTab] = useState<
     "all" | "recheck" | "checker" | "washing" | "ironing" | "packing" | "ready"
   >(() => (deptMeta ? deptMeta.defaultTab : "all"));
-  const [branchFilter, setBranchFilter] = useState<string>(() =>
-    user?.branchId && user.branchId !== "all" ? user.branchId : "all"
-  );
+  const availableShops = useMemo(() => {
+    if (!user || user.role === "admin") return shops;
+    if (
+      (user.area && user.area !== "ALL") ||
+      (user.branchId && user.branchId !== "all" && user.branchId !== "ALL")
+    ) {
+      const allowedIds = new Set(getUserAssignedBranchIds(user, shops));
+      return shops.filter((s) => allowedIds.has(s.id));
+    }
+    return shops;
+  }, [user, shops]);
+
+  const allowedBranchIdSet = useMemo(() => {
+    if (!user || user.role === "admin" || shops.length === 0) return null;
+    if (
+      (user.area && user.area !== "ALL") ||
+      (user.branchId && user.branchId !== "all" && user.branchId !== "ALL")
+    ) {
+      return new Set(availableShops.map((s) => s.id));
+    }
+    return null;
+  }, [user, shops.length, availableShops]);
+
+  const [branchFilter, setBranchFilter] = useState<string>("all");
   const hasManualBranchRef = useRef(false);
   const workspaceFlushRef = useRef<(() => Promise<void>) | null>(null);
+  const activeFlushRef = externalFlushRef || workspaceFlushRef;
 
   useEffect(() => {
-    if (
-      !hasManualBranchRef.current &&
-      user?.branchId &&
-      user.branchId !== "all" &&
-      shops.some((s) => s.id === user.branchId)
-    ) {
-      setBranchFilter(user.branchId);
+    if (hasManualBranchRef.current || availableShops.length === 0) return;
+    if (availableShops.length === 1) {
+      setBranchFilter(availableShops[0].id);
+    } else {
+      setBranchFilter("all");
     }
-  }, [user?.branchId, shops]);
+  }, [availableShops]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -145,10 +170,11 @@ export function ItemCheckDepartmentStation({
 
   // Remember preferred APK landing route when opened on a department tablet/phone
   useEffect(() => {
+    if (embedded) return;
     try {
       localStorage.setItem("tls_apk_default_route", baseRoute);
     } catch {}
-  }, [baseRoute]);
+  }, [baseRoute, embedded]);
 
   useEffect(() => {
     if (deptMeta) {
@@ -157,24 +183,29 @@ export function ItemCheckDepartmentStation({
   }, [fixedDepartment]);
 
   useEffect(() => {
+    if (embedded) return;
     const paramJobId = searchParams.get("jobId");
     if (paramJobId) {
       setSelectedJobId(paramJobId);
     }
-  }, [searchParams]);
+  }, [searchParams, embedded]);
 
   const activeLaundryJobs = useMemo(() => {
     return jobs
       .filter((j) => {
         if (j.status === "cancel" || j.status === "return" || j.status === "topup") return false;
-        return j.status === "billing" || j.status === "delivery" || j.status === "pickup";
+        if (j.status !== "billing" && j.status !== "delivery" && j.status !== "pickup") return false;
+        if (allowedBranchIdSet && (!j.branchId || !allowedBranchIdSet.has(j.branchId))) {
+          return false;
+        }
+        return true;
       })
       .map((job) => {
         const checklist = parseJobChecklist(job, settings);
         const effectiveStage: ChecklistStage = resolveEffectiveChecklistStage(job, checklist);
         return { job, checklist, effectiveStage };
       });
-  }, [jobs, settings]);
+  }, [jobs, settings, allowedBranchIdSet]);
 
   const selectedJob = useMemo(() => {
     if (!selectedJobId) return null;
@@ -253,10 +284,14 @@ export function ItemCheckDepartmentStation({
   const handleSelectJob = (job: Job | null) => {
     if (job) {
       setSelectedJobId(job.id);
-      router.replace(`${baseRoute}?jobId=${encodeURIComponent(job.id)}`, { scroll: false });
+      if (!embedded) {
+        router.replace(`${baseRoute}?jobId=${encodeURIComponent(job.id)}`, { scroll: false });
+      }
     } else {
       setSelectedJobId(null);
-      router.replace(baseRoute, { scroll: false });
+      if (!embedded) {
+        router.replace(baseRoute, { scroll: false });
+      }
     }
   };
 
@@ -281,7 +316,13 @@ export function ItemCheckDepartmentStation({
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await workspaceFlushRef.current?.();
+      await activeFlushRef.current?.();
+      if (embedded) {
+        const m = await import("@/lib/api");
+        await m.api.reconcileDelta();
+        toast.success("Synced latest orders ✅");
+        return;
+      }
       if (typeof caches !== "undefined") {
         await caches.delete("tls-cache").catch(() => {});
       }
@@ -290,14 +331,25 @@ export function ItemCheckDepartmentStation({
         headers: getClientAuthHeaders(),
       });
       window.location.reload();
+    } catch {
+      if (embedded) {
+        toast.error("Sync failed");
+      }
     } finally {
       setIsRefreshing(false);
     }
   };
 
+  const outerWrapperClass = embedded
+    ? selectedJob
+      ? "h-[calc(100dvh-148px)] sm:h-[calc(100dvh-140px)] w-full flex flex-col bg-slate-100 overflow-hidden select-none rounded-2xl border border-slate-200 shadow-xs"
+      : "w-full flex flex-col bg-transparent select-none space-y-3"
+    : "h-[100dvh] w-full flex flex-col bg-slate-100 overflow-hidden select-none";
+
   return (
-    <div className="h-[100dvh] w-full flex flex-col bg-slate-100 overflow-hidden select-none">
+    <div className={outerWrapperClass}>
       {/* Standalone Department Top Bar */}
+      {!embedded && (
       <header className="h-14 px-3 sm:px-5 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0 border-b border-slate-800">
         <div className="flex items-center gap-2.5 min-w-0">
           <div
@@ -361,11 +413,11 @@ export function ItemCheckDepartmentStation({
 
           <Link
             href="/billing"
-            className="hidden lg:inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700"
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700"
             title="Switch to Billing Camera APK"
           >
             <Camera size={13} />
-            <span>Billing</span>
+            <span className="hidden sm:inline">Billing</span>
           </Link>
 
           <Link
@@ -402,6 +454,7 @@ export function ItemCheckDepartmentStation({
           </Button>
         </div>
       </header>
+      )}
 
       {/* Main Content: Either Disabled Notice, Full-Screen LaundryChecklistWorkspace, OR Department Order Queue */}
       {settings.enableItemCountQc === "false" ? (
@@ -428,18 +481,19 @@ export function ItemCheckDepartmentStation({
           job={selectedJob}
           actorName={activeOperator.name}
           isStandalonePage={true}
-          flushRef={workspaceFlushRef}
+          flushRef={activeFlushRef}
           onBackToQueue={() => {
-            void workspaceFlushRef.current?.().finally(() => handleSelectJob(null));
+            void activeFlushRef.current?.().finally(() => handleSelectJob(null));
           }}
         />
       ) : (
-        <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
+        <div className={embedded ? "space-y-3" : "flex-1 overflow-y-auto p-3 sm:p-5 space-y-4"}>
           {/* Dedicated Department Switcher Cards */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {[
               {
                 slug: "checker" as DedicatedDepartmentSlug,
+                defaultTab: "checker" as const,
                 href: "/item-check/checker",
                 title: "1. Checker Dept",
                 sub: "Initial Count & Recheck",
@@ -450,6 +504,7 @@ export function ItemCheckDepartmentStation({
               },
               {
                 slug: "washing" as DedicatedDepartmentSlug,
+                defaultTab: "washing" as const,
                 href: "/item-check/washing",
                 title: "2. Washing Dept",
                 sub: "Verify Count & Wash",
@@ -460,6 +515,7 @@ export function ItemCheckDepartmentStation({
               },
               {
                 slug: "ironing" as DedicatedDepartmentSlug,
+                defaultTab: "ironing" as const,
                 href: "/item-check/ironing",
                 title: "3. Ironing Dept",
                 sub: "Verify Count & Iron",
@@ -470,6 +526,7 @@ export function ItemCheckDepartmentStation({
               },
               {
                 slug: "delivery-prep" as DedicatedDepartmentSlug,
+                defaultTab: "packing" as const,
                 href: "/item-check/delivery-prep",
                 title: "4. Checker Delivery Prep",
                 sub: "Final Count & Pack for Rider",
@@ -479,17 +536,16 @@ export function ItemCheckDepartmentStation({
                 badge: "bg-teal-600 text-white",
               },
             ].map((card) => {
-              const isCurrentPage = fixedDepartment === card.slug;
-              return (
-                <Link
-                  key={card.slug}
-                  href={card.href}
-                  className={`rounded-2xl border p-3 flex items-center justify-between gap-2 transition-all shadow-2xs ${
-                    isCurrentPage
-                      ? card.activeRing
-                      : "bg-white border-slate-200 hover:border-indigo-300"
-                  }`}
-                >
+              const isCurrentCard = embedded
+                ? selectedStageTab === card.defaultTab
+                : fixedDepartment === card.slug;
+              const cardClassName = `rounded-2xl border p-3 flex items-center justify-between gap-2 transition-all shadow-2xs text-left ${
+                isCurrentCard
+                  ? card.activeRing
+                  : "bg-white border-slate-200 hover:border-indigo-300"
+              }`;
+              const cardInner = (
+                <>
                   <div className="min-w-0">
                     <p className="text-xs font-black text-slate-900 truncate">{card.title}</p>
                     <p className="text-[10.5px] font-medium text-slate-500 truncate">{card.sub}</p>
@@ -499,6 +555,21 @@ export function ItemCheckDepartmentStation({
                   >
                     {card.count}
                   </span>
+                </>
+              );
+
+              return embedded ? (
+                <button
+                  key={card.slug}
+                  type="button"
+                  onClick={() => setSelectedStageTab(card.defaultTab)}
+                  className={`${cardClassName} cursor-pointer w-full`}
+                >
+                  {cardInner}
+                </button>
+              ) : (
+                <Link key={card.slug} href={card.href} className={cardClassName}>
+                  {cardInner}
                 </Link>
               );
             })}
@@ -535,21 +606,41 @@ export function ItemCheckDepartmentStation({
                 />
               </div>
 
-              <select
-                value={branchFilter}
-                onChange={(e) => {
-                  hasManualBranchRef.current = true;
-                  setBranchFilter(e.target.value);
-                }}
-                className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700"
-              >
-                <option value="all">All Branches</option>
-                {shops.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
+              {availableShops.length > 1 ? (
+                <select
+                  value={branchFilter}
+                  onChange={(e) => {
+                    hasManualBranchRef.current = true;
+                    setBranchFilter(e.target.value);
+                  }}
+                  className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700"
+                >
+                  <option value="all">
+                    {allowedBranchIdSet ? "All My Branches" : "All Branches"}
                   </option>
-                ))}
-              </select>
+                  {availableShops.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              ) : availableShops.length === 1 ? (
+                <span className="h-10 inline-flex items-center rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700">
+                  {availableShops[0].name}
+                </span>
+              ) : null}
+
+              {embedded && (
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  disabled={isRefreshing}
+                  className="h-10 w-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-indigo-600 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                  title="Sync latest orders"
+                >
+                  <RefreshCw size={15} className={isRefreshing ? "animate-spin text-indigo-600" : ""} />
+                </button>
+              )}
             </div>
 
             {!fixedDepartment && (

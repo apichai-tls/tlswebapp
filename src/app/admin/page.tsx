@@ -24,7 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice, resolveFirstProformaIssuedAt } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice, computeExpressEligibleSubtotal, resolveFirstProformaIssuedAt } from "@/lib/utils";
 import {
   THIRD_PARTY_VENDOR_OPTIONS,
   isThirdPartyRiderId,
@@ -107,6 +107,7 @@ const AdminFeeCalculator = dynamic(() => import("@/components/admin-fee-calculat
 const AdminPoiManager = dynamic(() => import("@/components/admin-poi-manager"), { ssr: false, loading: TabLoadingFallback });
 
 const AdminCustomerDialog = dynamic(() => import("@/components/admin-customer-dialog").then((m) => m.AdminCustomerDialog), { ssr: false });
+const WalkinCustomerPopup = dynamic(() => import("@/components/walkin-customer-popup").then((m) => m.WalkinCustomerPopup), { ssr: false });
 const AdminCustomerProfileModal = dynamic(() => import("@/components/admin-customer-profile-modal").then((m) => m.AdminCustomerProfileModal), { ssr: false });
 const AdminCustomerVouchersDialog = dynamic(() => import("@/components/admin-customer-vouchers-dialog").then((m) => m.AdminCustomerVouchersDialog), { ssr: false });
 const TopUpDialog = dynamic(() => import("@/components/top-up-dialog").then((m) => m.TopUpDialog), { ssr: false });
@@ -205,6 +206,8 @@ import {
 import Link from "next/link";
 import { toast } from "sonner";
 import { useAuth } from "@/providers/auth-provider";
+import { getUserAssignedBranchIds, getCleanBranchName } from "@/components/branch-filter-dropdown";
+import { DailyBranchPickerModal } from "@/components/daily-branch-picker-modal";
 import { ServiceItemVisual } from "@/components/service-item-visual";
 import {
   LaundryChecklistDialog,
@@ -289,7 +292,7 @@ export default function AdminPage() {
 }
 
 function AdminPageContent() {
-  const { user, logout } = useAuth();
+  const { user, logout, workingBranchId, setWorkingBranchId } = useAuth();
   const jobs = useJobs();
   const riders = useRiders();
   const customers = useCustomers();
@@ -491,6 +494,7 @@ function AdminPageContent() {
   const [dialogReceivedCash, setDialogReceivedCash] = useState<string>("");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [customerDialogOpen, setCustomerDialogOpen] = useState(false);
+  const [walkinCustomerPopupOpen, setWalkinCustomerPopupOpen] = useState(false);
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [onlinePaymentJob, setOnlinePaymentJob] = useState<Job | null>(null);
   const [wisePaymentJob, setWisePaymentJob] = useState<Job | any | null>(null);
@@ -687,19 +691,70 @@ function AdminPageContent() {
   const [pickupDist, setPickupDist] = useState(0);
   const [deliveryDist, setDeliveryDist] = useState(0);
 
+  const assignedBranchesForUser = useMemo(() => {
+    if (!user || shopLocations.length === 0) return [];
+    const allowedIds = new Set(getUserAssignedBranchIds(user, shopLocations));
+    return shopLocations.filter((s) => allowedIds.has(s.id));
+  }, [user, shopLocations]);
+
+  const isMultiBranchNonAdmin = useMemo(() => {
+    if (!user) return false;
+    const role = (user.role || "").toLowerCase();
+    return role === "manager" && assignedBranchesForUser.length > 1;
+  }, [user, assignedBranchesForUser.length]);
+
+  const validWorkingBranchId = useMemo(() => {
+    if (!workingBranchId) return null;
+    return assignedBranchesForUser.some((b) => b.id === workingBranchId)
+      ? workingBranchId
+      : null;
+  }, [workingBranchId, assignedBranchesForUser]);
+
+  const needsDailyBranchSelection = isMultiBranchNonAdmin && !validWorkingBranchId;
+
+  const effectiveDefaultBranchId = useMemo(() => {
+    if (validWorkingBranchId) return validWorkingBranchId;
+    if (user?.branchId && shopLocations.some((s) => s.id === user.branchId)) {
+      return user.branchId;
+    }
+    return assignedBranchesForUser[0]?.id || shopLocations[0]?.id || "";
+  }, [validWorkingBranchId, user?.branchId, shopLocations, assignedBranchesForUser]);
+
+  const isManagerRole = (user?.role || "").toLowerCase() === "manager";
+  const lockedCreateJobBranchId =
+    isManagerRole && !editingJobId && effectiveDefaultBranchId
+      ? effectiveDefaultBranchId
+      : null;
+
+  const [isBranchSwitcherOpen, setIsBranchSwitcherOpen] = useState(false);
+
   const initialUserBranchIdx = user?.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : -1;
   const [selectedStoreIndex, setSelectedStoreIndex] = useState(initialUserBranchIdx >= 0 ? initialUserBranchIdx : 0);
 
   const hasInitializedBranchRef = useRef(false);
   useEffect(() => {
     if (user && !hasInitializedBranchRef.current && shopLocations.length > 0) {
-      const idx = user.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : -1;
+      const idx = effectiveDefaultBranchId
+        ? shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId)
+        : -1;
       if (idx >= 0) {
         setSelectedStoreIndex(idx);
       }
       hasInitializedBranchRef.current = true;
     }
-  }, [user, shopLocations]);
+  }, [user, shopLocations, effectiveDefaultBranchId]);
+
+  useEffect(() => {
+    if ((!dialogOpen && effectiveDefaultBranchId) || (dialogOpen && lockedCreateJobBranchId)) {
+      if (shopLocations.length > 0) {
+        const targetBranchId = lockedCreateJobBranchId || effectiveDefaultBranchId;
+        const idx = shopLocations.findIndex((s) => s.id === targetBranchId);
+        if (idx >= 0) {
+          setSelectedStoreIndex(idx);
+        }
+      }
+    }
+  }, [effectiveDefaultBranchId, lockedCreateJobBranchId, shopLocations, dialogOpen]);
 
   const isRealCustomerCoords = (coords: LatLng | null | undefined, addr?: string | null) => {
     const t = (addr || "").trim();
@@ -710,6 +765,13 @@ function AdminPageContent() {
   };
 
   const updateClosestStoreAsync = async (coords: LatLng | null | undefined, address?: string, fallbackBranchId?: string | null) => {
+    if (lockedCreateJobBranchId) {
+      const lockedIdx = shopLocations.findIndex((s) => s.id === lockedCreateJobBranchId);
+      if (lockedIdx >= 0) {
+        setSelectedStoreIndex(lockedIdx);
+      }
+      return;
+    }
     if (!isRealCustomerCoords(coords, address) || !coords) {
       if (fallbackBranchId && String(fallbackBranchId).trim().toUpperCase() !== "ONLINE") {
         const fbIdx = shopLocations.findIndex(s => s.id === fallbackBranchId);
@@ -1815,7 +1877,16 @@ function AdminPageContent() {
   const isCSO = user?.role === 'cso' || Boolean(user?.permissions?.includes('cso'));
   const isBranchManager = user?.role === 'manager' || Boolean(user?.permissions?.includes('manager') || user?.permissions?.includes('branch_manager'));
   const isCsoOrAdmin = isCSO || isAdmin;
+  const canCreatePickupOrder = isCsoOrAdmin;
   const canAdvanceBilling = isAdmin || isCSO || isBranchManager;
+
+  useEffect(() => {
+    if (dialogOpen && !editingJobId && !canCreatePickupOrder && (isPickup || !isWalkIn)) {
+      setIsPickup(false);
+      setIsDelivery(false);
+      setIsWalkIn(true);
+    }
+  }, [dialogOpen, editingJobId, canCreatePickupOrder, isPickup, isWalkIn]);
 
   const isCurrentJobBillSent = useMemo(() => {
     if (isRewashJob) return true;
@@ -2051,6 +2122,14 @@ function AdminPageContent() {
     return safeCeil(laundryPrice || 0);
   }, [dialogCart, laundryPrice, isPosEnabled, isRewashJob]);
 
+  const currentExpressEligiblePrice = useMemo(() => {
+    if (isRewashJob) return 0;
+    if (isPosEnabled && dialogCart.length > 0) {
+      return computeExpressEligibleSubtotal(dialogCart);
+    }
+    return safeCeil(laundryPrice || 0);
+  }, [dialogCart, laundryPrice, isPosEnabled, isRewashJob]);
+
 
   const isExpressPriceIncludedForDialog = useCallback(
     (overrideItems?: any[], overrideJob?: any) => {
@@ -2077,9 +2156,9 @@ function AdminPageContent() {
   const dialogDiscountAmount = useMemo(() => {
     // Discount applies after express surcharge is added
     const expressRate = resolveDialogExpressRate();
-    const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+    const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
     return (currentLaundryPrice + surcharge) * (dialogDiscountPercent / 100);
-  }, [currentLaundryPrice, dialogDiscountPercent, resolveDialogExpressRate]);
+  }, [currentLaundryPrice, currentExpressEligiblePrice, dialogDiscountPercent, resolveDialogExpressRate]);
 
   // Dynamic promo discount calculation: supports Instant Service Campaigns, DELIVERY, category-specific (SHOES, LINENS, etc.), and ALL
   const promoDiscountAmount = useMemo(() => {
@@ -2124,7 +2203,7 @@ function AdminPageContent() {
       return Math.max(0, Math.min(appliedPromo.discountValue, catSubtotal));
     }
     const expressRate = resolveDialogExpressRate();
-    const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+    const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
     const base = Math.max(0, currentLaundryPrice + surcharge);
     if (appliedPromo.discountType === "PERCENTAGE") {
       let val = (base * appliedPromo.discountValue) / 100;
@@ -2132,12 +2211,12 @@ function AdminPageContent() {
       return Math.max(0, Math.min(val, base));
     }
     return Math.max(0, Math.min(appliedPromo.discountValue, base));
-  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, promoCampaigns, isPaidJob, resolveDialogExpressRate]);
+  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, currentExpressEligiblePrice, promoCampaigns, isPaidJob, resolveDialogExpressRate]);
 
   const dialogVatAmount = useMemo(() => {
     if (dialogVatType === "none" || dialogVatRate <= 0) return 0;
     const expressRate = resolveDialogExpressRate();
-    const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+    const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // VAT base = (subtotal + surcharge) - % discount - promo discount + fee
     const baseForVat = currentLaundryPrice + surcharge - dialogDiscountAmount - promoDisc + fee;
@@ -2146,17 +2225,17 @@ function AdminPageContent() {
     } else {
       return baseForVat * (dialogVatRate / 100);
     }
-  }, [dialogVatType, dialogVatRate, currentLaundryPrice, dialogDiscountAmount, fee, promoDiscountAmount, resolveDialogExpressRate]);
+  }, [dialogVatType, dialogVatRate, currentLaundryPrice, currentExpressEligiblePrice, dialogDiscountAmount, fee, promoDiscountAmount, resolveDialogExpressRate]);
 
   const dialogTotal = useMemo(() => {
     const expressRate = resolveDialogExpressRate();
-    const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+    const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // Formula: (subtotal + surcharge) - % discount - promo discount + fee + VAT
     const baseTotal = currentLaundryPrice + surcharge - dialogDiscountAmount - promoDisc + fee;
     const vat = dialogVatType === "exclusive" ? (baseTotal * (dialogVatRate / 100)) : 0;
     return roundGrandTotal(Math.max(0, baseTotal + vat), dialogVatType);
-  }, [currentLaundryPrice, dialogDiscountAmount, fee, dialogVatType, dialogVatRate, promoDiscountAmount, resolveDialogExpressRate]);
+  }, [currentLaundryPrice, currentExpressEligiblePrice, dialogDiscountAmount, fee, dialogVatType, dialogVatRate, promoDiscountAmount, resolveDialogExpressRate]);
 
 
   const activePaymentChannels = useMemo(() => {
@@ -2688,10 +2767,18 @@ function AdminPageContent() {
     setDeliveryRoom("");
     setDeliveryCoords(null);
     setDifferentDeliveryAddress(false);
-    setIsPickup(true);
-    setIsDelivery(true);
-    setIsWalkIn(false);
-    const userBranchIdx = user?.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : 0;
+    if (canCreatePickupOrder) {
+      setIsPickup(true);
+      setIsDelivery(true);
+      setIsWalkIn(false);
+    } else {
+      setIsPickup(false);
+      setIsDelivery(false);
+      setIsWalkIn(true);
+    }
+    const userBranchIdx = effectiveDefaultBranchId
+      ? shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId)
+      : 0;
     setSelectedStoreIndex(userBranchIdx >= 0 ? userBranchIdx : 0);
     const firstWash = washServices.length > 0 ? washServices[0].id : "";
     setServiceSpeed("standard");
@@ -2780,8 +2867,17 @@ function AdminPageContent() {
 
   const handleCreateOrderFromCalculator = (payload: CalculatorOrderPayload) => {
     const targetBranchIdx = payload.branchId ? shopLocations.findIndex(s => s.id === payload.branchId) : -1;
-    const userBranchIdx = user?.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : -1;
-    const effectiveIdx = targetBranchIdx >= 0 ? targetBranchIdx : (userBranchIdx >= 0 ? userBranchIdx : selectedStoreIndex);
+    const userBranchIdx = effectiveDefaultBranchId
+      ? shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId)
+      : -1;
+    const effectiveIdx =
+      isManagerRole && userBranchIdx >= 0
+        ? userBranchIdx
+        : targetBranchIdx >= 0
+        ? targetBranchIdx
+        : userBranchIdx >= 0
+        ? userBranchIdx
+        : selectedStoreIndex;
 
     resetDialogForm();
     if (effectiveIdx >= 0) {
@@ -2856,9 +2952,14 @@ function AdminPageContent() {
     setDialogLineProfileId(prefillLineId);
     setDialogWhatsappId(prefillWaId);
 
-    setIsPickup(payload.isPickup);
-    setIsDelivery(payload.isDelivery);
-    setIsWalkIn(!payload.isPickup);
+    const effectiveIsPickup = canCreatePickupOrder ? payload.isPickup : false;
+    const effectiveIsDelivery = payload.isDelivery;
+    const effectiveIsWalkIn = canCreatePickupOrder ? !payload.isPickup : true;
+    const droppedPickupFromCalc = !canCreatePickupOrder && Boolean(payload.isPickup);
+
+    setIsPickup(effectiveIsPickup);
+    setIsDelivery(effectiveIsDelivery);
+    setIsWalkIn(effectiveIsWalkIn);
 
     const fallbackCustAddr =
       c?.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-"
@@ -2872,13 +2973,13 @@ function AdminPageContent() {
     const pCoords = payload.pickupLoc?.coords || fallbackCustCoords || null;
     const dCoords = payload.deliveryLoc?.coords || fallbackCustCoords || null;
 
-    setPickupLoc(payload.isPickup ? pName : "");
-    setPickupCoords(payload.isPickup ? pCoords : null);
-    setPickupDist(payload.isPickup ? (payload.pickupDist || 0) : 0);
+    setPickupLoc(effectiveIsPickup ? pName : "");
+    setPickupCoords(effectiveIsPickup ? pCoords : null);
+    setPickupDist(effectiveIsPickup ? (payload.pickupDist || 0) : 0);
 
-    setDeliveryLoc(payload.isDelivery ? dName : "");
-    setDeliveryCoords(payload.isDelivery ? dCoords : null);
-    setDeliveryDist(payload.isDelivery ? (payload.deliveryDist || 0) : 0);
+    setDeliveryLoc(effectiveIsDelivery ? dName : "");
+    setDeliveryCoords(effectiveIsDelivery ? dCoords : null);
+    setDeliveryDist(effectiveIsDelivery ? (payload.deliveryDist || 0) : 0);
 
     setDifferentDeliveryAddress(Boolean(payload.isDeliveryDirty));
     setIsDeliveryDirty(Boolean(payload.isDeliveryDirty));
@@ -2886,7 +2987,12 @@ function AdminPageContent() {
     setSelectedVIPLabel(effectiveVip ? "VIP" : "");
     setIsFreeDelivery(Boolean(c?.isCorporate && c?.isFreeDelivery));
 
-    if (payload.lockedFee > 0 && (payload.pickupLoc || payload.deliveryLoc)) {
+    const hasAppliedLockedFee =
+      !droppedPickupFromCalc &&
+      payload.lockedFee > 0 &&
+      Boolean(payload.pickupLoc || payload.deliveryLoc);
+
+    if (hasAppliedLockedFee) {
       setEditingFeeLock(payload.lockedFee);
     } else if (fallbackCustCoords && fallbackCustAddr) {
       updateClosestStoreAsync(fallbackCustCoords, fallbackCustAddr);
@@ -2894,11 +3000,15 @@ function AdminPageContent() {
 
     setDialogOpen(true);
     toast.success(
-      currentLanguage === "en"
-        ? payload.lockedFee > 0
+      droppedPickupFromCalc
+        ? currentLanguage === "en"
+          ? `Order opened as Walk-In for ${c?.name || payload.contactName || "Customer"} (Pickup leg removed; delivery fee recalculated)`
+          : `เปิดบิลเป็น Walk-In เรียบร้อยแล้ว (ตัดขา Pickup ออกและคำนวณค่าส่งใหม่เฉพาะขา Delivery)`
+        : currentLanguage === "en"
+        ? hasAppliedLockedFee
           ? `Order opened for ${c?.name || payload.contactName || "Customer"} with locked delivery fee ฿${payload.lockedFee}`
           : `Order opened for ${c?.name || payload.contactName || "Customer"}`
-        : payload.lockedFee > 0
+        : hasAppliedLockedFee
         ? `เปิดบิลพร้อมข้อมูลลูกค้าและล็อกค่ารับ-ส่ง ฿${payload.lockedFee} เรียบร้อยแล้ว`
         : `เปิดบิลพร้อมข้อมูลลูกค้าเรียบร้อยแล้ว`
     );
@@ -2980,7 +3090,11 @@ function AdminPageContent() {
     setSelectedMemberId(foundCustomer?.memberId || "");
     setCustomerPriceListId(foundCustomer?.priceListId || null);
 
-    const branchIndex = shopLocations.findIndex(s => s.id === sourceJob.branchId);
+    const targetDupBranchId =
+      isManagerRole && effectiveDefaultBranchId
+        ? effectiveDefaultBranchId
+        : sourceJob.branchId;
+    const branchIndex = shopLocations.findIndex((s) => s.id === targetDupBranchId);
     setSelectedStoreIndex(branchIndex >= 0 ? branchIndex : 0);
 
     const isPickupService = !!sourceJob.pickupLocation && !shopLocations.some(s => s.address === sourceJob.pickupLocation || s.name === sourceJob.pickupLocation || (sourceJob.pickupLocation && sourceJob.pickupLocation.includes("POS Counter")));
@@ -3001,17 +3115,27 @@ function AdminPageContent() {
     const fallbackCoords = sourceJob.pickupCoords || sourceJob.dropoffCoords || foundCustomer?.defaultCoords || null;
 
     const isWalkInSource = sourceJob.source === "pos" || sourceJob.type === "in_store";
-    setIsWalkIn(isWalkInSource);
-    setIsPickup(isWalkInSource ? false : (isPickupService || true));
-    setIsDelivery(isWalkInSource ? isDeliveryService : (isDeliveryService || true));
+    if (!canCreatePickupOrder) {
+      setIsWalkIn(true);
+      setIsPickup(false);
+      setIsDelivery(isWalkInSource ? isDeliveryService : false);
+      setPickupLoc("");
+      setPickupRoom("");
+      setPickupCoords(null);
+      setPickupDist(0);
+    } else {
+      setIsWalkIn(isWalkInSource);
+      setIsPickup(isWalkInSource ? false : (isPickupService || true));
+      setIsDelivery(isWalkInSource ? isDeliveryService : (isDeliveryService || true));
+      setPickupLoc(p.base || fallbackAddr);
+      setPickupRoom(p.room || fallbackRoom);
+      setPickupCoords(sourceJob.pickupCoords || fallbackCoords);
+      setPickupDist(sourceJob.pickupDistance || sourceJob.distance || 0);
+    }
 
-    setPickupLoc(p.base || fallbackAddr);
-    setPickupRoom(p.room || fallbackRoom);
-    setPickupCoords(sourceJob.pickupCoords || fallbackCoords);
     setDeliveryLoc(d.base || fallbackAddr);
     setDeliveryRoom(d.room || fallbackRoom);
     setDeliveryCoords(sourceJob.dropoffCoords || fallbackCoords);
-    setPickupDist(sourceJob.pickupDistance || sourceJob.distance || 0);
     setDeliveryDist(sourceJob.deliveryDistance || sourceJob.distance || 0);
 
     const rewashCart = rawItems
@@ -3237,7 +3361,7 @@ function AdminPageContent() {
     setAppliedPromo(null);
     try {
       const expressRate = resolveDialogExpressRate();
-      const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+      const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
       // Exclude delivery fee so minimum order value evaluates strictly against laundry service amount
       const orderTotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
       const grandTotalBeforePromo = Math.max(0, currentLaundryPrice + surcharge + fee - dialogDiscountAmount);
@@ -3437,7 +3561,7 @@ function AdminPageContent() {
 
     const deliveryFee = fee || 0;
     const expressRate = resolveDialogExpressRate();
-    const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
+    const surcharge = expressRate > 0 ? safeCeil(currentExpressEligiblePrice * expressRate) : 0;
     const orderSubtotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
 
     let bestCoupon: CustomerCoupon | null = null;
@@ -3504,6 +3628,7 @@ function AdminPageContent() {
     dialogAvailableCoupons,
     dialogCart,
     currentLaundryPrice,
+    currentExpressEligiblePrice,
     serviceSpeed,
     fee,
     dialogDiscountAmount
@@ -4456,9 +4581,10 @@ function AdminPageContent() {
     const derivedLaundryTypes = uniqueCategories.length > 0 ? uniqueCategories : undefined;
 
     const subtotal = isRewashJob ? 0 : dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
+    const expressEligibleSubtotal = isRewashJob ? 0 : computeExpressEligibleSubtotal(dialogCart);
 
     const expressRate = resolveDialogExpressRate();
-    const surcharge = (!isRewashJob && expressRate > 0) ? safeCeil(subtotal * expressRate) : 0;
+    const surcharge = (!isRewashJob && expressRate > 0) ? safeCeil(expressEligibleSubtotal * expressRate) : 0;
 
     // Discount on (subtotal + surcharge), then subtract promo discount (only if applied via Apply button), then add fee and VAT
     const discountVal = (!isRewashJob && showDialogDiscount) ? (subtotal + surcharge) * (dialogDiscountPercent / 100) : 0;
@@ -4764,6 +4890,12 @@ function AdminPageContent() {
         setIsSubmitting(false);
         return;
       }
+    }
+
+    if (!editingJobId && !canCreatePickupOrder && (isPickup || !isWalkIn)) {
+      toast.error("เฉพาะ Admin / CSO เท่านั้นที่สามารถเปิดงานแบบ Pickup ได้ (ผู้จัดการหน้าร้านต้องเปิดเป็น Walk-In)");
+      setIsSubmitting(false);
+      return;
     }
 
     const isSplitChildJob = Boolean(editingJobId && existingJob && isSplitDeliveryChildJob(existingJob));
@@ -6141,7 +6273,7 @@ function AdminPageContent() {
       const subtotal = dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
       const expressRate = resolveDialogExpressRate();
-      const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
+      const surcharge = expressRate > 0 ? safeCeil(computeExpressEligibleSubtotal(dialogCart) * expressRate) : 0;
 
       // Discount on (subtotal + surcharge)
       const discountVal = (subtotal + surcharge) * (dialogDiscountPercent / 100);
@@ -6443,7 +6575,7 @@ function AdminPageContent() {
         0
       );
       const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
-      const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
+      const surcharge = expressRate > 0 ? safeCeil(computeExpressEligibleSubtotal(dialogCart) * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
         : 0;
@@ -6520,7 +6652,7 @@ function AdminPageContent() {
         0
       );
       const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
-      const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
+      const surcharge = expressRate > 0 ? safeCeil(computeExpressEligibleSubtotal(dialogCart) * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
         : 0;
@@ -6656,6 +6788,159 @@ function AdminPageContent() {
     setActiveTab("calculator");
     window.history.replaceState(null, "", "#calculator");
   }, []);
+
+  const walkinPopupEnabledBranchIds: string[] = useMemo(() => {
+    try {
+      const parsed = systemSettings?.walkinCustomerPopupBranchIds
+        ? JSON.parse(systemSettings.walkinCustomerPopupBranchIds)
+        : [];
+      return Array.isArray(parsed) ? parsed.map((id) => String(id)) : [];
+    } catch {
+      return [];
+    }
+  }, [systemSettings?.walkinCustomerPopupBranchIds]);
+  const activeCreateJobBranchId =
+    shopLocations[selectedStoreIndex]?.id || effectiveDefaultBranchId || "";
+  const shouldUseWalkinCustomerPopup =
+    (user?.role || "").toLowerCase() === "manager" &&
+    Boolean(activeCreateJobBranchId) &&
+    walkinPopupEnabledBranchIds.includes(activeCreateJobBranchId);
+
+  const applySavedCustomerToJobDialog = (c: Customer) => {
+    setServiceWeight(2);
+    setOtherClothingName("");
+    setOtherClothingPrice(0);
+    setClothingItems({
+      polo: { selected: false, quantity: 1 },
+      tshirt: { selected: false, quantity: 1 },
+      pants: { selected: false, quantity: 1 },
+      dress: { selected: false, quantity: 1 },
+      bedsheet: { selected: false, quantity: 1 },
+      other: { selected: false, quantity: 1 },
+    });
+    const resolvedSavedPhones = resolveCustomerPhones({ customer: c });
+    setCustomerName(c.name);
+    setCustomerPhone(resolvedSavedPhones.primaryPhone || c.phone);
+    setSelectedProfileCustomer(c);
+    setAppliedPromo(null);
+    setPromoCodeInput("");
+    setPromoError(null);
+
+    const cleanCustAddr =
+      c.defaultAddress &&
+      c.defaultAddress.trim() !== "--" &&
+      c.defaultAddress.trim() !== "-"
+        ? stripRoomSuffix(c.defaultAddress)
+        : "";
+    const validCustCoords = isRealCustomerCoords(c.defaultCoords, c.defaultAddress)
+      ? c.defaultCoords
+      : null;
+    const custRoomVal = (
+      c.roomNo ||
+      (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, "") : "") ||
+      ""
+    ).trim();
+    const existingDialogAddr = stripRoomSuffix(pickupLoc || deliveryLoc || "")
+      .trim()
+      .toLowerCase();
+    const cleanIncomingAddr = cleanCustAddr.trim().toLowerCase();
+    const existingDialogCoords = pickupCoords || deliveryCoords;
+    const isSameCoords = Boolean(
+      existingDialogCoords &&
+        validCustCoords &&
+        Math.abs(existingDialogCoords.lat - validCustCoords.lat) < 0.0008 &&
+        Math.abs(existingDialogCoords.lng - validCustCoords.lng) < 0.0008
+    );
+    const isSameAddrText = Boolean(
+      existingDialogAddr &&
+        cleanIncomingAddr &&
+        (existingDialogAddr === cleanIncomingAddr ||
+          existingDialogAddr.includes(cleanIncomingAddr) ||
+          cleanIncomingAddr.includes(existingDialogAddr))
+    );
+    const isVipTierChanged = Boolean(c.isVIP) !== Boolean(selectedVIPLabel);
+    const shouldKeepLockedRoute = Boolean(
+      editingFeeLock !== null &&
+        !isVipTierChanged &&
+        (!cleanIncomingAddr || !existingDialogAddr || isSameAddrText || isSameCoords)
+    );
+
+    if (shouldKeepLockedRoute) {
+      if (!existingDialogAddr && cleanCustAddr) {
+        setPickupLoc(cleanCustAddr);
+        setPickupCoords(validCustCoords);
+        setDeliveryLoc(cleanCustAddr);
+        setDeliveryCoords(validCustCoords);
+        if (isWalkIn && effectiveDefaultBranchId) {
+          const idx = shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId);
+          if (idx >= 0) setSelectedStoreIndex(idx);
+        } else {
+          updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId || effectiveDefaultBranchId);
+        }
+      } else if (!validCustCoords && (c.branchId || effectiveDefaultBranchId)) {
+        if (isWalkIn && effectiveDefaultBranchId) {
+          const idx = shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId);
+          if (idx >= 0) setSelectedStoreIndex(idx);
+        } else {
+          updateClosestStoreAsync(null, undefined, c.branchId || effectiveDefaultBranchId);
+        }
+      }
+      setPickupRoom(custRoomVal);
+      setDeliveryRoom(custRoomVal);
+      setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+    } else {
+      setPickupLoc(cleanCustAddr);
+      setPickupRoom(custRoomVal);
+      setPickupCoords(validCustCoords);
+
+      setDeliveryLoc(cleanCustAddr);
+      setDeliveryRoom(custRoomVal);
+      setDeliveryCoords(validCustCoords);
+
+      setIsDeliveryDirty(false);
+      setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+      if (isWalkIn && effectiveDefaultBranchId) {
+        const idx = shopLocations.findIndex((s) => s.id === effectiveDefaultBranchId);
+        if (idx >= 0) setSelectedStoreIndex(idx);
+      } else {
+        updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId || effectiveDefaultBranchId);
+      }
+      setEditingFeeLock(null);
+    }
+
+    if (c.isVIP) {
+      setSelectedVIPLabel("VIP");
+    } else {
+      setSelectedVIPLabel("");
+    }
+    if (c.isMember) {
+      setSelectedMemberLabel("Member");
+      setSelectedMemberId(c.memberId || "");
+      setPaymentChannel("Deduct Member");
+    } else {
+      setSelectedMemberLabel("");
+      setSelectedMemberId(c.memberId || "");
+      setPaymentChannel((prev) => (prev === "Deduct Member" ? "" : prev));
+    }
+    const resolvedSavedPl =
+      !c.isMember && !c.isVIP && !c.isCorporate && c.priceListId === "PL-MP56NWKW"
+        ? "regular"
+        : c.priceListId || null;
+    setCustomerPriceListId(resolvedSavedPl);
+    handleServiceOrSpeedChange(
+      serviceType,
+      serviceSpeed,
+      serviceWeight,
+      resolvedSavedPl
+    );
+
+    setCustomerSearchQuery("");
+    setShowCustomerDropdown(false);
+
+    if (c.remark && c.remark.trim() !== "") {
+      handleAddAdminLog(`CRM Remark: ${c.remark}`, true);
+    }
+  };
 
   const isNonameBrandJob =
     ((activeJob as any)?.brand || (!editingJobId ? selectedProfileCustomer?.brand : null)) === "noname_laundry";
@@ -7964,11 +8249,29 @@ function AdminPageContent() {
             })()}
             
             <div className="flex items-center gap-2.5">
+              {/* Working Branch Pill for multi-branch non-Admin staff */}
+              {isMultiBranchNonAdmin && validWorkingBranchId && (() => {
+                const workingShop = shopLocations.find((s) => s.id === validWorkingBranchId);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setIsBranchSwitcherOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200/90 text-xs font-extrabold transition-colors cursor-pointer shrink-0"
+                    title="สาขาที่ประจำวันนี้ — คลิกเพื่อเปลี่ยนสาขา"
+                  >
+                    <Store size={13} className="text-indigo-600 shrink-0" />
+                    <span className="max-w-[140px] truncate">
+                      {getCleanBranchName(workingShop?.name || validWorkingBranchId)}
+                    </span>
+                    <ChevronDown size={12} className="text-indigo-500 shrink-0" />
+                  </button>
+                );
+              })()}
               {/* Personal 6-Digit Remote Support ID for every allowed company staff member */}
               {user && hasAccess("remote-desk") && (
                 <RemoteDeskHeaderWidget
                   userName={user.name || user.email}
-                  branchName={shopLocations.find((s) => s.id === user.branchId)?.name || null}
+                  branchName={shopLocations.find((s) => s.id === effectiveDefaultBranchId)?.name || null}
                 />
               )}
               {/* Real-time Connection & Save Status Indicator */}
@@ -8280,7 +8583,14 @@ function AdminPageContent() {
                         </div>
                         <Button 
                           type="button"
-                          onClick={() => setCustomerDialogOpen(true)}
+                          onClick={() => {
+                            setSelectedProfileCustomer(null);
+                            if (shouldUseWalkinCustomerPopup) {
+                              setWalkinCustomerPopupOpen(true);
+                            } else {
+                              setCustomerDialogOpen(true);
+                            }
+                          }}
                           className="h-8 px-2.5 sm:px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/90 shadow-2xs rounded-xl flex items-center gap-1.5 font-bold shrink-0 cursor-pointer"
                         >
                           <UserPlus size={13} />
@@ -9521,19 +9831,29 @@ function AdminPageContent() {
                             </Label>
 
                             <div className="flex items-center gap-1.5 flex-wrap">
+                              {(() => {
+                                const isPickupRestricted = !canCreatePickupOrder;
+                                const isWalkInForced = !editingJobId && !canCreatePickupOrder;
+                                return (
                               <div className="inline-flex items-center bg-slate-100/90 p-0.5 rounded-xl border border-slate-200/80 gap-0.5">
                                 <Label 
                                   className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-semibold transition-all ${
                                     isPickup ? "bg-white text-emerald-700 shadow-2xs font-bold" : "text-slate-500"
-                                  } ${isLogisticsLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-                                  title={isLogisticsLocked ? "งานนี้ชำระเงินแล้ว ไม่สามารถเปลี่ยนประเภทบริการรับ-ส่งได้ (กรุณากด Unlock Paid หากต้องการแก้ไข)" : undefined}
+                                  } ${isLogisticsLocked || isPickupRestricted ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                                  title={
+                                    isLogisticsLocked
+                                      ? "งานนี้ชำระเงินแล้ว ไม่สามารถเปลี่ยนประเภทบริการรับ-ส่งได้ (กรุณากด Unlock Paid หากต้องการแก้ไข)"
+                                      : isPickupRestricted
+                                      ? "เฉพาะ Admin / CSO เท่านั้นที่สามารถเปิดงานแบบ Pickup ได้ (หน้าร้านใช้ Walk-In + เลือก Delivery เพิ่มได้)"
+                                      : undefined
+                                  }
                                 >
                                   <input 
                                     type="checkbox" 
                                     checked={isPickup}
-                                    disabled={isLogisticsLocked}
+                                    disabled={isLogisticsLocked || isPickupRestricted}
                                     onChange={(e) => {
-                                      if (isLogisticsLocked) return;
+                                      if (isLogisticsLocked || isPickupRestricted) return;
                                       setIsPickup(e.target.checked);
                                       if (e.target.checked) setIsWalkIn(false);
                                       setEditingFeeLock(null);
@@ -9588,15 +9908,21 @@ function AdminPageContent() {
                                 <Label 
                                   className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-semibold transition-all ${
                                     isWalkIn ? "bg-amber-50 text-amber-800 shadow-2xs font-bold" : "text-slate-500"
-                                  } ${isLogisticsLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-                                  title={isLogisticsLocked ? "งานนี้ชำระเงินแล้ว ไม่สามารถเปลี่ยนประเภทบริการรับ-ส่งได้ (กรุณากด Unlock Paid หากต้องการแก้ไข)" : undefined}
+                                  } ${isLogisticsLocked || isWalkInForced ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                                  title={
+                                    isLogisticsLocked
+                                      ? "งานนี้ชำระเงินแล้ว ไม่สามารถเปลี่ยนประเภทบริการรับ-ส่งได้ (กรุณากด Unlock Paid หากต้องการแก้ไข)"
+                                      : isWalkInForced
+                                      ? "บังคับเป็น Walk-In สำหรับผู้จัดการหน้าร้าน (สามารถติ๊ก Delivery เพิ่มได้)"
+                                      : undefined
+                                  }
                                 >
                                   <input 
                                     type="checkbox" 
                                     checked={isWalkIn}
-                                    disabled={isLogisticsLocked}
+                                    disabled={isLogisticsLocked || isWalkInForced}
                                     onChange={(e) => {
-                                      if (isLogisticsLocked) return;
+                                      if (isLogisticsLocked || isWalkInForced) return;
                                       setIsWalkIn(e.target.checked);
                                       if (e.target.checked) {
                                         setIsPickup(false);
@@ -9608,6 +9934,8 @@ function AdminPageContent() {
                                   <span>Walk-In</span>
                                 </Label>
                               </div>
+                                );
+                              })()}
 
                               {isLogisticsLocked && (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-1 rounded-lg shadow-2xs" title="งานนี้ชำระเงินแล้ว ค่าบริการและการรับ-ส่งถูกล็อค">
@@ -9620,16 +9948,32 @@ function AdminPageContent() {
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             <div className="space-y-1">
-                              <span className="text-[9.5px] font-bold text-slate-500 uppercase tracking-wider block">
-                                {currentLanguage === "en" ? "Nearest Branch (Fee Calc)" : "สาขาใกล้สุด (คิดค่าส่ง)"}
-                              </span>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[9.5px] font-bold text-slate-500 uppercase tracking-wider block">
+                                  {currentLanguage === "en" ? "Nearest Branch (Fee Calc)" : "สาขาใกล้สุด (คิดค่าส่ง)"}
+                                </span>
+                                {lockedCreateJobBranchId && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[9px] font-bold shrink-0"
+                                    title="ล็อคตามสาขาที่ประจำวันนี้ (เปลี่ยนได้ที่ปุ่มสาขาด้านบน)"
+                                  >
+                                    <LockIcon size={9} />
+                                    <span>Fixed</span>
+                                  </span>
+                                )}
+                              </div>
                               <select 
                                 id="store-select"
-                                disabled={isPaidJob}
+                                disabled={isPaidJob || Boolean(lockedCreateJobBranchId)}
+                                title={
+                                  lockedCreateJobBranchId
+                                    ? "ล็อคตามสาขาที่ประจำวันนี้ (เปลี่ยนได้ที่ปุ่มสาขาด้านบน)"
+                                    : undefined
+                                }
                                 className="flex h-9 w-full rounded-xl border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
                                 value={selectedStoreIndex}
                                 onChange={(e) => {
-                                  if (isPaidJob) return;
+                                  if (isPaidJob || lockedCreateJobBranchId) return;
                                   const nextIdx = Number(e.target.value);
                                   const prevOriginId = shopLocations[selectedStoreIndex]?.id || "";
                                   setSelectedStoreIndex(nextIdx);
@@ -11673,7 +12017,7 @@ function AdminPageContent() {
                                 <span className="text-[10px] font-bold text-amber-300">
                                   {isExpressPriceIncludedForDialog()
                                     ? `⚡ ${serviceSpeed === "express_100" ? "Same-Day" : "Next-Day"} (รวมในราคาสินค้า NoName แล้ว +฿0)`
-                                    : `+฿${(serviceSpeed === 'express_50' ? Math.ceil(currentLaundryPrice * 0.5) : currentLaundryPrice).toFixed(0)} (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
+                                    : `+฿${safeCeil(currentExpressEligiblePrice * (serviceSpeed === 'express_50' ? 0.5 : 1)).toFixed(0)} (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
                                 </span>
                               )}
                             </div>
@@ -14190,104 +14534,29 @@ function AdminPageContent() {
               setTopUpCustomer(c);
               setShowTopUpDialog(true);
             }}
-            onSaved={(c) => {
-              setServiceWeight(2);
-              setOtherClothingName("");
-              setOtherClothingPrice(0);
-              setClothingItems({
-                polo: { selected: false, quantity: 1 },
-                tshirt: { selected: false, quantity: 1 },
-                pants: { selected: false, quantity: 1 },
-                dress: { selected: false, quantity: 1 },
-                bedsheet: { selected: false, quantity: 1 },
-                other: { selected: false, quantity: 1 },
-              });
-              const resolvedSavedPhones = resolveCustomerPhones({ customer: c });
-              setCustomerName(c.name);
-              setCustomerPhone(resolvedSavedPhones.primaryPhone || c.phone);
-              setSelectedProfileCustomer(c);
-              setAppliedPromo(null);
-              setPromoCodeInput("");
-              setPromoError(null);
-              
-              const cleanCustAddr = c.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-" ? stripRoomSuffix(c.defaultAddress) : "";
-              const validCustCoords = isRealCustomerCoords(c.defaultCoords, c.defaultAddress) ? c.defaultCoords : null;
-              const custRoomVal = (c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim();
-              const existingDialogAddr = stripRoomSuffix(pickupLoc || deliveryLoc || "").trim().toLowerCase();
-              const cleanIncomingAddr = cleanCustAddr.trim().toLowerCase();
-              const existingDialogCoords = pickupCoords || deliveryCoords;
-              const isSameCoords = Boolean(
-                existingDialogCoords &&
-                validCustCoords &&
-                Math.abs(existingDialogCoords.lat - validCustCoords.lat) < 0.0008 &&
-                Math.abs(existingDialogCoords.lng - validCustCoords.lng) < 0.0008
-              );
-              const isSameAddrText = Boolean(
-                existingDialogAddr &&
-                cleanIncomingAddr &&
-                (existingDialogAddr === cleanIncomingAddr ||
-                  existingDialogAddr.includes(cleanIncomingAddr) ||
-                  cleanIncomingAddr.includes(existingDialogAddr))
-              );
-              const isVipTierChanged = Boolean(c.isVIP) !== Boolean(selectedVIPLabel);
-              const shouldKeepLockedRoute = Boolean(
-                editingFeeLock !== null &&
-                !isVipTierChanged &&
-                (!cleanIncomingAddr || !existingDialogAddr || isSameAddrText || isSameCoords)
-              );
-
-              if (shouldKeepLockedRoute) {
-                if (!existingDialogAddr && cleanCustAddr) {
-                  setPickupLoc(cleanCustAddr);
-                  setPickupCoords(validCustCoords);
-                  setDeliveryLoc(cleanCustAddr);
-                  setDeliveryCoords(validCustCoords);
-                  updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
-                } else if (!validCustCoords && c.branchId) {
-                  updateClosestStoreAsync(null, undefined, c.branchId);
-                }
-                setPickupRoom(custRoomVal);
-                setDeliveryRoom(custRoomVal);
-                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
-              } else {
-                setPickupLoc(cleanCustAddr);
-                setPickupRoom(custRoomVal);
-                setPickupCoords(validCustCoords);
-                
-                setDeliveryLoc(cleanCustAddr);
-                setDeliveryRoom(custRoomVal);
-                setDeliveryCoords(validCustCoords);
-                
-                setIsDeliveryDirty(false);
-                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
-                updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
-                setEditingFeeLock(null);
-              }
-              
-              if (c.isVIP) {
-                setSelectedVIPLabel("VIP");
-              } else {
-                setSelectedVIPLabel("");
-              }
-              if (c.isMember) {
-                setSelectedMemberLabel("Member");
-                setSelectedMemberId(c.memberId || "");
-                setPaymentChannel("Deduct Member");
-              } else {
-                setSelectedMemberLabel("");
-                setSelectedMemberId(c.memberId || "");
-                setPaymentChannel(prev => prev === "Deduct Member" ? "" : prev);
-              }
-              const resolvedSavedPl = (!c.isMember && !c.isVIP && !c.isCorporate && c.priceListId === "PL-MP56NWKW") ? "regular" : (c.priceListId || null);
-              setCustomerPriceListId(resolvedSavedPl);
-              handleServiceOrSpeedChange(serviceType, serviceSpeed, serviceWeight, resolvedSavedPl);
-              
-              setCustomerSearchQuery("");
-              setShowCustomerDropdown(false);
-              
-              if (c.remark && c.remark.trim() !== "") {
-                handleAddAdminLog(`CRM Remark: ${c.remark}`, true);
-              }
+            onSaved={applySavedCustomerToJobDialog}
+            onSwitchToWalkinView={
+              !selectedProfileCustomer
+                ? () => {
+                    setCustomerDialogOpen(false);
+                    setWalkinCustomerPopupOpen(true);
+                  }
+                : undefined
+            }
+          />
+        )}
+        {walkinCustomerPopupOpen && (
+          <WalkinCustomerPopup
+            open={walkinCustomerPopupOpen}
+            onOpenChange={setWalkinCustomerPopupOpen}
+            branchId={activeCreateJobBranchId}
+            branchName={shopLocations[selectedStoreIndex]?.name || null}
+            initialRoomNo={dialogOpen && !selectedProfileCustomer ? (pickupRoom || deliveryRoom) : undefined}
+            onSelectCustomer={applySavedCustomerToJobDialog}
+            onOpenFullCrmForm={() => {
+              setSelectedProfileCustomer(null);
+              setWalkinCustomerPopupOpen(false);
+              setCustomerDialogOpen(true);
             }}
           />
         )}
@@ -14502,7 +14771,7 @@ function AdminPageContent() {
                       0
                     );
                     const expressRateVal = resolveDialogExpressRate(serviceSpeed, dialogCart, currentEditingJob);
-                    const surchargeVal = expressRateVal > 0 ? safeCeil(subtotalVal * expressRateVal) : 0;
+                    const surchargeVal = expressRateVal > 0 ? safeCeil(computeExpressEligibleSubtotal(dialogCart) * expressRateVal) : 0;
                     const manualDiscountVal = showDialogDiscount
                       ? (subtotalVal + surchargeVal) * (dialogDiscountPercent / 100)
                       : 0;
@@ -14992,6 +15261,32 @@ function AdminPageContent() {
         job={editingJobId ? jobs.find((j) => j.id === editingJobId) || null : null}
         actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
         onSubStatusChange={setEditingSubStatus}
+      />
+
+      {/* Mandatory Daily Working Branch Picker (multi-branch non-Admin users) */}
+      <DailyBranchPickerModal
+        open={needsDailyBranchSelection || isBranchSwitcherOpen}
+        mandatory={needsDailyBranchSelection}
+        branches={assignedBranchesForUser}
+        currentBranchId={validWorkingBranchId}
+        userName={user?.name || user?.email}
+        onSelectBranch={(branchId) => {
+          setWorkingBranchId(branchId);
+          const idx = shopLocations.findIndex((s) => s.id === branchId);
+          if (idx >= 0 && !dialogOpen) {
+            setSelectedStoreIndex(idx);
+          }
+          setIsBranchSwitcherOpen(false);
+          const chosen = shopLocations.find((s) => s.id === branchId);
+          toast.success(
+            `ประจำสาขา ${getCleanBranchName(chosen?.name || branchId)} สำหรับวันนี้แล้ว`
+          );
+        }}
+        onClose={() => setIsBranchSwitcherOpen(false)}
+        onLogout={() => {
+          setIsBranchSwitcherOpen(false);
+          handleLogout();
+        }}
       />
 
       {/* Silent Background Auto-Recurring Orders Worker */}

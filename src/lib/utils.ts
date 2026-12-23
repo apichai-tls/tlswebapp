@@ -1691,3 +1691,66 @@ export function isExpressIncludedInItemPrice(input?: {
     return /^NNL-.*-(NEXT|SAME)$/i.test(sid);
   });
 }
+
+const EXPRESS_EXCLUDED_SERVICE_IDS = new Set([
+  "OTH-HAN-003", // HANGERS
+  "OTH-LBA-004", // LAUNDRY BAG
+]);
+
+/**
+ * Returns true for non-processing add-on items that must NOT be multiplied
+ * by Express surcharges (+50% / +100% / custom Express %): HANGERS and LAUNDRY BAG.
+ * Explicitly does NOT match laundry services such as WASH/IRON/HANGER (KIL-WIH-003).
+ */
+export function isExpressExcludedItem(item?: {
+  id?: string | null;
+  serviceId?: string | null;
+  name?: string | null;
+  nameEn?: string | null;
+} | null): boolean {
+  if (!item) return false;
+
+  const idUpper = String(item.serviceId || item.id || "").trim().toUpperCase();
+  if (idUpper && EXPRESS_EXCLUDED_SERVICE_IDS.has(idUpper)) {
+    return true;
+  }
+
+  const names = [item.name, item.nameEn];
+  for (const rawName of names) {
+    const n = String(rawName || "").trim().toUpperCase();
+    if (!n) continue;
+    if (/^HANGERS?(\s*\(.*\))?$/.test(n) || /^LAUNDRY\s+BAGS?(\s*\(.*\))?$/.test(n)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Computes the item subtotal eligible for Express surcharge calculation,
+ * excluding delivery fee line items and Express-exempt add-ons (HANGERS, LAUNDRY BAG).
+ */
+export function computeExpressEligibleSubtotal(
+  items?: Array<{
+    id?: string | null;
+    serviceId?: string | null;
+    name?: string | null;
+    nameEn?: string | null;
+    price?: number | null;
+    quantity?: number | null;
+  } | null> | null
+): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  return items.reduce((sum, item) => {
+    if (!item) return sum;
+    const rawId = String(item.serviceId || item.id || "").trim().toLowerCase();
+    if (rawId === "delivery-pickup-service-item" || rawId === "delivery-only-service-item") {
+      return sum;
+    }
+    if (isExpressExcludedItem(item)) {
+      return sum;
+    }
+    return sum + safeCeil((Number(item.price) || 0) * (Number(item.quantity) || 0));
+  }, 0);
+}

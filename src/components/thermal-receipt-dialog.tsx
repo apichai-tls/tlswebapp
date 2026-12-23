@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { type Job, customerStore, shopStore, serviceStore, type ServiceItem } from "@/lib/store";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice, resolveFirstProformaIssuedAt } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice, computeExpressEligibleSubtotal, resolveFirstProformaIssuedAt } from "@/lib/utils";
 
 export interface ReceiptItem {
   name: string;
@@ -202,7 +202,7 @@ export function formatJobToReceiptData(job: Job): ReceiptData {
     items: jobItems,
     adminNotesJson: rawJob.adminNotesJson,
   });
-  const jobSurcharge = !expressIncluded && expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
+  const jobSurcharge = !expressIncluded && expressPercent > 0 ? safeCeil(computeExpressEligibleSubtotal(jobItems) * (expressPercent / 100)) : 0;
 
 
   const vatMatch = job.remark?.match(/VAT:\s*(\w+)\s*\((\d+(?:\.\d+)?)\%\)/i);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore, useMemo, useEffect } from "react";
+import { useState, useSyncExternalStore, useMemo, useEffect, useRef } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
@@ -23,9 +23,12 @@ import {
   Route,
   Info,
   X,
+  Lock,
 } from "lucide-react";
 import { poiStore, shopStore, getClosestShopId, type LatLng } from "@/lib/store";
 import { getClosestShopByRoute } from "@/lib/map-api";
+import { useAuth } from "@/providers/auth-provider";
+import { getUserAssignedBranchIds } from "@/components/branch-filter-dropdown";
 import { Button } from "@/components/ui/button";
 import { LocationInput } from "@/components/location-input";
 import { toast } from "sonner";
@@ -70,6 +73,24 @@ export default function AdminFeeCalculator({
 }: AdminFeeCalculatorProps = {}) {
   const pois = useSyncExternalStore(poiStore.subscribe, poiStore.getSnapshot, poiStore.getSnapshot);
   const shops = useSyncExternalStore(shopStore.subscribe, shopStore.getSnapshot, shopStore.getSnapshot);
+  const { user, workingBranchId } = useAuth();
+  const isManagerRole = (user?.role || "").toLowerCase() === "manager";
+
+  const lockedManagerBranchId = useMemo(() => {
+    if (!isManagerRole || !user || shops.length === 0) return null;
+    const assignedIds = getUserAssignedBranchIds(user, shops);
+    if (
+      workingBranchId &&
+      assignedIds.includes(workingBranchId) &&
+      shops.some((s) => s.id === workingBranchId)
+    ) {
+      return workingBranchId;
+    }
+    if (user.branchId && shops.some((s) => s.id === user.branchId)) {
+      return user.branchId;
+    }
+    return assignedIds[0] || shops[0]?.id || null;
+  }, [isManagerRole, user, shops, workingBranchId]);
 
   const [pickupSearchQuery, setPickupSearchQuery] = useState("");
   const [deliverySearchQuery, setDeliverySearchQuery] = useState("");
@@ -85,6 +106,7 @@ export default function AdminFeeCalculator({
 
   const [isPickup, setIsPickup] = useState(true);
   const [isDelivery, setIsDelivery] = useState(true);
+  const hasAppliedManagerDefaultRef = useRef(false);
   const [isVip, setIsVip] = useState(false);
   const [poiQuickFilter, setPoiQuickFilter] = useState("");
   const [copiedQuote, setCopiedQuote] = useState(false);
@@ -94,11 +116,29 @@ export default function AdminFeeCalculator({
     setMounted(true);
   }, []);
 
+  useEffect(() => {
+    if (isManagerRole && !hasAppliedManagerDefaultRef.current) {
+      hasAppliedManagerDefaultRef.current = true;
+      setIsPickup(false);
+      setIsDelivery(true);
+    }
+  }, [isManagerRole]);
+
+  useEffect(() => {
+    if (lockedManagerBranchId) {
+      setSelectedShopId(lockedManagerBranchId);
+      setIsAutoSelectShop(false);
+    }
+  }, [lockedManagerBranchId]);
+
   // Set default shop if none selected
   const activeShop = useMemo(() => {
+    if (lockedManagerBranchId) {
+      return shops.find((s) => s.id === lockedManagerBranchId) || shops[0];
+    }
     if (selectedShopId) return shops.find((s) => s.id === selectedShopId) || shops[0];
     return shops[0];
-  }, [shops, selectedShopId]);
+  }, [shops, selectedShopId, lockedManagerBranchId]);
 
   const getGoogleMapsUrl = (loc: { name: string; address: string; coords: LatLng; placeId?: string }) => {
     if (loc.address?.startsWith("http")) return loc.address;
@@ -160,7 +200,7 @@ export default function AdminFeeCalculator({
       coords: newCoords,
       placeId: loc.placeId,
     };
-    if (isAutoSelectShop && shops.length > 0) {
+    if (!lockedManagerBranchId && isAutoSelectShop && shops.length > 0) {
       const immediateClosestId = getClosestShopId(newCoords, shops);
       if (immediateClosestId) {
         setSelectedShopId(immediateClosestId);
@@ -171,7 +211,7 @@ export default function AdminFeeCalculator({
       setDeliverySearchQuery(loc.name);
       setDeliveryLoc(nextLoc);
     }
-    if (isAutoSelectShop) {
+    if (!lockedManagerBranchId && isAutoSelectShop) {
       setIsCalculatingShop(true);
       try {
         const closestShopId = await getClosestShopByRoute(newCoords, shops, loc.address || loc.name);
@@ -393,42 +433,59 @@ export default function AdminFeeCalculator({
                   )}
                 </label>
 
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const next = !isAutoSelectShop;
-                    setIsAutoSelectShop(next);
-                    if (next && pickupLoc) {
-                      setIsCalculatingShop(true);
-                      try {
-                        const closestShopId = await getClosestShopByRoute(pickupLoc.coords, shops, pickupLoc.address);
-                        if (closestShopId) setSelectedShopId(closestShopId);
-                      } finally {
-                        setIsCalculatingShop(false);
-                      }
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-bold border transition-all cursor-pointer ${
-                    isAutoSelectShop
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200 shadow-2xs"
-                      : "bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100"
-                  }`}
-                  title="Automatically select the closest laundry branch based on real driving distance"
-                >
-                  <Sparkles size={11} className={isAutoSelectShop ? "text-emerald-600" : "text-slate-400"} />
-                  <span>Auto Nearest</span>
+                {lockedManagerBranchId ? (
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      isAutoSelectShop ? "bg-emerald-500" : "bg-slate-300"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-bold border bg-indigo-50 text-indigo-700 border-indigo-200 shadow-2xs"
+                    title="ล็อคตามสาขาที่ประจำวันนี้ (เปลี่ยนได้ที่ปุ่มสาขาด้านบน)"
+                  >
+                    <Lock size={11} className="text-indigo-600" />
+                    <span>Fixed Branch</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !isAutoSelectShop;
+                      setIsAutoSelectShop(next);
+                      if (next && pickupLoc) {
+                        setIsCalculatingShop(true);
+                        try {
+                          const closestShopId = await getClosestShopByRoute(pickupLoc.coords, shops, pickupLoc.address);
+                          if (closestShopId) setSelectedShopId(closestShopId);
+                        } finally {
+                          setIsCalculatingShop(false);
+                        }
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-bold border transition-all cursor-pointer ${
+                      isAutoSelectShop
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200 shadow-2xs"
+                        : "bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100"
                     }`}
-                  />
-                </button>
+                    title="Automatically select the closest laundry branch based on real driving distance"
+                  >
+                    <Sparkles size={11} className={isAutoSelectShop ? "text-emerald-600" : "text-slate-400"} />
+                    <span>Auto Nearest</span>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isAutoSelectShop ? "bg-emerald-500" : "bg-slate-300"
+                      }`}
+                    />
+                  </button>
+                )}
               </div>
 
               <select
-                className="w-full bg-slate-50/90 hover:bg-slate-100/70 border border-slate-200/90 text-slate-900 text-xs font-bold rounded-xl focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 block px-3 py-2.5 transition-colors cursor-pointer"
+                disabled={Boolean(lockedManagerBranchId)}
+                title={
+                  lockedManagerBranchId
+                    ? "ล็อคตามสาขาที่ประจำวันนี้ (เปลี่ยนได้ที่ปุ่มสาขาด้านบน)"
+                    : undefined
+                }
+                className="w-full bg-slate-50/90 hover:bg-slate-100/70 border border-slate-200/90 text-slate-900 text-xs font-bold rounded-xl focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 block px-3 py-2.5 transition-colors cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
                 value={activeShop?.id || selectedShopId}
                 onChange={(e) => {
+                  if (lockedManagerBranchId) return;
                   setSelectedShopId(e.target.value);
                   setIsAutoSelectShop(false);
                 }}
@@ -797,11 +854,15 @@ export default function AdminFeeCalculator({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Origin Branch</span>
-                  {isAutoSelectShop && (
+                  {lockedManagerBranchId ? (
+                    <span className="text-[9px] font-extrabold px-1.5 py-0 rounded bg-indigo-100 text-indigo-800">
+                      FIXED
+                    </span>
+                  ) : isAutoSelectShop ? (
                     <span className="text-[9px] font-extrabold px-1.5 py-0 rounded bg-emerald-100 text-emerald-800">
                       AUTO
                     </span>
-                  )}
+                  ) : null}
                 </div>
                 <div className="text-xs font-black text-slate-900 truncate mt-0.5" title={activeShop?.name}>
                   {activeShop?.name || "Select Branch"}
@@ -926,7 +987,7 @@ export default function AdminFeeCalculator({
                     if (!isDeliveryDirty) setDeliveryLoc(newLoc);
                     return newLoc;
                   });
-                  if (isAutoSelectShop) {
+                  if (!lockedManagerBranchId && isAutoSelectShop) {
                     setIsCalculatingShop(true);
                     try {
                       const closestShopId = await getClosestShopByRoute(coords, shops);

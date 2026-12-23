@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore, useMemo } from "react";
-import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock, Monitor } from "lucide-react";
+import { Save, Copy, Edit3, Trash2, Settings2, Store, MapPin, Plus, Key, Coins, QrCode, Printer, CreditCard, RotateCcw, Building, Search, Tag, Sparkles, Banknote, CheckCircle2, AlertCircle, Usb, RefreshCw, Ticket, Clock, ShieldCheck, Eye, EyeOff, SlidersHorizontal, Compass, Percent, Shield, ArrowRight, Check, X, Layers, Cpu, CreditCard as CardIcon, Send, ExternalLink, Lock, Monitor, UserPlus } from "lucide-react";
+import { WalkinCustomerPopup } from "@/components/walkin-customer-popup";
 import { priceListStore, shopStore, settingsStore, type ShopLocation } from "@/lib/store";
 import { 
   type PaymentChannelItem, 
@@ -98,6 +99,8 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
   const [sessionTimeoutInput, setSessionTimeoutInput] = useState("20");
   const [enableCustomerPortal, setEnableCustomerPortal] = useState(false);
   const [enableItemCountQc, setEnableItemCountQc] = useState(true);
+  const [walkinPopupBranchIds, setWalkinPopupBranchIds] = useState<string[]>([]);
+  const [previewWalkinPopupOpen, setPreviewWalkinPopupOpen] = useState(false);
   const [enableWise, setEnableWise] = useState(true);
   const [wiseTag, setWiseTag] = useState("");
   const [wiseEmail, setWiseEmail] = useState("");
@@ -290,6 +293,30 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
     }
   };
 
+  const handleToggleWalkinPopupBranch = async (branchId: string) => {
+    const prevIds = walkinPopupBranchIds;
+    const isEnabled = prevIds.includes(branchId);
+    const nextIds = isEnabled
+      ? prevIds.filter((id) => id !== branchId)
+      : [...prevIds, branchId];
+    setWalkinPopupBranchIds(nextIds);
+    try {
+      await settingsStore.updateSetting(
+        "walkinCustomerPopupBranchIds",
+        JSON.stringify(nextIds)
+      );
+      const branchName = shopLocations.find((s) => s.id === branchId)?.name || branchId;
+      toast.success(
+        isEnabled
+          ? `Disabled Walk-in Customer Popup for ${branchName}`
+          : `Enabled Walk-in Customer Popup for ${branchName} (Manager Create Job)`
+      );
+    } catch (err) {
+      setWalkinPopupBranchIds(prevIds);
+      toast.error("Failed to save setting: " + (err instanceof Error ? err.message : "Unknown error"));
+    }
+  };
+
   const handleSaveSessionTimeout = async (valStr?: string) => {
     const raw = (valStr !== undefined ? valStr : sessionTimeoutInput).trim();
     const num = Number(raw);
@@ -436,6 +463,16 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
       setSessionTimeoutInput(systemSettings.sessionTimeoutMinutes ?? "20");
       setEnableCustomerPortal(systemSettings.enableCustomerPortal === "true");
       setEnableItemCountQc(systemSettings.enableItemCountQc !== "false");
+      try {
+        const parsedWalkin = systemSettings.walkinCustomerPopupBranchIds
+          ? JSON.parse(systemSettings.walkinCustomerPopupBranchIds)
+          : [];
+        setWalkinPopupBranchIds(
+          Array.isArray(parsedWalkin) ? parsedWalkin.map((id) => String(id)) : []
+        );
+      } catch {
+        setWalkinPopupBranchIds([]);
+      }
       setEnableWise(systemSettings.enableWise !== "false");
       setWiseTag(systemSettings.wiseTag || "");
       setWiseEmail(systemSettings.wiseEmail || "");
@@ -1232,7 +1269,7 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
       {/* SECTION 2: BRANCH LOCATIONS                                               */}
       {/* ========================================================================= */}
       {(activeSettingsTab === "all" || activeSettingsTab === "branches") && (
-        (!settingsSearch || "branch hub location shop store address".includes(settingsSearch.toLowerCase())) && (
+        (!settingsSearch || "branch hub location shop store address walkin walk-in popup customer".includes(settingsSearch.toLowerCase())) && (
           <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-7 shadow-xs space-y-5 animate-in fade-in duration-300">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
               <div className="flex items-center gap-3">
@@ -1240,7 +1277,7 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                   <Store size={20} />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight">Branch Locations</h3>
                     <span className="px-2 py-0.5 text-[11px] font-bold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                       {shopLocations.length} Hubs
@@ -1250,20 +1287,32 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                 </div>
               </div>
 
-              <Button 
-                onClick={handleAddShop} 
-                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-9.5 px-4 rounded-xl shadow-xs shadow-emerald-600/25 hover:shadow-md cursor-pointer transition-all gap-1.5 self-start sm:self-auto"
-              >
-                <Plus size={15} />
-                <span>Add Branch</span>
-              </Button>
+              <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setPreviewWalkinPopupOpen(true)}
+                  className="text-xs font-bold h-9.5 px-3.5 rounded-xl border-slate-300 gap-1.5 cursor-pointer"
+                >
+                  <Eye size={14} />
+                  <span>Preview Walk-in Popup</span>
+                </Button>
+                <Button 
+                  onClick={handleAddShop} 
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-9.5 px-4 rounded-xl shadow-xs shadow-emerald-600/25 hover:shadow-md cursor-pointer transition-all gap-1.5"
+                >
+                  <Plus size={15} />
+                  <span>Add Branch</span>
+                </Button>
+              </div>
             </div>
             
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {shopLocations
-                .filter(s => !settingsSearch || s.name.toLowerCase().includes(settingsSearch.toLowerCase()) || s.address.toLowerCase().includes(settingsSearch.toLowerCase()))
+                .filter(s => !settingsSearch || s.name.toLowerCase().includes(settingsSearch.toLowerCase()) || s.address.toLowerCase().includes(settingsSearch.toLowerCase()) || "walkin walk-in popup customer".includes(settingsSearch.toLowerCase()))
                 .map((shop, idx) => {
                   const isMainHub = (shop.name || "").toLowerCase().includes("15 sukhumvit") || (shop.name || "").toLowerCase().includes("sukhumvit 15") || idx === 0;
+                  const isWalkinPopupEnabled = walkinPopupBranchIds.includes(shop.id);
 
                   return (
                     <div 
@@ -1333,6 +1382,47 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                           <MapPin size={14} className="shrink-0 text-emerald-600 mt-0.5" />
                           <span className="line-clamp-2">{shop.address}</span>
                         </div>
+
+                        {/* Walk-in Customer Self-Entry Popup Toggle */}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleWalkinPopupBranch(shop.id)}
+                          className={`mt-3 w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            isWalkinPopupEnabled
+                              ? "bg-emerald-50/80 border-emerald-300 shadow-2xs"
+                              : "bg-white border-slate-200/80 hover:border-slate-300 hover:bg-slate-50"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <UserPlus
+                              size={14}
+                              className={isWalkinPopupEnabled ? "text-emerald-600 shrink-0" : "text-slate-400 shrink-0"}
+                            />
+                            <div className="min-w-0">
+                              <span className="text-xs font-extrabold text-slate-800 block truncate">
+                                Walk-in Customer Popup
+                              </span>
+                              <span
+                                className={`text-[10.5px] font-bold block truncate ${
+                                  isWalkinPopupEnabled ? "text-emerald-700" : "text-slate-500"
+                                }`}
+                              >
+                                {isWalkinPopupEnabled ? "ON — Manager Create Job" : "OFF — Standard CRM Form"}
+                              </span>
+                            </div>
+                          </div>
+                          <div
+                            className={`w-11 h-6 rounded-full transition-colors relative shrink-0 ${
+                              isWalkinPopupEnabled ? "bg-emerald-600" : "bg-slate-300"
+                            }`}
+                          >
+                            <div
+                              className={`w-5 h-5 rounded-full bg-white shadow-sm absolute top-0.5 transition-transform ${
+                                isWalkinPopupEnabled ? "translate-x-5.5" : "translate-x-0.5"
+                              }`}
+                            />
+                          </div>
+                        </button>
                       </div>
 
                       <div className="pt-3 mt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400 font-semibold">
@@ -1352,6 +1442,14 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
                   );
                 })}
             </div>
+
+            <WalkinCustomerPopup
+              open={previewWalkinPopupOpen}
+              onOpenChange={setPreviewWalkinPopupOpen}
+              branchName="Preview Branch"
+              previewOnly={true}
+              onSelectCustomer={() => {}}
+            />
           </div>
         )
       )}
@@ -2573,7 +2671,7 @@ export function AdminSettings({ onOpenPriceLists }: { onOpenPriceLists?: () => v
       {/* SECTION 5: SYSTEM, INTEGRATIONS & SECURITY                                */}
       {/* ========================================================================= */}
       {(activeSettingsTab === "all" || activeSettingsTab === "system") && (
-        (!settingsSearch || "system api google maps rider commission rate timeout session security deploy customer portal app member item count qc checker washing ironing department checklist".includes(settingsSearch.toLowerCase())) && (
+        (!settingsSearch || "system api google maps rider commission rate timeout session security deploy customer portal app member item count qc checker washing ironing department checklist walkin customer popup manager self entry check in".includes(settingsSearch.toLowerCase())) && (
           <div className="space-y-6 animate-in fade-in duration-300">
             {/* Laundry Item Count & Department QC System Switch Card */}
             <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-7 shadow-xs space-y-5">

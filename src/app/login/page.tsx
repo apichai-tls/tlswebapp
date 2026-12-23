@@ -25,6 +25,7 @@ import {
   ExternalLink,
   CheckCircle2,
   Copy,
+  Store,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -186,6 +187,11 @@ function LoginForm() {
   );
 
   useEffect(() => {
+    if (logoutReason === "daily_reset") {
+      setEmail("");
+      setPassword("");
+      return;
+    }
     try {
       const savedEmail = localStorage.getItem("rememberedEmail");
       const savedEncPwd = localStorage.getItem(REMEMBER_CRED_KEY);
@@ -210,7 +216,7 @@ function LoginForm() {
         localStorage.removeItem("rememberedPassword");
       }
     } catch {}
-  }, []);
+  }, [logoutReason]);
 
   // Automatically redirect if user already has an active remembered session
   useEffect(() => {
@@ -867,6 +873,21 @@ function LoginForm() {
             <p className="font-bold text-indigo-950">System Updated</p>
             <p className="text-indigo-800">A new version is available. Please sign in again to continue.</p>
             <p className="text-[11px] text-indigo-700/80">ระบบอัปเดตเวอร์ชันใหม่ กรุณาเข้าสู่ระบบอีกครั้ง</p>
+          </div>
+        </div>
+      )}
+
+      {logoutReason === "daily_reset" && (
+        <div className="flex items-start gap-3 p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-medium">
+          <Store size={18} className="text-indigo-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-bold text-indigo-950">New Workday — Please Sign In (เริ่มวันใหม่)</p>
+            <p className="text-indigo-800">
+              BKK branch managers require a fresh sign-in every morning to confirm staff identity and today&apos;s working branch.
+            </p>
+            <p className="text-[11px] text-indigo-700/80">
+              ผู้จัดการ (Manager) ที่ดูแลสาขา BKK ต้องเข้าสู่ระบบใหม่ทุกเช้า เพื่อยืนยันตัวตนและเลือกสาขาที่ประจำวันนี้
+            </p>
           </div>
         </div>
       )}

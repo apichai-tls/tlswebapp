@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo, useSyncExternalStore } from "react";
+import { Suspense, useState, useEffect, useRef, useMemo, useSyncExternalStore } from "react";
 import { FitScreenToggle } from "@/components/fit-screen-toggle";
 import { ProtectedRoute } from "@/components/protected-route";
 import { Logo } from "@/components/logo";
 import { useJobs } from "@/lib/use-jobs";
-import { jobStore, shopStore, type Job } from "@/lib/store";
+import { jobStore, shopStore, settingsStore, type Job } from "@/lib/store";
 import { useAuth } from "@/providers/auth-provider";
 import { getUserAssignedBranchIds } from "@/components/branch-filter-dropdown";
 import { formatJobDisplayId, getJobPackingCounts } from "@/lib/utils";
@@ -56,6 +56,11 @@ import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 import { NotificationBell } from "@/components/notification-bell";
 import { MobilePettyCash } from "@/components/mobile-petty-cash";
+import { ItemCheckDepartmentStation } from "@/app/item-check/page";
+import {
+  parseJobChecklist,
+  resolveEffectiveChecklistStage,
+} from "@/components/admin-laundry-checklist";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -787,19 +792,38 @@ export default function BillingPage() {
   const { user, logout } = useAuth();
   const jobs = useJobs();
   const shopLocations = useSyncExternalStore(shopStore.subscribe, shopStore.getSnapshot, shopStore.getSnapshot);
+  const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
+  const isItemCountEnabled = systemSettings.enableItemCountQc !== "false";
   const [search, setSearch] = useState("");
   const [stageFilter, setStageFilter] = useState<StageFilter>("all");
   const [selectedBranch, setSelectedBranch] = useState<string>("all");
   const [sortOrder, setSortOrder] = useState<"newest" | "oldest">("newest");
   const [visibleLimit, setVisibleLimit] = useState<number>(48);
   const [isSyncingManual, setIsSyncingManual] = useState(false);
-  const [activeAppTab, setActiveAppTab] = useState<"billing" | "petty-cash">("billing");
+  const [activeAppTab, setActiveAppTab] = useState<"billing" | "item-check" | "petty-cash">("billing");
   const [pettyCashRejectedCount, setPettyCashRejectedCount] = useState(0);
-  const activeAppTabRef = useRef<"billing" | "petty-cash">("billing");
+  const activeAppTabRef = useRef<"billing" | "item-check" | "petty-cash">("billing");
+  const itemCheckFlushRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     activeAppTabRef.current = activeAppTab;
   }, [activeAppTab]);
+
+  useEffect(() => {
+    if (!isItemCountEnabled && activeAppTab === "item-check") {
+      setActiveAppTab("billing");
+    }
+  }, [isItemCountEnabled, activeAppTab]);
+
+  const handleSwitchAppTab = async (nextTab: "billing" | "item-check" | "petty-cash") => {
+    if (nextTab === activeAppTab) return;
+    if (activeAppTab === "item-check") {
+      try {
+        await itemCheckFlushRef.current?.();
+      } catch {}
+    }
+    setActiveAppTab(nextTab);
+  };
 
   // Track jobs that were uploaded in this session, to keep them visible until finished
   const [sessionUploadedJobIds, setSessionUploadedJobIds] = useState<Set<string>>(new Set());
@@ -967,8 +991,11 @@ export default function BillingPage() {
     setIsMounted(true);
     try {
       const params = new URLSearchParams(window.location.search);
-      if (params.get("tab") === "petty-cash") {
+      const tabParam = params.get("tab");
+      if (tabParam === "petty-cash") {
         setActiveAppTab("petty-cash");
+      } else if (tabParam === "item-check") {
+        setActiveAppTab("item-check");
       }
       if (params.get("apk") === "1" || params.get("mobile") === "1") {
         setIsApkPreview(true);
@@ -1002,6 +1029,38 @@ export default function BillingPage() {
     }
     return shopLocations;
   }, [user, shopLocations]);
+
+  const itemCountBadge = useMemo(() => {
+    if (!isItemCountEnabled) return { recheckCount: 0, activeNeedActionCount: 0 };
+    const shouldFilterBranch =
+      Boolean(user) &&
+      user?.role !== "admin" &&
+      ((user?.area && user.area !== "ALL") ||
+        (user?.branchId && user.branchId !== "all" && user.branchId !== "ALL")) &&
+      shopLocations.length > 0;
+    const allowedIds = shouldFilterBranch && user ? getUserAssignedBranchIds(user, shopLocations) : null;
+
+    let recheckCount = 0;
+    let activeNeedActionCount = 0;
+    for (const j of jobs) {
+      if (j.status !== "billing" && j.status !== "delivery" && j.status !== "pickup") continue;
+      if (allowedIds && (!j.branchId || !allowedIds.includes(j.branchId))) continue;
+      const checklist = parseJobChecklist(j, systemSettings);
+      const effectiveStage = resolveEffectiveChecklistStage(j, checklist);
+      if (effectiveStage === "recheck_required") {
+        recheckCount++;
+        activeNeedActionCount++;
+      } else if (
+        effectiveStage === "checking" ||
+        effectiveStage === "washing_verify" ||
+        effectiveStage === "ironing_verify" ||
+        effectiveStage === "packing_verify"
+      ) {
+        activeNeedActionCount++;
+      }
+    }
+    return { recheckCount, activeNeedActionCount };
+  }, [jobs, systemSettings, isItemCountEnabled, user, shopLocations]);
 
   // Base eligible jobs (before stage/search filters) so stage pill counts stay accurate
   const baseEligibleJobs = useMemo(() => {
@@ -1312,12 +1371,24 @@ export default function BillingPage() {
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 border ${
                 activeAppTab === "petty-cash"
                   ? "bg-emerald-50 text-emerald-700 border-emerald-200/70"
+                  : activeAppTab === "item-check"
+                  ? "bg-amber-50 text-amber-800 border-amber-200/70"
                   : "bg-indigo-50 text-indigo-700 border-indigo-200/60"
               }`}
             >
-              {activeAppTab === "petty-cash" ? <Wallet size={14} /> : <Camera size={14} />}
+              {activeAppTab === "petty-cash" ? (
+                <Wallet size={14} />
+              ) : activeAppTab === "item-check" ? (
+                <ClipboardCheck size={14} />
+              ) : (
+                <Camera size={14} />
+              )}
               <span className="text-xs font-black tracking-wide">
-                {activeAppTab === "petty-cash" ? "PETTY CASH" : "BILL APK"}
+                {activeAppTab === "petty-cash"
+                  ? "PETTY CASH"
+                  : activeAppTab === "item-check"
+                  ? "ITEM COUNT"
+                  : "BILL APK"}
               </span>
             </div>
           </div>
@@ -1362,12 +1433,28 @@ export default function BillingPage() {
       </div>
 
       {/* ============ Mobile Content ============ */}
-      <main className="max-w-lg mx-auto px-3.5 py-3.5 pb-24 space-y-3.5">
+      <main
+        className={
+          activeAppTab === "item-check" && isItemCountEnabled
+            ? "max-w-5xl mx-auto px-2.5 sm:px-4 py-2.5 pb-24 space-y-3"
+            : "max-w-lg mx-auto px-3.5 py-3.5 pb-24 space-y-3.5"
+        }
+      >
         {activeAppTab === "petty-cash" ? (
           <MobilePettyCash
             currentUser={user}
             onRejectedCountChange={setPettyCashRejectedCount}
           />
+        ) : activeAppTab === "item-check" && isItemCountEnabled ? (
+          <Suspense
+            fallback={
+              <div className="py-16 text-center text-sm font-bold text-slate-500">
+                Loading Item Count...
+              </div>
+            }
+          >
+            <ItemCheckDepartmentStation embedded externalFlushRef={itemCheckFlushRef} />
+          </Suspense>
         ) : (
           <>
             <div className="bg-white rounded-2xl border border-slate-200/90 p-3.5 shadow-xs">
@@ -1425,10 +1512,14 @@ export default function BillingPage() {
 
       {/* ============ Bottom Tab Bar (Mobile APK) ============ */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg">
-        <div className="max-w-lg mx-auto grid grid-cols-2 px-3 py-1.5 gap-2">
+        <div
+          className={`max-w-lg mx-auto grid ${
+            isItemCountEnabled ? "grid-cols-3" : "grid-cols-2"
+          } px-3 py-1.5 gap-2`}
+        >
           <button
             type="button"
-            onClick={() => setActiveAppTab("billing")}
+            onClick={() => void handleSwitchAppTab("billing")}
             className={`flex flex-col items-center justify-center py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer active:scale-95 ${
               activeAppTab === "billing"
                 ? "bg-indigo-50 text-indigo-700"
@@ -1436,11 +1527,36 @@ export default function BillingPage() {
             }`}
           >
             <Camera size={18} />
-            <span className="mt-0.5 text-[11px]">ถ่ายบิล (Bills)</span>
+            <span className="mt-0.5 text-[11px]">ถ่ายบิล</span>
           </button>
+          {isItemCountEnabled && (
+            <button
+              type="button"
+              onClick={() => void handleSwitchAppTab("item-check")}
+              className={`relative flex flex-col items-center justify-center py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer active:scale-95 ${
+                activeAppTab === "item-check"
+                  ? "bg-amber-50 text-amber-800"
+                  : "text-slate-500 hover:bg-slate-50"
+              }`}
+            >
+              <div className="relative">
+                <ClipboardCheck size={18} />
+                {itemCountBadge.recheckCount > 0 ? (
+                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-black flex items-center justify-center animate-pulse">
+                    {itemCountBadge.recheckCount}
+                  </span>
+                ) : itemCountBadge.activeNeedActionCount > 0 ? (
+                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[9px] font-black flex items-center justify-center">
+                    {itemCountBadge.activeNeedActionCount}
+                  </span>
+                ) : null}
+              </div>
+              <span className="mt-0.5 text-[11px]">นับผ้า (Count)</span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setActiveAppTab("petty-cash")}
+            onClick={() => void handleSwitchAppTab("petty-cash")}
             className={`relative flex flex-col items-center justify-center py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer active:scale-95 ${
               activeAppTab === "petty-cash"
                 ? "bg-emerald-50 text-emerald-700"
@@ -1455,7 +1571,7 @@ export default function BillingPage() {
                 </span>
               )}
             </div>
-            <span className="mt-0.5 text-[11px]">เงินสดย่อย (Petty Cash)</span>
+            <span className="mt-0.5 text-[11px]">เงินสดย่อย</span>
           </button>
         </div>
       </nav>
@@ -1728,7 +1844,7 @@ export default function BillingPage() {
             <div className="inline-flex items-center rounded-xl bg-slate-100 p-1 border border-slate-200">
               <button
                 type="button"
-                onClick={() => setActiveAppTab("billing")}
+                onClick={() => void handleSwitchAppTab("billing")}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
                   activeAppTab === "billing"
                     ? "bg-white text-indigo-700 shadow-2xs"
@@ -1738,9 +1854,32 @@ export default function BillingPage() {
                 <Camera size={14} />
                 <span>ถ่ายบิล</span>
               </button>
+              {isItemCountEnabled && (
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchAppTab("item-check")}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                    activeAppTab === "item-check"
+                      ? "bg-white text-amber-700 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <ClipboardCheck size={14} />
+                  <span>นับผ้า (Item Count)</span>
+                  {itemCountBadge.recheckCount > 0 ? (
+                    <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[10px] font-black animate-pulse">
+                      {itemCountBadge.recheckCount}
+                    </span>
+                  ) : itemCountBadge.activeNeedActionCount > 0 ? (
+                    <span className="px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-black">
+                      {itemCountBadge.activeNeedActionCount}
+                    </span>
+                  ) : null}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setActiveAppTab("petty-cash")}
+                onClick={() => void handleSwitchAppTab("petty-cash")}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
                   activeAppTab === "petty-cash"
                     ? "bg-white text-emerald-700 shadow-2xs"
@@ -1789,6 +1928,18 @@ export default function BillingPage() {
                 currentUser={user}
                 onRejectedCountChange={setPettyCashRejectedCount}
               />
+            </div>
+          ) : activeAppTab === "item-check" && isItemCountEnabled ? (
+            <div className="pb-10">
+              <Suspense
+                fallback={
+                  <div className="py-20 text-center text-sm font-bold text-slate-500">
+                    Loading Item Count...
+                  </div>
+                }
+              >
+                <ItemCheckDepartmentStation embedded externalFlushRef={itemCheckFlushRef} />
+              </Suspense>
             </div>
           ) : (
             <>
@@ -2059,6 +2210,35 @@ export default function BillingPage() {
                     <Camera size={18} />
                     <span>Billing</span>
                   </Link>
+                )}
+
+                {isItemCountEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleSwitchAppTab("item-check");
+                      setIsMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm transition-colors cursor-pointer ${
+                      activeAppTab === "item-check"
+                        ? "font-bold bg-amber-50 text-amber-800"
+                        : "font-medium text-slate-500 hover:bg-slate-50"
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <ClipboardCheck size={18} />
+                      <span>นับผ้า (Item Count)</span>
+                    </span>
+                    {itemCountBadge.recheckCount > 0 ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black animate-pulse">
+                        {itemCountBadge.recheckCount}
+                      </span>
+                    ) : itemCountBadge.activeNeedActionCount > 0 ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-600 text-white text-[10px] font-black">
+                        {itemCountBadge.activeNeedActionCount}
+                      </span>
+                    ) : null}
+                  </button>
                 )}
 
                 {hasAccess("riders") && (

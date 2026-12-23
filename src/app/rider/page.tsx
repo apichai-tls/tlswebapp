@@ -2585,6 +2585,28 @@ export default function RiderPage() {
     };
   }
 
+  const isTransientDbTimeoutError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    return /Unable to start a transaction|Transaction API error|P2028|timed out|timeout|ECONNRESET|Connection terminated/i.test(msg);
+  };
+
+  async function retryTransientSave<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientDbTimeoutError(err) || attempt === maxRetries) {
+          throw err;
+        }
+        toast.info(`เซิร์ฟเวอร์กำลังหนาแน่น กำลังลองบันทึกซ้ำอัตโนมัติ (${attempt + 1}/${maxRetries})...`);
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
   async function handleComplete(taskId: string): Promise<boolean> {
     const jobId = taskId.replace(/-pickup$|-delivery$/, "");
     const entries = capturedPhotosRef.current[taskId] || capturedPhotos[taskId];
@@ -2595,6 +2617,7 @@ export default function RiderPage() {
 
     const confirmStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     setIsUploadingProof(true);
+    let photosUploaded = false;
 
     try {
       const legType = taskId.endsWith("-pickup") ? "pickup" : "delivery";
@@ -2602,15 +2625,18 @@ export default function RiderPage() {
         taskId,
         legType === "pickup" ? "complete_pickup" : "complete_delivery"
       );
+      photosUploaded = true;
 
       const jsonProofUrls = JSON.stringify(finalProofUrls);
       markSelfTaskAction(taskId);
-      await jobStore.completeJob(jobId, jsonProofUrls, legType, {
-        actorId: user?.id || activeRider?.id,
-        actorName: activeRider?.name || user?.name || user?.email || "Rider",
-        actorRole: user?.role || "rider",
-        _riderMetrics: metrics,
-      });
+      await retryTransientSave(() =>
+        jobStore.completeJob(jobId, jsonProofUrls, legType, {
+          actorId: user?.id || activeRider?.id,
+          actorName: activeRider?.name || user?.name || user?.email || "Rider",
+          actorRole: user?.role || "rider",
+          _riderMetrics: metrics,
+        })
+      );
 
       const totalConfirmMs = Math.round(
         (typeof performance !== "undefined" ? performance.now() : Date.now()) - confirmStartedAt
@@ -2628,7 +2654,13 @@ export default function RiderPage() {
       return true;
     } catch (error) {
       console.error(error);
-      toast.error(`Failed to upload proof: ${error instanceof Error ? error.message : "Unknown error"}`);
+      if (photosUploaded && isTransientDbTimeoutError(error)) {
+        toast.error("รูปอัปโหลดเรียบร้อยแล้ว แต่เซิร์ฟเวอร์กำลังหนาแน่น กรุณากด Confirm Completion อีกครั้ง (Server busy — please retry)");
+      } else if (photosUploaded) {
+        toast.error(`รูปอัปโหลดแล้ว แต่บันทึกปิดงานไม่สำเร็จ: ${error instanceof Error ? error.message : "Unknown error"}`);
+      } else {
+        toast.error(`Failed to upload proof: ${error instanceof Error ? error.message : "Unknown error"}`);
+      }
       return false;
     } finally {
       setIsUploadingProof(false);
@@ -2647,9 +2679,11 @@ export default function RiderPage() {
 
     const confirmStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     setIsUploadingVehicleLoad(true);
+    let photosUploaded = false;
 
     try {
       const { urls: finalLoadUrls, metrics } = await finalizePhotoUploads(captureKey, "vehicle_load");
+      photosUploaded = true;
 
       const nowIso = new Date().toISOString();
       const riderIdVal = activeRider?.id || user?.id || "rider";
@@ -2697,20 +2731,22 @@ export default function RiderPage() {
           }
         : undefined;
 
-      await jobStore.updateJobDetails(
-        jobId,
-        {
-          status: nextStatus as any,
-          ...(nextSubStatus !== task.job.subStatus ? { subStatus: nextSubStatus as any } : {}),
-          adminNotesJson: nextAdminNotesJson,
-          ...(updatedLegs ? { legs: updatedLegs } : {}),
-        },
-        {
-          actorId: riderIdVal,
-          actorName: riderNameVal,
-          actorRole: user?.role || "rider",
-          _riderMetrics: metrics,
-        }
+      await retryTransientSave(() =>
+        jobStore.updateJobDetails(
+          jobId,
+          {
+            status: nextStatus as any,
+            ...(nextSubStatus !== task.job.subStatus ? { subStatus: nextSubStatus as any } : {}),
+            adminNotesJson: nextAdminNotesJson,
+            ...(updatedLegs ? { legs: updatedLegs } : {}),
+          },
+          {
+            actorId: riderIdVal,
+            actorName: riderNameVal,
+            actorRole: user?.role || "rider",
+            _riderMetrics: metrics,
+          }
+        )
       );
 
       const totalConfirmMs = Math.round(
@@ -2742,7 +2778,13 @@ export default function RiderPage() {
       setJobToLoadVehicle(null);
     } catch (error) {
       console.error(error);
-      toast.error(`Upload failed (อัปโหลดไม่สำเร็จ): ${error instanceof Error ? error.message : "Unknown error"}`);
+      if (photosUploaded && isTransientDbTimeoutError(error)) {
+        toast.error("รูปอัปโหลดเรียบร้อยแล้ว แต่เซิร์ฟเวอร์กำลังหนาแน่น กรุณากดยืนยันอีกครั้ง (Server busy — please retry)");
+      } else if (photosUploaded) {
+        toast.error(`รูปอัปโหลดแล้ว แต่บันทึกสถานะไม่สำเร็จ: ${error instanceof Error ? error.message : "Unknown error"}`);
+      } else {
+        toast.error(`Upload failed (อัปโหลดไม่สำเร็จ): ${error instanceof Error ? error.message : "Unknown error"}`);
+      }
     } finally {
       setIsUploadingVehicleLoad(false);
     }

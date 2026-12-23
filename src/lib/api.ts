@@ -439,6 +439,41 @@ export function registerOpenShiftsSyncCallback(cb: (shifts: any[]) => void) {
   onOpenShiftsSyncCallback = cb;
 }
 
+let inFlightPoisPromise: Promise<void> | null = null;
+let cachedPoisList: Database['pois'] | null = null;
+
+export function ensurePoisLoaded(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (memoryDb && memoryDb.pois && memoryDb.pois.length > 0) return Promise.resolve();
+  if (cachedPoisList && cachedPoisList.length > 0) {
+    if (memoryDb) {
+      memoryDb.pois = cachedPoisList;
+      api.notify('pois');
+    }
+    return Promise.resolve();
+  }
+  if (inFlightPoisPromise) return inFlightPoisPromise;
+  const p = fetch('/api/pois', { headers: getClientAuthHeaders() })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((poiData) => {
+      if (Array.isArray(poiData)) {
+        cachedPoisList = poiData;
+        if (memoryDb) {
+          memoryDb.pois = poiData;
+        } else {
+          initDb().pois = poiData;
+        }
+        api.notify('pois');
+      }
+    })
+    .catch((err) => console.error('Failed to load POIs in background', err))
+    .finally(() => {
+      if (inFlightPoisPromise === p) inFlightPoisPromise = null;
+    });
+  inFlightPoisPromise = p;
+  return p;
+}
+
 async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<void> {
   if (typeof window === 'undefined') return;
 
@@ -461,6 +496,9 @@ async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<v
         const cached = await cachedRes.json();
         const parsed = hydrateDbPayloadInPlace(cached);
         memoryDb = parseMockDb(parsed);
+        if (cachedPoisList && cachedPoisList.length > 0) {
+          memoryDb.pois = cachedPoisList;
+        }
         isDbLoaded = true;
         api.notify('all');
       }
@@ -491,6 +529,7 @@ async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<v
       isDbLoaded = true;
       lastServerSyncMs = Math.max(lastServerSyncMs, Date.now());
       realtimeState.lastSyncAt = Date.now();
+      void ensurePoisLoaded();
       return;
     }
     if (res.ok) {
@@ -515,6 +554,8 @@ async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<v
       const parsed = hydrateDbPayloadInPlace(data);
       if (memoryDb && memoryDb.pois.length > 0) {
         parsed.pois = memoryDb.pois;
+      } else if (cachedPoisList && cachedPoisList.length > 0) {
+        parsed.pois = cachedPoisList;
       }
 
       if (memoryDb && parsed.riders) {
@@ -608,16 +649,8 @@ async function performDbFetch(isInitial: boolean, forceFresh = false): Promise<v
         onOpenShiftsSyncCallback(parsed.openShifts);
       }
 
-      if (isInitial && (!memoryDb.pois || memoryDb.pois.length === 0)) {
-        fetch('/api/pois', { headers: getClientAuthHeaders() })
-          .then((r) => r.json())
-          .then((poiData) => {
-            if (memoryDb && Array.isArray(poiData)) {
-              memoryDb.pois = poiData;
-              api.notify('pois');
-            }
-          })
-          .catch((err) => console.error('Failed to load POIs in background', err));
+      if (!memoryDb.pois || memoryDb.pois.length === 0) {
+        void ensurePoisLoaded();
       }
     }
   } catch (error) {
@@ -2779,6 +2812,7 @@ export const api = {
     const db = initDb();
     const newPoi = { ...poi, id: `POI-${Date.now().toString(36).toUpperCase()}` };
     db.pois = [...db.pois, newPoi];
+    cachedPoisList = db.pois;
     await dbActions.addPOIAction(newPoi);
     return newPoi;
   },
@@ -2793,18 +2827,21 @@ export const api = {
       return p;
     });
     if (!updatedPoi) throw new Error("POI not found");
+    cachedPoisList = db.pois;
     await dbActions.updatePOIAction(id, updates);
     return updatedPoi;
   },
   async deletePOI(id: string) {
     const db = initDb();
     db.pois = db.pois.filter(p => p.id !== id);
+    cachedPoisList = db.pois;
     await dbActions.deletePOIAction(id);
   },
   async deletePOIs(ids: string[]) {
     const db = initDb();
     const idSet = new Set(ids);
     db.pois = db.pois.filter(p => !idSet.has(p.id));
+    cachedPoisList = db.pois;
     await dbActions.deletePOIsAction(ids);
   },
   async getActiveCashierShift(userId: string) {

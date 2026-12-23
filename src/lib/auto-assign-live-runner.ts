@@ -350,6 +350,37 @@ async function commitRealJobRiderOnServer(
 
 let inFlightPromise: Promise<any> | null = null;
 let rerunQueued = false;
+let lastAutoSimPruneDateKey: string | null = null;
+
+async function pruneOldAutoSimSettings(todayKey: string): Promise<void> {
+  if (lastAutoSimPruneDateKey === todayKey) return;
+  lastAutoSimPruneDateKey = todayKey;
+  try {
+    const [y, m, d] = todayKey.split("-").map(Number);
+    if (!y || !m || !d) return;
+    const cutoff = new Date(Date.UTC(y, m - 1, d - 7));
+    const cutoffKey = cutoff.toISOString().slice(0, 10);
+
+    const rows = await prisma.setting.findMany({
+      where: { key: { startsWith: "TLS_DISPATCH_AUTO_SIM_V1_" } },
+      select: { key: true },
+    });
+    const staleKeys = rows
+      .map((r) => r.key)
+      .filter((k) => {
+        const match = /^TLS_DISPATCH_AUTO_SIM_V1_(\d{4}-\d{2}-\d{2})/.exec(k);
+        return Boolean(match && match[1] < cutoffKey);
+      });
+    if (staleKeys.length > 0) {
+      await prisma.setting.deleteMany({
+        where: { key: { in: staleKeys } },
+      });
+      console.info(`[AutoAssignLive] Pruned ${staleKeys.length} stale auto-sim setting(s) older than ${cutoffKey}`);
+    }
+  } catch (err) {
+    console.warn("[AutoAssignLive] Failed to prune stale auto-sim settings:", err);
+  }
+}
 
 export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): Promise<{
   success: boolean;
@@ -373,6 +404,7 @@ export async function runAutoAssignLiveOnServer(options?: { force?: boolean }): 
     const todayKey = getBangkokDateKey(now);
     const stateKey = `TLS_DISPATCH_AUTO_SIM_V1_${todayKey}_LIVE_SHADOW`;
     const settingsKey = `TLS_DISPATCH_AUTO_SIM_SETTINGS_LIVE_SHADOW`;
+    void pruneOldAutoSimSettings(todayKey);
 
     try {
       const since30 = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);

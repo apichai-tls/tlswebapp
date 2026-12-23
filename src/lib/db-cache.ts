@@ -435,7 +435,10 @@ const SAFE_UI_SETTING_EXACT_KEYS = new Set<string>([
   'checklist_custom_garments',
   'checklist_custom_brands',
   'enableItemCountQc',
+  'walkinCustomerPopupBranchIds',
 ]);
+
+export const SAFE_UI_SETTING_EXACT_KEY_LIST = Array.from(SAFE_UI_SETTING_EXACT_KEYS);
 
 const RIDER_ALLOWED_SETTING_KEYS = new Set<string>([
   'enableGoogleApi',

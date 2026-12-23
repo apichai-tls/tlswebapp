@@ -61,6 +61,7 @@ const ReportsSalesByEmployee = dynamic(() => import("@/components/reports-sales-
 const ReportsSalesByPaymentType = dynamic(() => import("@/components/reports-sales-by-payment-type").then((m) => m.ReportsSalesByPaymentType), { ssr: false });
 const ReportsReceipts = dynamic(() => import("@/components/reports-receipts").then((m) => m.ReportsReceipts), { ssr: false });
 const ReportsTaxes = dynamic(() => import("@/components/reports-taxes").then((m) => m.ReportsTaxes), { ssr: false });
+const ReportsCorporatePricing = dynamic(() => import("@/components/reports-corporate-pricing").then((m) => m.ReportsCorporatePricing), { ssr: false });
 const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false });
 
 function normalizeReportChannelName(name?: string | null): string {
@@ -129,7 +130,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
   const pendingWalletMap = useSyncExternalStore(walletApprovalStore.subscribe, walletApprovalStore.getSnapshot, walletApprovalStore.getSnapshot);
 
   // Sub-tabs state
-  const [subTab, setSubTab] = useState<"overview" | "actual-sales-income" | "daily-monthly-orders" | "sales-summary" | "sales-forecast" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "shift" | "order" | "pos" | "petty-cash">("overview");
+  const [subTab, setSubTab] = useState<"overview" | "actual-sales-income" | "daily-monthly-orders" | "sales-summary" | "sales-forecast" | "sale-report" | "sales-by-item" | "sales-by-category" | "sales-by-employee" | "sales-by-payment-type" | "receipts" | "taxes" | "corporate-report" | "shift" | "order" | "pos" | "petty-cash">("overview");
   const [saleReportSubTab, setSaleReportSubTab] = useState<"item" | "category" | "employee" | "payment-type">("item");
 
   // Filters State
@@ -1445,7 +1446,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
           </div>
 
           {/* Filter Toolbar Controls */}
-          {subTab !== "sales-summary" && subTab !== "sale-report" && subTab !== "sales-by-item" && subTab !== "sales-by-category" && subTab !== "sales-by-employee" && subTab !== "sales-by-payment-type" && subTab !== "receipts" && subTab !== "taxes" && subTab !== "petty-cash" && (
+          {subTab !== "sales-summary" && subTab !== "sale-report" && subTab !== "sales-by-item" && subTab !== "sales-by-category" && subTab !== "sales-by-employee" && subTab !== "sales-by-payment-type" && subTab !== "receipts" && subTab !== "taxes" && subTab !== "corporate-report" && subTab !== "petty-cash" && (
             <div className="flex flex-wrap items-center gap-2">
               {/* Branch Select */}
               <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 rounded-xl px-3 py-1.5 shadow-2xs">
@@ -1549,6 +1550,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
             { id: "sale-report", label: "Sale Report", icon: ShoppingBag, activeMatch: (t: string) => ["sale-report", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type"].includes(t) },
             { id: "receipts", label: "Receipts", icon: Receipt, activeMatch: (t: string) => t === "receipts" },
             { id: "taxes", label: "Taxes", icon: Percent, activeMatch: (t: string) => t === "taxes" },
+            { id: "corporate-report", label: "Corporate Report", icon: Building, activeMatch: (t: string) => t === "corporate-report" },
             { id: "shift", label: "Shift Report", icon: History, activeMatch: (t: string) => t === "shift" },
             { id: "order", label: "Order Report", icon: ClipboardList, activeMatch: (t: string) => t === "order" },
             { id: "pos", label: "POS Report", icon: Store, activeMatch: (t: string) => t === "pos" },
@@ -2599,6 +2601,19 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
           jobs={jobs}
           selectedBranch={selectedBranch}
           onViewJob={onViewJob}
+        />
+      )}
+
+      {/* 2.7 CORPORATE REPORT (Standard vs Member Price Comparison) */}
+      {subTab === "corporate-report" && (
+        <ReportsCorporatePricing
+          jobs={jobs}
+          customers={customers}
+          selectedBranch={selectedBranch}
+          onViewJob={(job) => {
+            if (onViewJob) onViewJob(job);
+            else setSelectedJobForDetails(job);
+          }}
         />
       )}
 

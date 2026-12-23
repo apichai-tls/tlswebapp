@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyPassword, hashPassword } from "@/lib/crypto";
-import { signStaffSessionToken, invalidateServerAuthCache, revokeSessionToken, resolveRequestUser } from "@/lib/server-auth";
+import { signStaffSessionToken, invalidateServerAuthCache, revokeSessionToken, resolveRequestUser, resolveUserRequiresDailyRelogin } from "@/lib/server-auth";
+import { getSecondsUntilNextBangkokMidnight } from "@/lib/daily-branch-session";
 import { setRiderOfflineOnLogout } from "@/lib/rider-presence";
 import { checkRateLimit, resetRateLimit, getRequestClientIp } from "@/lib/rate-limit";
 import { TRUST_DEVICE_COOKIE_NAME, evaluateStaffLoginTwoFactor } from "@/lib/telegram-auth";
@@ -104,6 +105,7 @@ export async function POST(req: NextRequest) {
     }
 
     const isRememberMe = Boolean(rememberMe);
+    const requiresDailyRelogin = await resolveUserRequiresDailyRelogin(user);
     const sessionToken = signStaffSessionToken({
       id: user.id,
       email: user.email,
@@ -129,6 +131,7 @@ export async function POST(req: NextRequest) {
         branchId: user.branchId || null,
         sessionToken,
         rememberMe: isRememberMe,
+        requiresDailyRelogin,
       },
     });
 
@@ -137,7 +140,11 @@ export async function POST(req: NextRequest) {
       secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
       path: "/",
-      maxAge: isRememberMe ? 60 * 60 * 24 * 30 : 60 * 60 * 18,
+      maxAge: requiresDailyRelogin
+        ? getSecondsUntilNextBangkokMidnight()
+        : isRememberMe
+        ? 60 * 60 * 24 * 30
+        : 60 * 60 * 18,
     });
 
     return res;

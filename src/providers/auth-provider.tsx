@@ -2,7 +2,16 @@
 
 import React, { createContext, useState, useContext, useEffect, useRef, useCallback, ReactNode } from 'react';
 import { loginUser } from '@/actions/auth';
-import { settingsStore } from '@/lib/store';
+import { settingsStore, shopStore } from '@/lib/store';
+import {
+  WORKING_BRANCH_STORAGE_KEY,
+  LAST_LOGIN_BANGKOK_DATE_KEY,
+  getBangkokDateKey,
+  doesUserRequireDailyRelogin,
+  readStoredWorkingBranch,
+  writeStoredWorkingBranch,
+  clearStoredWorkingBranch,
+} from '@/lib/daily-branch-session';
 
 export interface User {
   id: string;
@@ -16,6 +25,7 @@ export interface User {
   branchId?: string | null;
   sessionToken?: string;
   rememberMe?: boolean;
+  requiresDailyRelogin?: boolean;
 }
 
 export type LoginResult =
@@ -37,6 +47,9 @@ export type LoginResult =
 
 interface AuthContextType {
   user: User | null;
+  workingBranchId: string | null;
+  setWorkingBranchId: (branchId: string) => void;
+  clearWorkingBranch: () => void;
   login: (email: string, password?: string, rememberMe?: boolean) => Promise<LoginResult>;
   finalizeLoginSession: (rawUser: any, rememberMe?: boolean) => Promise<User>;
   logout: () => Promise<void> | void;
@@ -45,6 +58,9 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType>({
   user: null,
+  workingBranchId: null,
+  setWorkingBranchId: () => {},
+  clearWorkingBranch: () => {},
   login: async () => ({
     status: 'authenticated',
     user: { id: '', email: '', role: 'admin', permissions: [] },
@@ -59,17 +75,38 @@ const DEFAULT_TIMEOUT_MINUTES = 20;
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
+  const [workingBranchId, setWorkingBranchIdState] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const isLoggingOutRef = useRef(false);
+  const userIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    userIdRef.current = user?.id || null;
+  }, [user?.id]);
+
+  const setWorkingBranchId = useCallback((branchId: string) => {
+    const uid = userIdRef.current;
+    if (uid && branchId) {
+      writeStoredWorkingBranch(uid, branchId);
+      setWorkingBranchIdState(branchId);
+    }
+  }, []);
+
+  const clearWorkingBranch = useCallback(() => {
+    clearStoredWorkingBranch();
+    setWorkingBranchIdState(null);
+  }, []);
 
   const clearAuthStorage = useCallback(() => {
     localStorage.removeItem('authUser');
     localStorage.removeItem('lastLoginDate');
+    localStorage.removeItem(LAST_LOGIN_BANGKOK_DATE_KEY);
     localStorage.removeItem('authRememberMe');
     localStorage.removeItem('authRememberExpiresAt');
     localStorage.removeItem('authBuildTime');
     localStorage.removeItem('lastActivityAt');
     localStorage.removeItem('rememberedPassword');
+    clearStoredWorkingBranch();
     try {
       for (let i = localStorage.length - 1; i >= 0; i--) {
         const k = localStorage.key(i);
@@ -105,6 +142,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }
     } catch {}
     setUser(null);
+    setWorkingBranchIdState(null);
     clearAuthStorage();
     const deleteUrl = currentUserId
       ? `/api/auth/login?userId=${encodeURIComponent(currentUserId)}`
@@ -112,9 +150,15 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     await fetch(deleteUrl, { method: 'DELETE', keepalive: true, credentials: 'same-origin' }).catch(() => {});
   }, [clearAuthStorage]);
 
-  const forceLogoutWithReason = useCallback(async (reason: 'new_deploy' | 'timeout') => {
+  const forceLogoutWithReason = useCallback(async (reason: 'new_deploy' | 'timeout' | 'daily_reset') => {
     if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
+    if (reason === 'daily_reset') {
+      try {
+        localStorage.removeItem('rememberedEmail');
+        localStorage.removeItem('tls_remembered_cred_v2');
+      } catch {}
+    }
     await logout();
     if (typeof window !== 'undefined') {
       const currentPath = window.location.pathname;
@@ -132,26 +176,50 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
     const savedUser = localStorage.getItem('authUser');
     const lastLoginDate = localStorage.getItem('lastLoginDate');
+    const savedBkkDate = localStorage.getItem(LAST_LOGIN_BANGKOK_DATE_KEY);
     const isRememberMe = localStorage.getItem('authRememberMe') === 'true';
     const rememberExpiresAt = Number(localStorage.getItem('authRememberExpiresAt') || '0');
     const savedBuildTime = localStorage.getItem('authBuildTime');
     const lastActivityStr = localStorage.getItem('lastActivityAt');
     const today = new Date().toDateString();
+    const todayBkk = getBangkokDateKey();
 
     if (savedUser) {
-      // Check 1: Session expiration
-      // - If "Remember Me" is enabled, keep the user signed in across days/reopened tabs for up to 30 days.
-      // - Otherwise, expire on a new calendar day.
-      const isExpired = isRememberMe
-        ? rememberExpiresAt > 0 && Date.now() > rememberExpiresAt
-        : lastLoginDate !== today;
-
-      if (isExpired) {
+      let parsed: User | null = null;
+      try {
+        parsed = JSON.parse(savedUser);
+      } catch (e) {
+        console.error("Failed to parse auth user", e);
         clearAuthStorage();
-        fetch('/api/auth/login', { method: 'DELETE', keepalive: true, credentials: 'same-origin' }).catch(() => {});
-        setUser(null);
         setIsLoading(false);
         return;
+      }
+
+      const mustReloginDaily = doesUserRequireDailyRelogin(parsed, shopStore.getSnapshot());
+
+      // Check 1: Session expiration
+      // - Non-Admin, non-Rider users with access to any BKK branch MUST sign in fresh every Bangkok calendar day.
+      // - Otherwise, if "Remember Me" is enabled, keep the user signed in across days/reopened tabs for up to 30 days.
+      // - Otherwise, expire on a new calendar day.
+      if (mustReloginDaily) {
+        const isNewDay = savedBkkDate ? savedBkkDate !== todayBkk : lastLoginDate !== today;
+        if (isNewDay) {
+          forceLogoutWithReason('daily_reset').finally(() => setIsLoading(false));
+          return;
+        }
+      } else {
+        const isExpired = isRememberMe
+          ? rememberExpiresAt > 0 && Date.now() > rememberExpiresAt
+          : lastLoginDate !== today;
+
+        if (isExpired) {
+          clearAuthStorage();
+          fetch('/api/auth/login', { method: 'DELETE', keepalive: true, credentials: 'same-origin' }).catch(() => {});
+          setUser(null);
+          setWorkingBranchIdState(null);
+          setIsLoading(false);
+          return;
+        }
       }
 
       // Check 2: Build version mismatch on page load (New deployment detected)
@@ -160,8 +228,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           // Keep remembered users signed in seamlessly across deployments
           localStorage.setItem('authBuildTime', CURRENT_BUILD_TIME);
         } else {
-          setIsLoading(false);
-          forceLogoutWithReason('new_deploy');
+          forceLogoutWithReason('new_deploy').finally(() => setIsLoading(false));
           return;
         }
       }
@@ -183,19 +250,18 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         if (effectiveTimeoutMs > 0 && lastActivityStr) {
           const lastActivity = Number(lastActivityStr);
           if (!isNaN(lastActivity) && Date.now() - lastActivity >= effectiveTimeoutMs) {
-            setIsLoading(false);
-            forceLogoutWithReason('timeout');
+            forceLogoutWithReason('timeout').finally(() => setIsLoading(false));
             return;
           }
         }
       }
 
       try {
-        const parsed = JSON.parse(savedUser);
         // If this is a legacy session from before HMAC sessionToken was introduced, require a clean re-login
         if (!parsed || !parsed.sessionToken) {
           clearAuthStorage();
           setUser(null);
+          setWorkingBranchIdState(null);
           setIsLoading(false);
           if (typeof window !== 'undefined') {
             const currentPath = window.location.pathname;
@@ -206,12 +272,16 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           return;
         }
         setUser(parsed);
+        setWorkingBranchIdState(readStoredWorkingBranch(parsed.id));
         localStorage.setItem('lastActivityAt', String(Date.now()));
-        if (isRememberMe) {
+        if (!savedBkkDate && lastLoginDate === today) {
+          localStorage.setItem(LAST_LOGIN_BANGKOK_DATE_KEY, todayBkk);
+        }
+        if (isRememberMe && !mustReloginDaily) {
           localStorage.setItem('lastLoginDate', today);
         }
         import('@/actions/auth').then(({ syncSessionCookieAction }) => {
-          syncSessionCookieAction(parsed.sessionToken, isRememberMe).catch(() => {});
+          syncSessionCookieAction(parsed!.sessionToken!, isRememberMe, mustReloginDaily).catch(() => {});
         }).catch(() => {});
         if (typeof document !== 'undefined') {
           document.cookie = 'tls_user_id=; path=/; max-age=0; SameSite=Lax';
@@ -253,10 +323,11 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     const activityEvents = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'];
     activityEvents.forEach((evt) => window.addEventListener(evt, updateActivity, { passive: true }));
 
-    // Sync logout or activity across browser tabs
+    // Sync logout, working branch, or activity across browser tabs
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === 'authUser' && !e.newValue) {
         setUser(null);
+        setWorkingBranchIdState(null);
         if (
           typeof window !== 'undefined' &&
           !window.location.pathname.startsWith('/login') &&
@@ -264,11 +335,31 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         ) {
           window.location.replace('/login');
         }
+      } else if (e.key === WORKING_BRANCH_STORAGE_KEY) {
+        setWorkingBranchIdState(readStoredWorkingBranch(user.id));
       } else if (e.key === 'lastActivityAt' && e.newValue) {
         lastRecorded = Number(e.newValue) || Date.now();
       }
     };
     window.addEventListener('storage', handleStorageChange);
+
+    const checkDailyReset = () => {
+      const todayBkk = getBangkokDateKey();
+      const savedBkkDate = localStorage.getItem(LAST_LOGIN_BANGKOK_DATE_KEY);
+      const savedLastLoginDate = localStorage.getItem('lastLoginDate');
+      const mustReloginDaily = doesUserRequireDailyRelogin(user, shopStore.getSnapshot());
+      const isDifferentDay = savedBkkDate
+        ? savedBkkDate !== todayBkk
+        : Boolean(savedLastLoginDate && savedLastLoginDate !== new Date().toDateString());
+      if (mustReloginDaily && isDifferentDay) {
+        forceLogoutWithReason('daily_reset');
+        return true;
+      }
+      if (!readStoredWorkingBranch(user.id)) {
+        setWorkingBranchIdState((prev) => (prev !== null ? null : prev));
+      }
+      return false;
+    };
 
     const getTimeoutMs = () => {
       const sysSettings = settingsStore.getSnapshot();
@@ -333,11 +424,22 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }
     };
 
-    // Run immediate version check on mount
+    // Run immediate daily-reset and version checks on mount
+    if (checkDailyReset()) {
+      return () => {
+        activityEvents.forEach((evt) => window.removeEventListener(evt, updateActivity));
+        window.removeEventListener('storage', handleStorageChange);
+      };
+    }
     checkDeployVersion();
+
+    const unsubscribeShops = shopStore.subscribe(() => {
+      checkDailyReset();
+    });
 
     let tick = 0;
     const interval = setInterval(() => {
+      if (checkDailyReset()) return;
       if (checkIdleTimeout()) return;
       tick++;
       // Check server deployment version every 30s (every 2 ticks of 15s)
@@ -348,7 +450,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        if (!checkIdleTimeout()) {
+        if (!checkDailyReset() && !checkIdleTimeout()) {
           checkDeployVersion();
         }
       }
@@ -356,6 +458,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      unsubscribeShops();
       activityEvents.forEach((evt) => window.removeEventListener(evt, updateActivity));
       window.removeEventListener('storage', handleStorageChange);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -386,10 +489,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     } catch {}
 
     isLoggingOutRef.current = false;
+    clearStoredWorkingBranch();
+    setWorkingBranchIdState(null);
     setUser(userData);
     localStorage.removeItem('rememberedPassword');
     localStorage.setItem('authUser', JSON.stringify(userData));
     localStorage.setItem('lastLoginDate', new Date().toDateString());
+    localStorage.setItem(LAST_LOGIN_BANGKOK_DATE_KEY, getBangkokDateKey());
     localStorage.setItem('lastActivityAt', String(Date.now()));
     if (isRememberMe) {
       localStorage.setItem('authRememberMe', 'true');
@@ -459,7 +565,18 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, finalizeLoginSession, logout, isLoading }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        workingBranchId,
+        setWorkingBranchId,
+        clearWorkingBranch,
+        login,
+        finalizeLoginSession,
+        logout,
+        isLoading,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

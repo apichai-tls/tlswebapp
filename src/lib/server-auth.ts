@@ -4,6 +4,7 @@ import path from 'path';
 import { AsyncLocalStorage } from 'async_hooks';
 import { prisma } from '@/lib/prisma';
 import { dbCache } from '@/lib/db-cache';
+import { doesUserRequireDailyRelogin } from '@/lib/daily-branch-session';
 
 export interface ServerAuthUser {
   id: string;
@@ -1033,4 +1034,25 @@ export function buildJobAuthWhereClause(user: ServerAuthUser | null): Record<str
       { branchId: null },
     ],
   };
+}
+
+/**
+ * Computes whether a staff user must re-authenticate every Bangkok calendar day
+ * (true strictly for BKK branch managers: role === 'manager' with access to any BKK branch).
+ */
+export async function resolveUserRequiresDailyRelogin(user: {
+  role?: string | null;
+  area?: string | null;
+  branchId?: string | null;
+}): Promise<boolean> {
+  const role = (user?.role || '').toLowerCase();
+  if (role !== 'manager') return false;
+  try {
+    const shops = await prisma.shopLocation.findMany({
+      select: { id: true, area: true },
+    });
+    return doesUserRequireDailyRelogin(user, shops);
+  } catch {
+    return doesUserRequireDailyRelogin(user, []);
+  }
 }

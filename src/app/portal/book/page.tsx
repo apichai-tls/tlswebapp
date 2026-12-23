@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCustomerAuth } from "@/providers/customer-auth-provider";
+import { isExpressExcludedItem } from "@/lib/utils";
 import {
   PortalCondoPicker,
   type CondoPOI,
@@ -276,8 +277,17 @@ export default function PortalBookPickupPage() {
   }, [estimatedItemsList]);
 
   const finalEstimatedTotal = useMemo(() => {
-    return Math.round(baseEstimatedTotal * expressMultiplier);
-  }, [baseEstimatedTotal, expressMultiplier]);
+    let eligible = 0;
+    let exempt = 0;
+    for (const it of estimatedItemsList) {
+      if (isExpressExcludedItem(it)) {
+        exempt += it.subtotal;
+      } else {
+        eligible += it.subtotal;
+      }
+    }
+    return Math.round(eligible * expressMultiplier + exempt);
+  }, [estimatedItemsList, expressMultiplier]);
 
   const updateEstimatorQty = (itemId: string, delta: number) => {
     setEstimatedQuantities((prev) => {

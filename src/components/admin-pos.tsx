@@ -109,7 +109,7 @@ import { AdminCustomerDialog } from "@/components/admin-customer-dialog";
 import { generatePromptPayPayload } from "@/lib/promptpay";
 import { A5ReceiptDialog } from "@/components/a5-receipt-dialog";
 import { ThermalReceiptDialog, formatJobToReceiptData } from "@/components/thermal-receipt-dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, isWalletExpired, calculateWalletExpiryDate, findMatchingCustomer, isValidPhoneNumber, safeCeil, roundGrandTotal, formatJobDisplayId, computeCartHash, matchCustomerSearch, formatBaht, formatCustomerFullAddress, isJobFullyPaid, getJobPaymentBreakdown, formatReceiptCustomerPhone, isExpressIncludedInItemPrice } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, isWalletExpired, calculateWalletExpiryDate, findMatchingCustomer, isValidPhoneNumber, safeCeil, roundGrandTotal, formatJobDisplayId, computeCartHash, matchCustomerSearch, formatBaht, formatCustomerFullAddress, isJobFullyPaid, getJobPaymentBreakdown, formatReceiptCustomerPhone, isExpressIncludedInItemPrice, computeExpressEligibleSubtotal } from "@/lib/utils";
 import { getActivePaymentChannels, mapChannelNameToMethod } from "@/lib/payment-channels";
 
 
@@ -1096,7 +1096,7 @@ function CartItemPriceInput({
 }
 
 export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPreselected }: AdminPOSProps = {}) {
-  const { user } = useAuth();
+  const { user, workingBranchId } = useAuth();
   const isAdmin = user?.role === 'admin' || user?.role === 'superadmin' || Boolean(user?.permissions?.includes('admin'));
   const isBranchManager = user?.role === 'manager' || Boolean(user?.permissions?.includes('manager') || user?.permissions?.includes('branch_manager'));
   const canProcessShopPay = isAdmin || isBranchManager;
@@ -1115,6 +1115,7 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
   }, [allShops, user]);
 
   const [activeBranchId, setActiveBranchId] = useState<string>("");
+  const lastSyncedWorkingBranchRef = useRef<string | null>(null);
   
   const activeShop = useMemo(() => {
     return shops.find(s => s.id === activeBranchId) || shops[0];
@@ -1573,13 +1574,25 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
   useEffect(() => {
     if (shops.length === 1) {
       setActiveBranchId(shops[0].id);
-    } else if (shops.length > 1 && !activeBranchId && hasLoadedShift && activeShift) {
+      return;
+    }
+    if (shops.length > 1 && workingBranchId && shops.some((s) => s.id === workingBranchId)) {
+      if (lastSyncedWorkingBranchRef.current !== workingBranchId) {
+        lastSyncedWorkingBranchRef.current = workingBranchId;
+        setActiveBranchId(workingBranchId);
+        try {
+          localStorage.setItem("pos_active_branch_id", workingBranchId);
+        } catch {}
+        return;
+      }
+    }
+    if (shops.length > 1 && !activeBranchId && hasLoadedShift && activeShift) {
       const saved = localStorage.getItem("pos_active_branch_id");
       if (saved && shops.some(s => s.id === saved)) {
         setActiveBranchId(saved);
       }
     }
-  }, [shops, activeBranchId, hasLoadedShift, activeShift]);
+  }, [shops, activeBranchId, hasLoadedShift, activeShift, workingBranchId]);
 
   // Spectator Mode is disabled
   const isSpectatorMode = false;
@@ -2264,10 +2277,10 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
       return 0;
     }
     if (selectedExpressPercent > 0) {
-      return safeCeil(subtotal * (selectedExpressPercent / 100));
+      return safeCeil(computeExpressEligibleSubtotal(cart) * (selectedExpressPercent / 100));
     }
     return 0;
-  }, [selectedExpressPercent, subtotal, selectedCustomer, latestJob, cart]);
+  }, [selectedExpressPercent, selectedCustomer, latestJob, cart]);
 
   // Campaigns that the current customer and cart qualify for (Spend & Get Voucher)
   const qualifiedPromoCampaigns = useMemo(() => {
@@ -2806,7 +2819,7 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
         items: jobItems,
         adminNotesJson: (latestJob as any).adminNotesJson,
       });
-      const jobSurcharge = !jobExpressIncluded && expressPercent > 0 ? safeCeil(jobSubtotal * (expressPercent / 100)) : 0;
+      const jobSurcharge = !jobExpressIncluded && expressPercent > 0 ? safeCeil(computeExpressEligibleSubtotal(jobItems) * (expressPercent / 100)) : 0;
 
       const vatMatch = latestJob.remark?.match(/VAT:\s*(\w+)\s*\((\d+(?:\.\d+)?)\%\)/i);
       const jobVatType = vatMatch ? vatMatch[1].toLowerCase() : "none";

@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { 
   Edit, UserPlus, MessageCircle, Crown, Users, Database, Wallet, SlidersHorizontal, 
   Plus, Minus, Building, MapPin, Globe, Shield, Calendar, X, Check, Tag, Receipt, Bike, AlertTriangle,
-  Lock, RefreshCw, Loader2, AlertCircle, CheckCircle2
+  Lock, RefreshCw, Loader2, AlertCircle, CheckCircle2, ArrowLeftRight
 } from "lucide-react";
 import { customerStore, priceListStore, poiStore, walletApprovalStore, shopStore, type Customer } from "@/lib/store";
 import { useSyncExternalStore } from "react";
@@ -56,6 +56,7 @@ export function AdminCustomerDialog({
   initialRoomNo,
   initialBranchId,
   initialIsVip,
+  onSwitchToWalkinView,
 }: { 
   open: boolean; 
   onOpenChange: (open: boolean) => void; 
@@ -71,6 +72,7 @@ export function AdminCustomerDialog({
   initialRoomNo?: string | null;
   initialBranchId?: string | null;
   initialIsVip?: boolean;
+  onSwitchToWalkinView?: () => void;
 }) {
   const { user } = useAuth();
   const canAdjustBalance = Boolean(user?.permissions?.includes("adjust-wallet") || user?.role === "admin");
@@ -923,9 +925,22 @@ export function AdminCustomerDialog({
           <div className="p-6 pb-4 bg-white border-b border-slate-200/80">
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
-                  {customer ? "Edit Customer Profile" : "Register New Customer"}
-                </h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
+                    {customer ? "Edit Customer Profile" : "Register New Customer"}
+                  </h2>
+                  {!customer && onSwitchToWalkinView && (
+                    <button
+                      type="button"
+                      onClick={onSwitchToWalkinView}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white text-xs font-bold transition-colors cursor-pointer shadow-2xs"
+                      title="Switch to Walk-in Customer Check-In view"
+                    >
+                      <ArrowLeftRight size={13} />
+                      <span>Walk-in View</span>
+                    </button>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500 mt-1">
                   Save customer profile, multiple Google Maps addresses, WhatsApp status, and company tax invoice details.
                 </p>
