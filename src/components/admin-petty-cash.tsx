@@ -2181,7 +2181,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
     const printedDateBE = fmtThaiDateBE(new Date());
 
-    // Section 1: Expense items only (exclude TOPUP / TRANSFER / RETURN / REJECTED / VOID) sorted chronologically
+    // Section 1: Expense & Other Income items (exclude TOPUP / TRANSFER / RETURN / REJECTED / VOID) sorted chronologically
     const expenseItems = filteredTransactions
       .filter((t) => t.type === "EXPENSE" && t.status !== "REJECTED" && t.status !== "VOID")
       .slice()
@@ -2190,10 +2190,26 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           new Date(a.transactionDate).getTime() - new Date(b.transactionDate).getTime()
       );
 
+    const incomeItems = filteredTransactions
+      .filter((t) => t.type === "INCOME" && t.status !== "REJECTED" && t.status !== "VOID")
+      .slice()
+      .sort(
+        (a, b) =>
+          new Date(a.transactionDate).getTime() - new Date(b.transactionDate).getTime()
+      );
+
     const totalExpenseInPeriod =
       Math.round(expenseItems.reduce((s, t) => s + (Number(t.amount) || 0), 0) * 100) / 100;
+    const totalIncomeInPeriod =
+      Math.round(incomeItems.reduce((s, t) => s + (Number(t.amount) || 0), 0) * 100) / 100;
+    const netExpenseInPeriod =
+      Math.round((totalExpenseInPeriod - totalIncomeInPeriod) * 100) / 100;
+    const reportItems = [...expenseItems, ...incomeItems].sort(
+      (a, b) =>
+        new Date(a.transactionDate).getTime() - new Date(b.transactionDate).getTime()
+    );
 
-    // Custodians to include in Pivot Matrix (everyone with expenses in this period + active visible wallets)
+    // Custodians to include in Pivot Matrix (everyone with expenses/income in this period + active visible wallets)
     const custodianMap = new Map<
       string,
       {
@@ -2204,6 +2220,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         openingBalance: number;
         currentBalance: number;
         periodExpense: number;
+        periodIncome: number;
       }
     >();
 
@@ -2217,6 +2234,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         openingBalance: Math.round((Number(h.openingBalance) || 0) * 100) / 100,
         currentBalance: Math.round((Number(h.closingBalance) || 0) * 100) / 100,
         periodExpense: 0,
+        periodIncome: 0,
       });
     }
 
@@ -2228,10 +2246,11 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           holderId: t.holderId,
           holderName: t.holderName,
           shortName,
-          limit: getHolderLimit(t.holderId, false),
+          limit: getHolderLimit(t.holderId, fallbackSum?.isAccounting || false),
           openingBalance: Math.round((Number(fallbackSum?.openingBalance) || 0) * 100) / 100,
           currentBalance: Math.round((Number(fallbackSum?.closingBalance) || 0) * 100) / 100,
           periodExpense: 0,
+          periodIncome: 0,
         });
       }
       const cEntry = custodianMap.get(t.holderId)!;
@@ -2239,11 +2258,32 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         Math.round((cEntry.periodExpense + (Number(t.amount) || 0)) * 100) / 100;
     }
 
-    // Prioritize custodians who actually have expenses or balance
+    for (const t of incomeItems) {
+      if (!custodianMap.has(t.holderId)) {
+        const shortName = (t.holderName || "").trim().split(/\s+/)[0] || t.holderName;
+        const fallbackSum = holderSummaries.find((hs) => hs.holderId === t.holderId);
+        custodianMap.set(t.holderId, {
+          holderId: t.holderId,
+          holderName: t.holderName,
+          shortName,
+          limit: getHolderLimit(t.holderId, fallbackSum?.isAccounting || false),
+          openingBalance: Math.round((Number(fallbackSum?.openingBalance) || 0) * 100) / 100,
+          currentBalance: Math.round((Number(fallbackSum?.closingBalance) || 0) * 100) / 100,
+          periodExpense: 0,
+          periodIncome: 0,
+        });
+      }
+      const cEntry = custodianMap.get(t.holderId)!;
+      cEntry.periodIncome =
+        Math.round((cEntry.periodIncome + (Number(t.amount) || 0)) * 100) / 100;
+    }
+
+    // Prioritize custodians who actually have expenses, income, or balance
     const custodians = Array.from(custodianMap.values()).filter(
       (c) =>
         holderFilter !== "ALL" ||
         c.periodExpense > 0 ||
+        c.periodIncome > 0 ||
         c.currentBalance !== 0 ||
         custodianMap.size <= 4
     );
@@ -2270,6 +2310,27 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
 
     const pivotRows = categoryOrder.map((cat) => {
       const byHolder = pivotByCategory.get(cat) || {};
+      const rowTotal =
+        Math.round(
+          Object.values(byHolder).reduce((s, v) => s + (Number(v) || 0), 0) * 100
+        ) / 100;
+      return { category: cat, byHolder, rowTotal };
+    });
+
+    const incomeCategoryOrder: string[] = [];
+    const incomePivotByCategory = new Map<string, Record<string, number>>();
+    for (const t of incomeItems) {
+      const catLabel = t.category || PETTY_CASH_INCOME_CATEGORY;
+      if (!incomePivotByCategory.has(catLabel)) {
+        incomePivotByCategory.set(catLabel, {});
+        incomeCategoryOrder.push(catLabel);
+      }
+      const row = incomePivotByCategory.get(catLabel)!;
+      row[t.holderId] = Math.round(((row[t.holderId] || 0) + (Number(t.amount) || 0)) * 100) / 100;
+    }
+
+    const incomePivotRows = incomeCategoryOrder.map((cat) => {
+      const byHolder = incomePivotByCategory.get(cat) || {};
       const rowTotal =
         Math.round(
           Object.values(byHolder).reduce((s, v) => s + (Number(v) || 0), 0) * 100
@@ -2305,11 +2366,17 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       totalQuotaLimit,
       totalOpeningBalance,
       totalExpenseInPeriod,
+      totalIncomeInPeriod,
+      netExpenseInPeriod,
       totalNetCashBalance,
       thaiBahtTotalText: toThaiBahtText(totalExpenseInPeriod),
+      thaiBahtNetText: toThaiBahtText(Math.abs(netExpenseInPeriod)),
       expenseItems,
+      incomeItems,
+      reportItems,
       custodians,
       pivotRows,
+      incomePivotRows,
       formatCategoryLabel,
     };
   }, [
@@ -2486,6 +2553,12 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       ["วงเงินงบประมาณ (Wallet Budget)", rep.totalQuotaLimit.toFixed(2)],
       ["ยอดยกมาต้นงวด (Opening Balance)", rep.totalOpeningBalance.toFixed(2)],
       ["ยอดใช้จ่ายในงวดนี้ (Total Spent)", (-rep.totalExpenseInPeriod).toFixed(2)],
+      ...(rep.totalIncomeInPeriod > 0
+        ? [
+            ["รายรับอื่นๆ ในงวดนี้ (Other Income +)", rep.totalIncomeInPeriod.toFixed(2)],
+            ["ยอดใช้จ่ายสุทธิหลังหักรายรับ (Net Spent)", (-rep.netExpenseInPeriod).toFixed(2)],
+          ]
+        : []),
       [csvBalanceLabel, rep.totalNetCashBalance.toFixed(2)],
       ["ยอดที่บริษัทต้องเติมคืนให้เต็มงบ (Auto Top-Up Needed)", autoTopupNeeded.toFixed(2)],
       ["วันที่ส่งออก (Exported At)", format(new Date(), "dd/MM/yyyy HH:mm")],
@@ -2548,7 +2621,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         ? (existingWin as Window)
         : null;
     const rep = thaiAccountingReport;
-    if (rep.expenseItems.length === 0 && rep.custodians.length === 0) {
+    if (rep.reportItems.length === 0 && rep.custodians.length === 0) {
       validExistingWin?.close();
       toast.error("ไม่มีรายการสำหรับ Export PDF");
       return;
@@ -2572,11 +2645,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     const pivotFontPx = colCount >= 7 ? 8.5 : colCount >= 5 ? 9.5 : 10.5;
     const pivotPadPx = colCount >= 7 ? "5px 5px" : colCount >= 5 ? "6px 6px" : "7px 9px";
 
+    const hasIncome = rep.totalIncomeInPeriod > 0;
     const section1RowsHtml =
-      rep.expenseItems.length > 0
-        ? rep.expenseItems
+      rep.reportItems.length > 0
+        ? rep.reportItems
             .map((t, idx) => {
-              const catLabel = rep.formatCategoryLabel(t);
+              const isInc = t.type === "INCOME";
+              const catLabel = isInc ? (t.category || PETTY_CASH_INCOME_CATEGORY) : rep.formatCategoryLabel(t);
               const dateIso = format(new Date(t.transactionDate), "dd MMM yyyy");
               const shortHolder = (t.holderName || "").trim().split(/\s+/)[0] || t.holderName;
               const vendor = t.vendorName || "–";
@@ -2588,20 +2663,22 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     ? `<span class="badge badge-blue">Reviewed</span>`
                     : `<span class="badge badge-amber">Pending</span>`;
               return `
-                <tr>
+                <tr${isInc ? ` style="background:#f0fdf4;"` : ""}>
                   <td style="text-align:center;color:#64748b;font-weight:600;">${idx + 1}</td>
                   <td style="white-space:nowrap;color:#334155;font-weight:500;">${escapeHtml(dateIso)}</td>
                   ${isSingle ? "" : `<td style="color:#0f172a;font-weight:600;white-space:nowrap;">${escapeHtml(shortHolder)}</td>`}
                   <td style="color:#1e293b;word-break:break-word;">
-                    <div style="font-weight:600;color:#0f172a;">${escapeHtml(t.description || "–")}</div>
-                    <div style="font-size:9px;color:#64748b;margin-top:2px;">${escapeHtml(catLabel)}</div>
+                    <div style="font-weight:600;color:${isInc ? "#065f46" : "#0f172a"};">${escapeHtml(t.description || "–")}</div>
+                    <div style="font-size:9px;color:${isInc ? "#047857" : "#64748b"};margin-top:2px;">${
+                      isInc ? `<span class="badge badge-green" style="font-size:7.5px;padding:1px 5px;margin-right:3px;">+ รายรับ</span>` : ""
+                    }${escapeHtml(catLabel)}</div>
                   </td>
                   <td style="color:#334155;word-break:break-word;">
                     <div>${escapeHtml(vendor)}</div>
                     <div style="font-size:9px;color:#94a3b8;">${escapeHtml(billNo)}</div>
                   </td>
                   <td style="text-align:center;white-space:nowrap;">${statusHtml}</td>
-                  <td class="num" style="font-weight:700;color:#0f172a;">฿${fmtMoney(t.amount)}</td>
+                  <td class="num" style="font-weight:700;color:${isInc ? "#047857" : "#0f172a"};">${isInc ? "+" : ""}฿${fmtMoney(t.amount)}</td>
                 </tr>
               `;
             })
@@ -2635,12 +2712,51 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
               `;
             })
             .join("")
-        : `<tr><td colspan="${isSingle ? 2 : rep.custodians.length + 2}" style="text-align:center;color:#94a3b8;padding:14px;">ไม่มีข้อมูลค่าใช้จ่าย</td></tr>`;
+        : rep.incomePivotRows.length === 0
+          ? `<tr><td colspan="${isSingle ? 2 : rep.custodians.length + 2}" style="text-align:center;color:#94a3b8;padding:14px;">ไม่มีข้อมูลค่าใช้จ่าย</td></tr>`
+          : "";
+
+    const incomePivotRowsHtml = hasIncome
+      ? rep.incomePivotRows
+          .map((r) => {
+            const cells = isSingle
+              ? ""
+              : rep.custodians
+                  .map((c) => {
+                    const val = r.byHolder[c.holderId] || 0;
+                    return `<td class="num" style="color:#047857;">${val > 0 ? `+฿${fmtMoney(val)}` : "–"}</td>`;
+                  })
+                  .join("");
+            return `
+              <tr style="background:#f0fdf4;">
+                <td style="color:#065f46;font-weight:600;"><span class="badge badge-green" style="font-size:7.5px;padding:1px 5px;margin-right:4px;">+ รายรับ</span>${escapeHtml(r.category)}</td>
+                ${cells}
+                <td class="num" style="font-weight:700;color:#047857;background:#ecfdf5;">+฿${fmtMoney(r.rowTotal)}</td>
+              </tr>
+            `;
+          })
+          .join("")
+      : "";
 
     const pivotExpenseTotalsHtml = isSingle
       ? ""
       : rep.custodians
           .map((c) => `<td class="num" style="font-weight:700;color:#be123c;">฿${fmtMoney(c.periodExpense)}</td>`)
+          .join("");
+
+    const pivotIncomeTotalsHtml = isSingle
+      ? ""
+      : rep.custodians
+          .map((c) => `<td class="num" style="font-weight:700;color:#047857;">${c.periodIncome > 0 ? `+฿${fmtMoney(c.periodIncome)}` : "–"}</td>`)
+          .join("");
+
+    const pivotNetSpentTotalsHtml = isSingle
+      ? ""
+      : rep.custodians
+          .map((c) => {
+            const netC = Math.round((c.periodExpense - c.periodIncome) * 100) / 100;
+            return `<td class="num" style="font-weight:700;color:${netC < 0 ? "#047857" : "#0f172a"};">${netC < 0 ? "+" : ""}฿${fmtMoney(Math.abs(netC))}</td>`;
+          })
           .join("");
 
     const pivotNetBalanceTotalsHtml = isSingle
@@ -2805,14 +2921,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(${hasIncome ? 5 : 4}, 1fr);
       gap: 6px;
       margin-bottom: 9px;
     }
     .kpi-card {
       border: 1px solid #e2e8f0;
       border-radius: 7px;
-      padding: 5px 8px;
+      padding: ${hasIncome ? "5px 6px" : "5px 8px"};
       background: #ffffff;
     }
     .kpi-card.hero {
@@ -2821,7 +2937,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #ffffff;
     }
     .kpi-label {
-      font-size: 8.5px;
+      font-size: ${hasIncome ? "8px" : "8.5px"};
       line-height: 1.2;
       font-weight: 600;
       color: #64748b;
@@ -2830,7 +2946,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       color: #e0e7ff;
     }
     .kpi-val {
-      font-size: 13px;
+      font-size: ${hasIncome ? "11.5px" : "13px"};
       line-height: 1.15;
       font-weight: 800;
       margin-top: 1.5px;
@@ -2988,6 +3104,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         <div class="kpi-val" style="color:#e11d48;">-฿${fmtMoney(rep.totalExpenseInPeriod)}</div>
         <div class="kpi-sub">${rep.expenseItems.length} รายการใบเสร็จ</div>
       </div>
+      ${
+        hasIncome
+          ? `<div class="kpi-card" style="background:#f0fdf4;border-color:#bbf7d0;">
+        <div class="kpi-label" style="color:#047857;">Other Income (รายรับอื่นๆ)</div>
+        <div class="kpi-val" style="color:#059669;">+฿${fmtMoney(rep.totalIncomeInPeriod)}</div>
+        <div class="kpi-sub" style="color:#047857;">${rep.incomeItems.length} รายการรายรับ</div>
+      </div>`
+          : ""
+      }
       <div class="kpi-card">
         <div class="kpi-label">${
           rep.asOfDateLabel ? `Balance as of ${escapeHtml(rep.asOfDateLabel)}` : "Current Balance (คงเหลือ)"
@@ -3024,6 +3149,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           ${pivotExpenseTotalsHtml}
           <td class="num" style="font-weight:800;color:#be123c;background:#fff1f2;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
         </tr>
+        ${
+          hasIncome
+            ? `${incomePivotRowsHtml}
+        <tr style="background:#ecfdf5;border-top:1px solid #a7f3d0;">
+          <td style="font-weight:700;color:#065f46;">รวมรายรับอื่นๆ ในงวดนี้ (Other Income +)</td>
+          ${pivotIncomeTotalsHtml}
+          <td class="num" style="font-weight:800;color:#047857;background:#d1fae5;">+฿${fmtMoney(rep.totalIncomeInPeriod)}</td>
+        </tr>
+        <tr class="row-total">
+          <td style="font-weight:700;color:#0f172a;">${rep.netExpenseInPeriod < 0 ? "ยอดรายรับสุทธิ (Net Income)" : "ยอดใช้จ่ายสุทธิหลังหักรายรับ (Net Spent)"}</td>
+          ${pivotNetSpentTotalsHtml}
+          <td class="num" style="font-weight:800;color:${rep.netExpenseInPeriod < 0 ? "#047857" : "#0f172a"};background:#f1f5f9;">${rep.netExpenseInPeriod < 0 ? "+" : ""}฿${fmtMoney(Math.abs(rep.netExpenseInPeriod))}</td>
+        </tr>`
+            : ""
+        }
         <tr class="row-net">
           <td style="font-weight:700;color:#065f46;">${
             rep.asOfDateLabel
@@ -3041,7 +3181,11 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       </tbody>
     </table>
 
-    <div class="section-title"><span class="section-dot"></span> 2. รายละเอียดใบเสร็จและรายการค่าใช้จ่าย (${rep.expenseItems.length} รายการ)</div>
+    <div class="section-title"><span class="section-dot"></span> 2. รายละเอียดใบเสร็จและรายการค่าใช้จ่าย${
+      hasIncome
+        ? ` / รายรับอื่นๆ (${rep.expenseItems.length} รายจ่าย • ${rep.incomeItems.length} รายรับ)`
+        : ` (${rep.expenseItems.length} รายการ)`
+    }</div>
     <table class="tbl-items">
       <thead>
         <tr>
@@ -3060,9 +3204,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           <td colspan="${isSingle ? 5 : 6}" style="text-align:right;font-weight:700;color:#0f172a;">รวมค่าใช้จ่ายทั้งหมด (Total Spent):</td>
           <td class="num" style="font-weight:800;color:#0f172a;font-size:11px;">฿${fmtMoney(rep.totalExpenseInPeriod)}</td>
         </tr>
+        ${
+          hasIncome
+            ? `<tr style="background:#ecfdf5;">
+          <td colspan="${isSingle ? 5 : 6}" style="text-align:right;font-weight:700;color:#065f46;">รวมรายรับอื่นๆ (Other Income +):</td>
+          <td class="num" style="font-weight:800;color:#047857;font-size:11px;">+฿${fmtMoney(rep.totalIncomeInPeriod)}</td>
+        </tr>
+        <tr class="row-total">
+          <td colspan="${isSingle ? 5 : 6}" style="text-align:right;font-weight:800;color:#0f172a;">${rep.netExpenseInPeriod < 0 ? "ยอดรายรับสุทธิ (Net Income):" : "ยอดใช้จ่ายสุทธิหลังหักรายรับ (Net Total):"}</td>
+          <td class="num" style="font-weight:800;color:${rep.netExpenseInPeriod < 0 ? "#047857" : "#0f172a"};font-size:11px;">${rep.netExpenseInPeriod < 0 ? "+" : ""}฿${fmtMoney(Math.abs(rep.netExpenseInPeriod))}</td>
+        </tr>`
+            : ""
+        }
         <tr>
-          <td colspan="${isSingle ? 3 : 4}" style="text-align:right;color:#64748b;font-size:9.5px;">จำนวนเงินตัวอักษร:</td>
-          <td colspan="3" style="text-align:right;font-weight:700;font-style:italic;color:#0f172a;font-size:10px;">${escapeHtml(rep.thaiBahtTotalText)}</td>
+          <td colspan="${isSingle ? 3 : 4}" style="text-align:right;color:#64748b;font-size:9.5px;">${hasIncome ? (rep.netExpenseInPeriod < 0 ? "จำนวนเงินรายรับสุทธิตัวอักษร:" : "จำนวนเงินสุทธิตัวอักษร:") : "จำนวนเงินตัวอักษร:"}</td>
+          <td colspan="3" style="text-align:right;font-weight:700;font-style:italic;color:#0f172a;font-size:10px;">${escapeHtml(hasIncome ? rep.thaiBahtNetText : rep.thaiBahtTotalText)}</td>
         </tr>
       </tbody>
     </table>
@@ -4097,6 +4253,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           ? singleHolderSummary.closingBalance
           : thaiAccountingReport.totalNetCashBalance;
         const totalSpent = thaiAccountingReport.totalExpenseInPeriod;
+        const totalIncome = thaiAccountingReport.totalIncomeInPeriod;
+        const netSpent = thaiAccountingReport.netExpenseInPeriod;
         const autoTopupNeeded = Math.max(0, Math.round((budgetLimit - netBalance) * 100) / 100);
         const remainingPct = budgetLimit > 0 ? Math.min(100, Math.max(0, Math.round((netBalance / budgetLimit) * 100))) : 0;
         const usedPct = budgetLimit > 0 ? Math.min(100, Math.max(0, 100 - remainingPct)) : 0;
@@ -4159,8 +4317,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </div>
                 </div>
 
-                {/* 4-Card Budget & Auto Top-Up Calculation Strip */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+                {/* 4/5-Card Budget & Auto Top-Up Calculation Strip */}
+                <div className={`grid grid-cols-1 sm:grid-cols-2 ${totalIncome > 0 ? "xl:grid-cols-5" : "xl:grid-cols-4"} gap-2.5`}>
                   {/* Card 1: Wallet Budget (Editable at any time) */}
                   <div className="px-3.5 py-2.5 rounded-xl border border-slate-200/80 bg-slate-50/60 flex flex-col justify-between gap-1">
                     <div className="flex items-center justify-between gap-2">
@@ -4206,6 +4364,21 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                       {thaiAccountingReport.expenseItems.length} รายการใบเสร็จในงวดนี้
                     </span>
                   </div>
+
+                  {/* Card 2.5: Other Income (+) in Period */}
+                  {totalIncome > 0 && (
+                    <div className="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50/50 flex flex-col justify-between gap-1">
+                      <span className="text-xs leading-tight font-semibold text-emerald-800">
+                        Other Income (รายรับอื่นๆ +)
+                      </span>
+                      <div className="text-xl sm:text-2xl leading-tight font-extrabold text-emerald-600 tabular-nums">
+                        +฿{totalIncome.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <span className="text-[11px] leading-snug text-emerald-700">
+                        {thaiAccountingReport.incomeItems.length} รายการรายรับในงวดนี้
+                      </span>
+                    </div>
+                  )}
 
                   {/* Card 3: Current Cash Balance */}
                   <div className="px-3.5 py-2.5 rounded-xl border border-slate-200/80 bg-white flex flex-col justify-between gap-1">
@@ -4267,7 +4440,20 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                     <span>
-                      จำนวนเงินค่าใช้จ่ายตัวอักษร: <strong className="text-slate-800 italic">{thaiAccountingReport.thaiBahtTotalText}</strong>
+                      {totalIncome > 0 ? (
+                        <>
+                          {netSpent < 0 ? "ยอดรายรับสุทธิ (Net Income):" : "ยอดใช้จ่ายสุทธิหลังหักรายรับ:"}{" "}
+                          <strong className={`font-mono ${netSpent < 0 ? "text-emerald-700" : "text-slate-900"}`}>
+                            {netSpent < 0 ? "+" : ""}฿{Math.abs(netSpent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </strong>{" "}
+                          (<strong className="text-slate-800 italic">{thaiAccountingReport.thaiBahtNetText}</strong>)
+                        </>
+                      ) : (
+                        <>
+                          จำนวนเงินค่าใช้จ่ายตัวอักษร:{" "}
+                          <strong className="text-slate-800 italic">{thaiAccountingReport.thaiBahtTotalText}</strong>
+                        </>
+                      )}
                     </span>
                     {!singleHolderSummary && (
                       <span className="text-indigo-600 font-medium">
@@ -4281,14 +4467,16 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-base font-extrabold text-slate-900">
-                      1. Spending Breakdown by Category (สรุปค่าใช้จ่ายแยกตามหมวดหมู่)
+                      {totalIncome > 0
+                        ? "1. Spending & Other Income Breakdown by Category (สรุปค่าใช้จ่ายและรายรับอื่นๆ แยกตามหมวดหมู่)"
+                        : "1. Spending Breakdown by Category (สรุปค่าใช้จ่ายแยกตามหมวดหมู่)"}
                     </h3>
                     <span className="text-sm font-semibold text-slate-500">
-                      {thaiAccountingReport.pivotRows.length} หมวดหมู่
+                      {thaiAccountingReport.pivotRows.length + thaiAccountingReport.incomePivotRows.length} หมวดหมู่
                     </span>
                   </div>
 
-                  {thaiAccountingReport.pivotRows.length > 0 && (
+                  {(thaiAccountingReport.pivotRows.length > 0 || thaiAccountingReport.incomePivotRows.length > 0) && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {thaiAccountingReport.pivotRows.map((r) => {
                         const pct = totalSpent > 0 ? Math.round((r.rowTotal / totalSpent) * 100) : 0;
@@ -4317,6 +4505,27 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           </div>
                         );
                       })}
+                      {thaiAccountingReport.incomePivotRows.map((r) => (
+                        <div
+                          key={`inc-card-${r.category}`}
+                          className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-sm">
+                            <span className="font-semibold text-emerald-900 truncate">{r.category}</span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                                + รายรับ
+                              </span>
+                              <span className="font-mono font-bold text-emerald-700">
+                                +฿{r.rowTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="w-full h-2 bg-emerald-100 rounded-full overflow-hidden">
+                            <div className="h-full rounded-full bg-emerald-500" style={{ width: "100%" }} />
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -4361,7 +4570,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                               </td>
                             </tr>
                           ))
-                        ) : (
+                        ) : thaiAccountingReport.incomePivotRows.length === 0 ? (
                           <tr>
                             <td
                               colSpan={thaiAccountingReport.isSingleCustodian ? 2 : thaiAccountingReport.custodians.length + 2}
@@ -4370,7 +4579,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                               ไม่มีข้อมูลค่าใช้จ่ายในช่วงเวลานี้
                             </td>
                           </tr>
-                        )}
+                        ) : null}
 
                         <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
                           <td className="py-3 px-4">รวมยอดใช้จ่ายในงวดนี้ (Total Spent)</td>
@@ -4384,6 +4593,80 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             ฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
                         </tr>
+
+                        {totalIncome > 0 && (
+                          <>
+                            {thaiAccountingReport.incomePivotRows.map((r) => (
+                              <tr key={`inc-row-${r.category}`} className="bg-emerald-50/30 hover:bg-emerald-50/60">
+                                <td className="py-3 px-4 font-semibold text-emerald-900">
+                                  <span className="inline-block mr-2 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                    + รายรับ
+                                  </span>
+                                  {r.category}
+                                </td>
+                                {!thaiAccountingReport.isSingleCustodian &&
+                                  thaiAccountingReport.custodians.map((c) => {
+                                    const val = r.byHolder[c.holderId] || 0;
+                                    return (
+                                      <td
+                                        key={c.holderId}
+                                        className="py-3 px-3 text-right font-mono text-emerald-700 whitespace-nowrap"
+                                      >
+                                        {val > 0
+                                          ? `+฿${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                          : "–"}
+                                      </td>
+                                    );
+                                  })}
+                                <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700 bg-emerald-50/80 whitespace-nowrap">
+                                  +฿{r.rowTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </td>
+                              </tr>
+                            ))}
+
+                            <tr className="bg-emerald-50/70 border-t border-emerald-200/80 font-bold">
+                              <td className="py-3 px-4 text-emerald-900">รวมรายรับอื่นๆ ในงวดนี้ (Other Income +)</td>
+                              {!thaiAccountingReport.isSingleCustodian &&
+                                thaiAccountingReport.custodians.map((c) => (
+                                  <td key={c.holderId} className="py-3 px-3 text-right font-mono text-emerald-700 whitespace-nowrap">
+                                    {c.periodIncome > 0
+                                      ? `+฿${c.periodIncome.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                      : "–"}
+                                  </td>
+                                ))}
+                              <td className="py-3 px-4 text-right font-mono font-extrabold text-emerald-700 bg-emerald-100/70 whitespace-nowrap">
+                                +฿{totalIncome.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+
+                            <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                              <td className="py-3 px-4">
+                                {netSpent < 0 ? "ยอดรายรับสุทธิ (Net Income)" : "ยอดใช้จ่ายสุทธิหลังหักรายรับ (Net Spent)"}
+                              </td>
+                              {!thaiAccountingReport.isSingleCustodian &&
+                                thaiAccountingReport.custodians.map((c) => {
+                                  const netC = Math.round((c.periodExpense - c.periodIncome) * 100) / 100;
+                                  return (
+                                    <td
+                                      key={c.holderId}
+                                      className={`py-3 px-3 text-right font-mono whitespace-nowrap ${
+                                        netC < 0 ? "text-emerald-700" : "text-slate-900"
+                                      }`}
+                                    >
+                                      {netC < 0 ? "+" : ""}฿{Math.abs(netC).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </td>
+                                  );
+                                })}
+                              <td
+                                className={`py-3 px-4 text-right font-mono font-extrabold bg-slate-100/90 whitespace-nowrap ${
+                                  netSpent < 0 ? "text-emerald-700" : "text-slate-900"
+                                }`}
+                              >
+                                {netSpent < 0 ? "+" : ""}฿{Math.abs(netSpent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          </>
+                        )}
 
                         <tr className="bg-emerald-50/60 border-t border-emerald-200/70 font-bold">
                           <td className="py-3 px-4 text-emerald-900">
@@ -4439,10 +4722,14 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-base font-extrabold text-slate-900">
-                      2. Itemized Expense Details (รายละเอียดค่าใช้จ่ายและหลักฐานใบเสร็จ)
+                      {totalIncome > 0
+                        ? "2. Itemized Expense & Other Income Details (รายละเอียดค่าใช้จ่าย / รายรับอื่นๆ และหลักฐาน)"
+                        : "2. Itemized Expense Details (รายละเอียดค่าใช้จ่ายและหลักฐานใบเสร็จ)"}
                     </h3>
                     <span className="text-sm font-semibold text-slate-500">
-                      {thaiAccountingReport.expenseItems.length} รายการ
+                      {totalIncome > 0
+                        ? `${thaiAccountingReport.expenseItems.length} รายจ่าย • ${thaiAccountingReport.incomeItems.length} รายรับ`
+                        : `${thaiAccountingReport.expenseItems.length} รายการ`}
                     </span>
                   </div>
 
@@ -4463,11 +4750,19 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {thaiAccountingReport.expenseItems.length > 0 ? (
-                          thaiAccountingReport.expenseItems.map((t, idx) => {
+                        {thaiAccountingReport.reportItems.length > 0 ? (
+                          thaiAccountingReport.reportItems.map((t, idx) => {
                             const files = [...(t.receiptUrls || []), ...(t.slipUrls || [])];
+                            const isInc = t.type === "INCOME";
                             return (
-                              <tr key={t.id} className="hover:bg-slate-50/70">
+                              <tr
+                                key={t.id}
+                                className={
+                                  isInc
+                                    ? "bg-emerald-50/40 hover:bg-emerald-50/70"
+                                    : "hover:bg-slate-50/70"
+                                }
+                              >
                                 <td className="py-3 px-3 text-center text-slate-400 font-mono">{idx + 1}</td>
                                 <td className="py-3 px-3.5 whitespace-nowrap font-medium text-slate-700">
                                   {format(new Date(t.transactionDate), "dd MMM yyyy")}
@@ -4478,10 +4773,25 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                                   </td>
                                 )}
                                 <td className="py-3 px-3.5 max-w-[320px]">
-                                  <div className="font-semibold text-slate-900">{t.description || "–"}</div>
-                                  <span className="inline-block mt-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-xs font-medium">
-                                    {thaiAccountingReport.formatCategoryLabel(t)}
-                                  </span>
+                                  <div className={`font-semibold ${isInc ? "text-emerald-900" : "text-slate-900"}`}>
+                                    {t.description || "–"}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                                    {isInc && (
+                                      <span className="inline-block px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                        + รายรับ
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`inline-block px-2 py-0.5 rounded-md text-xs font-medium ${
+                                        isInc
+                                          ? "bg-emerald-100/70 text-emerald-800"
+                                          : "bg-slate-100 text-slate-600"
+                                      }`}
+                                    >
+                                      {isInc ? (t.category || PETTY_CASH_INCOME_CATEGORY) : thaiAccountingReport.formatCategoryLabel(t)}
+                                    </span>
+                                  </div>
                                 </td>
                                 <td className="py-3 px-3.5 text-slate-600">
                                   <div>{t.vendorName || "–"}</div>
@@ -4505,14 +4815,18 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold">
                                       <CheckCircle2 size={12} /> Approved
                                     </span>
+                                  ) : t.status === "REVIEWED" ? (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 text-xs font-semibold">
+                                      <CheckCircle2 size={12} /> Reviewed
+                                    </span>
                                   ) : (
                                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 text-xs font-semibold">
                                       <Clock size={12} /> Pending
                                     </span>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
-                                  ฿{Number(t.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                <td className={`py-3 px-4 text-right font-mono font-bold whitespace-nowrap ${isInc ? "text-emerald-700" : "text-slate-900"}`}>
+                                  {isInc ? "+" : ""}฿{Number(t.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                 </td>
                               </tr>
                             );
@@ -4538,6 +4852,36 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             ฿{totalSpent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
                         </tr>
+                        {totalIncome > 0 && (
+                          <>
+                            <tr className="bg-emerald-50/70 border-t border-emerald-200/80 font-bold text-emerald-900">
+                              <td
+                                colSpan={thaiAccountingReport.isSingleCustodian ? 6 : 7}
+                                className="py-3 px-4 text-right"
+                              >
+                                รวมรายรับอื่นๆ (Other Income +):
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-extrabold text-base text-emerald-700 whitespace-nowrap">
+                                +฿{totalIncome.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                            <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                              <td
+                                colSpan={thaiAccountingReport.isSingleCustodian ? 6 : 7}
+                                className="py-3.5 px-4 text-right"
+                              >
+                                {netSpent < 0 ? "ยอดรายรับสุทธิ (Net Income):" : "ยอดใช้จ่ายสุทธิหลังหักรายรับ (Net Total):"}
+                              </td>
+                              <td
+                                className={`py-3.5 px-4 text-right font-mono font-extrabold text-base whitespace-nowrap ${
+                                  netSpent < 0 ? "text-emerald-700" : "text-slate-900"
+                                }`}
+                              >
+                                {netSpent < 0 ? "+" : ""}฿{Math.abs(netSpent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          </>
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -5341,6 +5685,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                                 {cat}
                               </option>
                             ))}
+                            {!categories.some(
+                              (c) => c.toLowerCase().trim() === PETTY_CASH_INCOME_CATEGORY.toLowerCase()
+                            ) && (
+                              <option value={PETTY_CASH_INCOME_CATEGORY}>
+                                + {PETTY_CASH_INCOME_CATEGORY}
+                              </option>
+                            )}
                           </select>
                         </div>
 
@@ -7941,7 +8292,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         {returnInTxs.length > 0 && (
                           <div className="bg-white rounded-lg px-2.5 py-1.5 border border-emerald-100">
                             <span className="text-[10px] text-emerald-700 font-semibold block">
-                              Returned In ({returnInTxs.length})
+                              {returnInTxs.some((t) => t.type === "INCOME")
+                                ? `Income / Returned In (${returnInTxs.length})`
+                                : `Returned In (${returnInTxs.length})`}
                             </span>
                             <span className="font-mono font-bold text-emerald-600">
                               +฿{returnInSum.toLocaleString(undefined, { minimumFractionDigits: 2 })}
@@ -8162,7 +8515,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         {returnInTxs.length > 0 && (
                           <div className="bg-white rounded-lg px-2.5 py-1.5 border border-emerald-100 min-w-0">
                             <span className="text-[10px] text-emerald-700 font-semibold block truncate">
-                              Returned In ({returnInTxs.length})
+                              {returnInTxs.some((t) => t.type === "INCOME")
+                                ? `Income / Returned In (${returnInTxs.length})`
+                                : `Returned In (${returnInTxs.length})`}
                             </span>
                             <span className="font-mono font-bold text-emerald-600">
                               +฿{returnInSum.toLocaleString(undefined, { minimumFractionDigits: 2 })}
