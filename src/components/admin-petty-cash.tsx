@@ -405,6 +405,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
   const [claimsHolderFilter, setClaimsHolderFilter] = useState<string>("ALL");
   const [reviewApprovedAmount, setReviewApprovedAmount] = useState<string>("");
   const [reviewTopupChannel, setReviewTopupChannel] = useState<string>("Bank Account");
+  const [reviewTransferDate, setReviewTransferDate] = useState<string>(() =>
+    format(new Date(), "yyyy-MM-dd'T'HH:mm")
+  );
   const [reviewSourceHolderId, setReviewSourceHolderId] = useState<string>("");
   const [reviewSlipUrls, setReviewSlipUrls] = useState<string[]>([]);
   const [reviewRemark, setReviewRemark] = useState<string>("");
@@ -1519,12 +1522,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       toast.error("ไม่พบข้อมูลผู้ทำรายการ");
       return;
     }
-    if ((txMode === "EXPENSE" || txMode === "RETURN") && !isIncomeEntry && Math.round((availableWalletBalance - amt) * 100) / 100 < 0) {
-      toast.error(
-        `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`
-      );
-      return;
-    }
+    // [TEMP_ALLOW_NEGATIVE_PETTY_CASH] Temporarily allow negative petty cash wallet balances
+    // if ((txMode === "EXPENSE" || txMode === "RETURN") && !isIncomeEntry && Math.round((availableWalletBalance - amt) * 100) / 100 < 0) {
+    //   toast.error(
+    //     `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`
+    //   );
+    //   return;
+    // }
 
     if (!editingTx && txMode === "TOPUP") {
       if (!formTopupSourceAccount) {
@@ -1575,6 +1579,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         }
       }
 
+      const parsedFormDate = formDate ? new Date(formDate) : null;
+      const effectiveTxDate =
+        parsedFormDate && !isNaN(parsedFormDate.getTime()) ? parsedFormDate : new Date();
+
       if (editingTx) {
         const res = await updatePettyCashTransactionAction(editingTx.id, {
           amount: amt,
@@ -1589,7 +1597,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           paymentMethod: formPaymentMethod,
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
-          transactionDate: formDate ? new Date(formDate) : new Date(),
+          transactionDate: effectiveTxDate,
         });
         if (!res.success) {
           toast.error(res.error || "อัปเดตรายการไม่สำเร็จ");
@@ -1614,7 +1622,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           paymentMethod: "Transfer",
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
-          transactionDate: formDate ? new Date(formDate) : new Date(),
+          transactionDate: effectiveTxDate,
         });
         if (!res.success) {
           toast.error(res.error || "Failed to transfer from petty cash wallet");
@@ -1638,7 +1646,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           paymentMethod: formPaymentMethod || "Transfer",
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
-          transactionDate: formDate ? new Date(formDate) : new Date(),
+          transactionDate: effectiveTxDate,
         });
         if (!res.success) {
           toast.error(res.error || "โอนเงินสดย่อยไม่สำเร็จ");
@@ -1677,7 +1685,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
           paymentMethod: effectiveMethod,
           receiptUrls: formReceiptUrls,
           slipUrls: formSlipUrls,
-          transactionDate: formDate ? new Date(formDate) : new Date(),
+          transactionDate: effectiveTxDate,
         });
         if (!res.success) {
           toast.error(res.error || "บันทึกรายการไม่สำเร็จ");
@@ -1895,6 +1903,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
     setReviewReportTarget(rep);
     setReviewApprovedAmount(rep.requestedAmount.toFixed(2));
     setReviewTopupChannel(rep.topupChannel || "Bank Account");
+    setReviewTransferDate(format(new Date(), "yyyy-MM-dd'T'HH:mm"));
     const defaultSource =
       currentUser?.id && currentUser.id !== rep.holderId
         ? currentUser.id
@@ -1917,6 +1926,15 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
       toast.error("กรุณาระบุยอดอนุมัติเบิกชดเชยที่ถูกต้อง");
       return;
     }
+    const parsedTransferDate = reviewTransferDate ? new Date(reviewTransferDate) : null;
+    if (
+      action === "APPROVE_AND_DISBURSE" &&
+      reviewTransferDate &&
+      (!parsedTransferDate || isNaN(parsedTransferDate.getTime()))
+    ) {
+      toast.error("กรุณาระบุวันที่และเวลาโอนเงินจริงให้ถูกต้อง");
+      return;
+    }
 
     setIsReviewingReport(true);
     try {
@@ -1932,6 +1950,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
         sourceBranchId: sourceHolder?.branchId || "HQ",
         slipUrls: reviewSlipUrls,
         remark: reviewRemark.trim(),
+        transactionDate:
+          parsedTransferDate && !isNaN(parsedTransferDate.getTime())
+            ? parsedTransferDate.toISOString()
+            : undefined,
       });
 
       if (res.success) {
@@ -6533,10 +6555,10 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                   })()}
 
                   <div className="space-y-4 py-2 text-sm text-slate-800">
-                    {/* Top-up Date */}
+                    {/* Top-up Date & Time */}
                     <div className="grid grid-cols-12 items-center gap-3">
-                      <label className="col-span-4 font-bold text-slate-800">Top-up Date:</label>
-                      <div className="col-span-8">
+                      <label className="col-span-4 font-bold text-slate-800">Top-up Date &amp; Time:</label>
+                      <div className="col-span-8 grid grid-cols-2 gap-2">
                         <Input
                           type="date"
                           value={formDate ? formDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd")}
@@ -6544,6 +6566,16 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                             const d = e.target.value;
                             const timePart = formDate && formDate.includes("T") ? formDate.slice(11, 16) : format(new Date(), "HH:mm");
                             setFormDate(d ? `${d}T${timePart}` : format(new Date(), "yyyy-MM-dd'T'HH:mm"));
+                          }}
+                          className="h-10 rounded-md border-slate-300 text-sm text-slate-800"
+                        />
+                        <Input
+                          type="time"
+                          value={formDate && formDate.includes("T") ? formDate.slice(11, 16) : format(new Date(), "HH:mm")}
+                          onChange={(e) => {
+                            const t = e.target.value;
+                            const datePart = formDate ? formDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd");
+                            setFormDate(`${datePart}T${t || "00:00"}`);
                           }}
                           className="h-10 rounded-md border-slate-300 text-sm text-slate-800"
                         />
@@ -7006,9 +7038,9 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                 </div>
               )}
 
-              {/* Row 2: Amount, Payment Method (1-click pills), Date */}
+              {/* Row 2a: Amount & Payment Method (1-click pills) */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
-                <div className="md:col-span-4 space-y-1.5">
+                <div className="md:col-span-5 space-y-1.5">
                   <Label className="text-[11px] font-bold text-slate-700">
                     Amount (จำนวนเงิน) <span className="text-rose-500">*</span>
                   </Label>
@@ -7027,7 +7059,7 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                         isIncomeEntry
                           ? "border-emerald-300 text-emerald-700 focus:border-emerald-500"
                           : isExpenseOverdrawn
-                            ? "border-rose-400 text-rose-700 focus:border-rose-500"
+                            ? "border-amber-400 text-amber-800 focus:border-amber-500"
                             : "border-slate-300 focus:border-indigo-500"
                       }`}
                     />
@@ -7038,13 +7070,13 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     </p>
                   )}
                   {isExpenseOverdrawn && (
-                    <p className="text-[11px] font-semibold text-rose-600 leading-snug">
-                      ยอดเกินเงินคงเหลือในกระเป๋า (คงเหลือ ฿{availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ห้ามติดลบ
+                    <p className="text-[11px] font-semibold text-amber-700 leading-snug">
+                      ⚠️ ยอดเกินเงินคงเหลือในกระเป๋า (คงเหลือ ฿{availableWalletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — บันทึกติดลบได้ชั่วคราว
                     </p>
                   )}
                 </div>
 
-                <div className="md:col-span-5 space-y-1.5">
+                <div className="md:col-span-7 space-y-1.5">
                   <Label className="text-[11px] font-bold text-slate-700">
                     {isIncomeEntry ? "Payment Method (ช่องทางรับเงิน)" : "Payment Method (ช่องทางจ่าย)"}
                   </Label>
@@ -7069,13 +7101,33 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                     ))}
                   </div>
                 </div>
+              </div>
 
-                <div className="md:col-span-3 space-y-1.5">
+              {/* Row 2b: Date & Time */}
+              <div className="grid grid-cols-2 gap-3.5">
+                <div className="space-y-1.5">
                   <Label className="text-[11px] font-bold text-slate-700">Date (วันที่)</Label>
                   <Input
                     type="date"
                     value={formDate ? formDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd")}
-                    onChange={(e) => { const d = e.target.value; const timePart = formDate && formDate.includes("T") ? formDate.slice(11, 16) : format(new Date(), "HH:mm"); setFormDate(d ? `${d}T${timePart}` : format(new Date(), "yyyy-MM-dd'T'HH:mm")); }}
+                    onChange={(e) => {
+                      const d = e.target.value;
+                      const timePart = formDate && formDate.includes("T") ? formDate.slice(11, 16) : format(new Date(), "HH:mm");
+                      setFormDate(d ? `${d}T${timePart}` : format(new Date(), "yyyy-MM-dd'T'HH:mm"));
+                    }}
+                    className="h-10 rounded-xl text-xs font-mono bg-white border-slate-200 shadow-2xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-bold text-slate-700">Time (เวลา)</Label>
+                  <Input
+                    type="time"
+                    value={formDate && formDate.includes("T") ? formDate.slice(11, 16) : format(new Date(), "HH:mm")}
+                    onChange={(e) => {
+                      const t = e.target.value;
+                      const datePart = formDate ? formDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd");
+                      setFormDate(`${datePart}T${t || "00:00"}`);
+                    }}
                     className="h-10 rounded-xl text-xs font-mono bg-white border-slate-200 shadow-2xs"
                   />
                 </div>
@@ -7484,7 +7536,8 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
             </Button>
             <Button
               type="button"
-              disabled={isSubmittingTx || isUploadingReceipts || isUploadingSlips || isExpenseOverdrawn}
+              // [TEMP_ALLOW_NEGATIVE_PETTY_CASH] Allow submitting negative wallet balances temporarily
+              disabled={isSubmittingTx || isUploadingReceipts || isUploadingSlips}
               onClick={handleSubmitTransaction}
               className={`h-10 px-5 text-xs font-bold rounded-xl text-white cursor-pointer shadow-sm ${
                 txMode === "TOPUP" || isIncomeEntry
@@ -8649,6 +8702,54 @@ export function AdminPettyCash({ currentUser, selectedBranchId = "ALL" }: AdminP
                           </select>
                         </div>
                       </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <Label className="text-[11px] font-bold text-slate-700">
+                            Transfer Date (วันที่โอนจริง)
+                          </Label>
+                          <Input
+                            type="date"
+                            value={reviewTransferDate ? reviewTransferDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd")}
+                            onChange={(e) => {
+                              const d = e.target.value;
+                              const timePart =
+                                reviewTransferDate && reviewTransferDate.includes("T")
+                                  ? reviewTransferDate.slice(11, 16)
+                                  : format(new Date(), "HH:mm");
+                              setReviewTransferDate(
+                                d ? `${d}T${timePart}` : format(new Date(), "yyyy-MM-dd'T'HH:mm")
+                              );
+                            }}
+                            className="h-9 rounded-xl bg-white text-xs font-mono"
+                          />
+                        </div>
+
+                        <div className="space-y-1 min-w-0">
+                          <Label className="text-[11px] font-bold text-slate-700">
+                            Transfer Time (เวลาที่โอนจริง)
+                          </Label>
+                          <Input
+                            type="time"
+                            value={
+                              reviewTransferDate && reviewTransferDate.includes("T")
+                                ? reviewTransferDate.slice(11, 16)
+                                : format(new Date(), "HH:mm")
+                            }
+                            onChange={(e) => {
+                              const t = e.target.value;
+                              const datePart = reviewTransferDate
+                                ? reviewTransferDate.slice(0, 10)
+                                : format(new Date(), "yyyy-MM-dd");
+                              setReviewTransferDate(`${datePart}T${t || "00:00"}`);
+                            }}
+                            className="h-9 rounded-xl bg-white text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[10.5px] text-slate-500 -mt-1">
+                        ค่าเริ่มต้นคือวัน-เวลาปัจจุบัน — สามารถเลือกย้อนหลังให้ตรงตามสลิปโอนเงินจริงได้
+                      </p>
 
                       {reviewTopupChannel === "Petty Cash Wallet" && (
                         <div className="space-y-1 min-w-0">

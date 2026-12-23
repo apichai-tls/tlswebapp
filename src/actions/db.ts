@@ -11406,26 +11406,30 @@ export async function createPettyCashTransactionAction(data: {
               : "เฉพาะฝ่ายบัญชี (Tier 1) หรือผู้ดูแลระบบเท่านั้นที่สามารถทำรายการ Company Top-up ได้",
         };
       }
-    } else {
-      const balRows: any[] = await prisma.$queryRaw`
-        SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
-        FROM "PettyCashTransaction"
-        WHERE "holderId" = ${data.holderId}
-          AND "status" NOT IN ('REJECTED', 'VOID')
-      `;
-      const currentBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
-      if (Math.round((currentBal - amt) * 100) / 100 < 0) {
-        return {
-          success: false,
-          error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${currentBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
-        };
-      }
     }
+    // [TEMP_ALLOW_NEGATIVE_PETTY_CASH] Temporarily allow negative petty cash wallet balances
+    // else {
+    //   const balRows: any[] = await prisma.$queryRaw`
+    //     SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
+    //     FROM "PettyCashTransaction"
+    //     WHERE "holderId" = ${data.holderId}
+    //       AND "status" NOT IN ('REJECTED', 'VOID')
+    //   `;
+    //   const currentBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
+    //   if (Math.round((currentBal - amt) * 100) / 100 < 0) {
+    //     return {
+    //       success: false,
+    //       error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${currentBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
+    //     };
+    //   }
+    // }
 
     // TOPUP / ADJUST_ADD by Accounting/Admin is auto-approved; EXPENSE starts as PENDING (but deducts balance immediately per rule #1!)
     const initialStatus = isCredit ? "APPROVED" : "PENDING";
     const now = new Date();
-    const txDate = data.transactionDate ? new Date(data.transactionDate) : now;
+    const parsedTxDate = data.transactionDate ? new Date(data.transactionDate) : null;
+    const txDate =
+      parsedTxDate && !isNaN(parsedTxDate.getTime()) ? parsedTxDate : now;
     const id = crypto.randomUUID();
     const { ym, seqStr } = await getNextPettyCashSeq(txDate, false);
     const txNumber = `PC-${ym}-${seqStr}`;
@@ -11542,24 +11546,29 @@ export async function updatePettyCashTransactionAction(
     const nextMethod = data.paymentMethod !== undefined ? data.paymentMethod : existing.paymentMethod;
     const nextReceipts = data.receiptUrls !== undefined ? JSON.stringify(data.receiptUrls) : existing.receiptUrls;
     const nextSlips = data.slipUrls !== undefined ? JSON.stringify(data.slipUrls) : existing.slipUrls;
-    const nextTxDate = data.transactionDate ? new Date(data.transactionDate) : new Date(existing.transactionDate);
+    const parsedTxDate = data.transactionDate ? new Date(data.transactionDate) : null;
+    const nextTxDate =
+      parsedTxDate && !isNaN(parsedTxDate.getTime())
+        ? parsedTxDate
+        : new Date(existing.transactionDate);
     const shouldResubmit = Boolean(data.resubmit && existing.status === "REJECTED");
-    if (existing.direction === "DEBIT" && (existing.status !== "REJECTED" || shouldResubmit)) {
-      const balRows: any[] = await prisma.$queryRaw`
-        SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
-        FROM "PettyCashTransaction"
-        WHERE "holderId" = ${nextHolderId}
-          AND "status" NOT IN ('REJECTED', 'VOID')
-          AND "id" <> ${id}
-      `;
-      const availBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
-      if (Math.round((availBal - amt) * 100) / 100 < 0) {
-        return {
-          success: false,
-          error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือที่หักได้ ฿${availBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
-        };
-      }
-    }
+    // [TEMP_ALLOW_NEGATIVE_PETTY_CASH] Temporarily allow negative petty cash wallet balances
+    // if (existing.direction === "DEBIT" && (existing.status !== "REJECTED" || shouldResubmit)) {
+    //   const balRows: any[] = await prisma.$queryRaw`
+    //     SELECT COALESCE(SUM(CASE WHEN "direction" = 'CREDIT' THEN "amount" ELSE -"amount" END), 0) AS bal
+    //     FROM "PettyCashTransaction"
+    //     WHERE "holderId" = ${nextHolderId}
+    //       AND "status" NOT IN ('REJECTED', 'VOID')
+    //       AND "id" <> ${id}
+    //   `;
+    //   const availBal = Math.round((Number(balRows[0]?.bal) || 0) * 100) / 100;
+    //   if (Math.round((availBal - amt) * 100) / 100 < 0) {
+    //     return {
+    //       success: false,
+    //       error: `ยอดเงินคงเหลือในกระเป๋าไม่เพียงพอ (คงเหลือที่หักได้ ฿${availBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} แต่ต้องการบันทึก ฿${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) — ยอดคงเหลือในกระเป๋าห้ามติดลบ`,
+    //     };
+    //   }
+    // }
     const nextStatus = shouldResubmit ? "PENDING" : existing.status;
     const nextRejectReason = shouldResubmit ? null : existing.rejectReason;
     const nextApprovedById = shouldResubmit ? null : existing.approvedById;
@@ -11914,7 +11923,9 @@ export async function transferPettyCashAction(data: {
     }
 
     const now = new Date();
-    const txDate = data.transactionDate ? new Date(data.transactionDate) : now;
+    const parsedTxDate = data.transactionDate ? new Date(data.transactionDate) : null;
+    const txDate =
+      parsedTxDate && !isNaN(parsedTxDate.getTime()) ? parsedTxDate : now;
     const outId = crypto.randomUUID();
     const inId = crypto.randomUUID();
     const { ym, seqStr } = await getNextPettyCashSeq(txDate, true);
@@ -12571,6 +12582,7 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
   sourceBranchId?: string | null;
   slipUrls?: string[];
   remark?: string;
+  transactionDate?: string | Date;
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ["rider"] });
@@ -12675,6 +12687,9 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
 
     // 2. If APPROVE_AND_DISBURSE, automatically create the Top-up / Transfer transaction
     if (data.action === "APPROVE_AND_DISBURSE" && finalAmount > 0) {
+      const parsedTxDate = data.transactionDate ? new Date(data.transactionDate) : null;
+      const disburseTxDate =
+        parsedTxDate && !isNaN(parsedTxDate.getTime()) ? parsedTxDate : now;
       const descText =
         data.remark?.trim() ||
         `Replenishment per Approved Report #${rep.reportNumber} (${txIds.length} bills)`;
@@ -12691,7 +12706,7 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
           description: descText,
           paymentMethod: "Transfer",
           slipUrls: slipList,
-          transactionDate: now,
+          transactionDate: disburseTxDate,
         });
         if (!trRes.success) {
           return { success: false, error: trRes.error || "อนุมัติสำเร็จ แต่โอนเงินจากกระเป๋าต้นทางไม่สำเร็จ" };
@@ -12709,7 +12724,7 @@ export async function reviewPettyCashReplenishmentReportAction(data: {
           invoiceNo: rep.reportNumber,
           paymentMethod: channel === "Cash" ? "Cash" : "Transfer",
           slipUrls: slipList,
-          transactionDate: now,
+          transactionDate: disburseTxDate,
         });
         if (!topupRes.success) {
           return { success: false, error: topupRes.error || "อนุมัติสำเร็จ แต่สร้างรายการเติมเงินไม่สำเร็จ" };
