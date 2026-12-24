@@ -2637,14 +2637,6 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
 
             {viewMode === "list" && (
               <div className="flex gap-1.5 shrink-0 print:hidden">
-                <button
-                  onClick={() => setShowDailySale(true)}
-                  className="flex items-center gap-1.5 px-3 h-9 text-xs font-bold rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/80 transition-colors shadow-2xs cursor-pointer"
-                  title="Daily Sale Summary (Shop Paid & Top-up)"
-                >
-                  <Banknote size={14} className="text-indigo-600" />
-                  <span>Daily Sale</span>
-                </button>
                 {systemSettings?.cashDrawerShowManualButton !== "false" && (
                   <button
                     onClick={async () => {
@@ -2681,6 +2673,16 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 </button>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowDailySale(true)}
+              className="flex items-center gap-1.5 px-3 h-9 text-xs font-bold rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/80 transition-colors shadow-2xs cursor-pointer shrink-0 print:hidden"
+              title="Daily Sales Summary (Shop Paid & Top-up)"
+            >
+              <Banknote size={14} className="text-indigo-600" />
+              <span>Daily Sales</span>
+            </button>
 
             <div className="flex rounded-xl border border-slate-200/90 bg-slate-100/90 p-1 shrink-0">
               <button

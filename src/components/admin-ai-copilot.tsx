@@ -340,6 +340,7 @@ export function AdminAiCopilot({
   onOpenCreateJob,
 }: AdminAiCopilotProps) {
   const [open, setOpen] = useState(false);
+  const [hidden, setHidden] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -716,22 +717,38 @@ export function AdminAiCopilot({
   return (
     <>
       {/* Floating Copilot Launcher Button */}
-      {!open && (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="fixed bottom-5 right-5 z-40 group flex items-center gap-2.5 pl-3.5 pr-4 py-2.5 rounded-full bg-gradient-to-r from-slate-950 via-indigo-900 to-violet-900 text-white shadow-xl shadow-indigo-900/30 border border-indigo-400/30 hover:scale-[1.03] active:scale-[0.98] transition-all cursor-pointer"
-          title="Open TLS AI Staff Copilot"
-        >
-          <span className="relative flex h-7 w-7 items-center justify-center rounded-full bg-indigo-500/30 border border-indigo-300/40">
-            <Sparkles size={15} className="text-indigo-200 group-hover:text-white transition-colors" />
-            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-950" />
-          </span>
-          <div className="text-left leading-tight">
-            <div className="text-xs font-black tracking-tight">AI Assistant</div>
-            <div className="text-[10px] text-indigo-200/90 font-medium">Guide &amp; assist</div>
+      {!open && !hidden && (
+        <div className="fixed bottom-5 right-5 z-40 print:hidden">
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpen(true)}
+              className="group flex items-center gap-2.5 pl-3.5 pr-4 py-2.5 rounded-full bg-gradient-to-r from-slate-950 via-indigo-900 to-violet-900 text-white shadow-xl shadow-indigo-900/30 border border-indigo-400/30 hover:scale-[1.03] active:scale-[0.98] transition-all cursor-pointer"
+              title="Open TLS AI Staff Copilot"
+            >
+              <span className="relative flex h-7 w-7 items-center justify-center rounded-full bg-indigo-500/30 border border-indigo-300/40">
+                <Sparkles size={15} className="text-indigo-200 group-hover:text-white transition-colors" />
+                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-950" />
+              </span>
+              <div className="text-left leading-tight">
+                <div className="text-xs font-black tracking-tight">AI Assistant</div>
+                <div className="text-[10px] text-indigo-200/90 font-medium">Guide &amp; assist</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setHidden(true);
+              }}
+              className="absolute -top-2 -right-1.5 w-5 h-5 rounded-full bg-slate-800 hover:bg-red-600 text-slate-200 hover:text-white border border-slate-500/80 shadow-md flex items-center justify-center transition-colors cursor-pointer"
+              title="ซ่อนปุ่ม AI Assistant ชั่วคราว (Refresh เพื่อแสดงอีกครั้ง)"
+              aria-label="Hide AI Assistant"
+            >
+              <X size={11} strokeWidth={2.5} />
+            </button>
           </div>
-        </button>
+        </div>
       )}
 
       {/* Slide-Over Conversational AI Copilot Drawer */}
