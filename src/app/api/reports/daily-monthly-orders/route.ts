@@ -102,7 +102,11 @@ function extractMemberUsageAmount(job: {
         for (const p of parsed.payments) {
           const amt = Math.max(0, Number(p?.amount) || 0);
           if (amt <= 0) continue;
-          const ch = normalizePaymentChannel(p?.channel || p?.method);
+          const ch = normalizePaymentChannel(
+            p?.channel ||
+            (job.paymentChannel && job.paymentChannel !== "Split Payment" ? job.paymentChannel : undefined) ||
+            p?.method
+          );
           if (ch === "Deduct Member") {
             memberSum += amt;
           }
@@ -350,10 +354,10 @@ async function computeReportRows(params: {
 
   const nonTopupJobs = jobs.filter((j) => !isTopUpJobRecord(j));
 
-  // Fetch RiderTransaction commissions for completed jobs in range
+  // Fetch RiderTransaction commissions for paid completed jobs in range
   const completedIdsInRange: string[] = [];
   for (const j of nonTopupJobs) {
-    if (j.status !== "completed") continue;
+    if (j.status !== "completed" || (!j.isPaid && !j.isShopPaid)) continue;
     const compDate = j.completedAt || j.createdAt;
     if (compDate >= rangeStart && compDate < rangeEnd) {
       completedIdsInRange.push(j.id);
@@ -412,8 +416,8 @@ async function computeReportRows(params: {
       }
     }
 
-    // B. Completion-date metrics (Completed Orders, Gross Revenue, Member Usage, Rider Comm, Net Earnings)
-    if (j.status === "completed") {
+    // B. Completion-date metrics (Paid Completed Orders, Gross Revenue, Member Usage, Rider Comm, Net Earnings)
+    if (j.status === "completed" && isPaid) {
       const compDate = j.completedAt || j.createdAt;
       if (compDate >= rangeStart && compDate < rangeEnd) {
         const compKey =

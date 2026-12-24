@@ -11,6 +11,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { normalizePaymentChannel } from "@/lib/sales-forecast-engine";
 import { 
   CalendarDays, 
   Banknote, 
@@ -75,16 +76,7 @@ export interface UnifiedDailySaleItem {
 }
 
 function normalizeChannelName(name?: string | null): string {
-  if (!name || !name.trim()) return "Unspecified";
-  const trimmed = name.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "cash" || lower === "cash / cod" || lower === "cash/cod" || lower.includes("เงินสด")) return "Cash / COD";
-  if (lower === "transfer" || lower === "promptpay" || lower === "โอน" || lower === "โอนเงิน") return "Transfer";
-  if (lower === "credit card" || lower === "card" || lower === "บัตรเครดิต") return "Credit Card";
-  if (lower === "deduct member" || lower === "wallet" || lower === "credit" || lower.includes("กระเป๋า")) return "Deduct Member";
-  if (lower === "hq/credit" || lower === "hq credit") return "HQ/Credit";
-  if (lower.includes("beam") || lower.includes("gateway")) return "Beam Gateway";
-  return trimmed;
+  return normalizePaymentChannel(name);
 }
 
 export function DailySaleDialog({
@@ -367,9 +359,16 @@ export function DailySaleDialog({
       const ch = item.paymentChannel;
       if (ch === "Cash / COD") {
         cashTotal += amt;
-      } else if (ch === "Transfer") {
+      } else if (
+        ch === "Transfer" ||
+        ch === "PromptPay" ||
+        ch === "EDC QR Code" ||
+        ch === "Wise" ||
+        ch === "Beam Gateway" ||
+        ch === "KBank Gateway"
+      ) {
         transferTotal += amt;
-      } else if (ch === "Credit Card") {
+      } else if (ch === "EDC Credit Card") {
         cardTotal += amt;
       } else if (ch === "Deduct Member") {
         memberDeductTotal += amt;
@@ -739,8 +738,14 @@ export function DailySaleDialog({
                 <option value="all">All Channels</option>
                 <option value="Cash / COD">Cash / COD</option>
                 <option value="Transfer">Transfer</option>
-                <option value="Credit Card">Credit Card</option>
-                <option value="Deduct Member">Member Deduct</option>
+                <option value="PromptPay">PromptPay</option>
+                <option value="Wise">Wise</option>
+                <option value="EDC Credit Card">EDC Credit Card</option>
+                <option value="EDC QR Code">EDC QR Code</option>
+                <option value="Beam Gateway">Beam Gateway</option>
+                <option value="KBank Gateway">KBank Gateway</option>
+                <option value="Deduct Member">Deduct Member</option>
+                <option value="HQ/Credit">HQ/Credit</option>
               </select>
 
               <div className="relative flex-1 sm:w-56">
@@ -825,10 +830,16 @@ export function DailySaleDialog({
                                   ? "bg-emerald-100 text-emerald-800"
                                   : item.paymentChannel === "Transfer"
                                   ? "bg-indigo-100 text-indigo-800"
-                                  : item.paymentChannel === "Credit Card"
+                                  : item.paymentChannel === "PromptPay" || item.paymentChannel === "EDC QR Code"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : item.paymentChannel === "EDC Credit Card"
                                   ? "bg-sky-100 text-sky-800"
+                                  : item.paymentChannel === "Beam Gateway" || item.paymentChannel === "KBank Gateway"
+                                  ? "bg-cyan-100 text-cyan-800"
                                   : item.paymentChannel === "Deduct Member"
                                   ? "bg-purple-100 text-purple-800"
+                                  : item.paymentChannel === "HQ/Credit"
+                                  ? "bg-amber-100 text-amber-800"
                                   : "bg-slate-100 text-slate-700"
                               }`}
                             >

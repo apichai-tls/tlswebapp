@@ -64,75 +64,132 @@ export interface PaymentTypeRow {
   netAmount: number;
 }
 
-// Standard payment types recognized in the POS system (from Loyverse screenshot)
+// Standard payment types matching Edit Job dropdown (Setting.paymentChannels)
 const STANDARD_PAYMENT_TYPES = [
-  "Cash",
-  "Cash rounding",
-  "COM TAX/ใบกำกับภาษี",
-  "CREDIT/DEBIT CARD",
-  "DEDUCT PACKAGE",
-  "KBANK GATEWAY-CREDIT",
-  "QR CODE-KBANK",
-  "TRANSER-KBANK",
-  "TRANSFER - BBL",
-  "WISE",
+  "Cash / COD",
+  "Transfer",
+  "PromptPay",
+  "Wise",
+  "EDC Credit Card",
+  "EDC QR Code",
+  "Beam Gateway",
+  "KBank Gateway",
+  "Deduct Member",
+  "HQ/Credit",
 ];
 
+function isTopUpJob(job: Job): boolean {
+  return job.status === "topup" || String(job.id || "").toUpperCase().startsWith("TU-");
+}
+
+function parseValidDate(value: unknown): Date | null {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value as string | number);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function getJobFallbackPaymentDate(job: Job): Date | null {
+  const shopPaid = parseValidDate((job as any).shopPaidAt);
+  if (shopPaid) return shopPaid;
+  const csoPaid = parseValidDate((job as any).csoPaidAt);
+  if (csoPaid) return csoPaid;
+  if (job.adminNotesJson) {
+    try {
+      const parsed = JSON.parse(job.adminNotesJson);
+      if (Array.isArray(parsed?.payments) && parsed.payments.length > 0) {
+        for (let i = parsed.payments.length - 1; i >= 0; i--) {
+          const ts = parseValidDate(parsed.payments[i]?.timestamp);
+          if (ts) return ts;
+        }
+      }
+    } catch {}
+  }
+  return parseValidDate(job.createdAt);
+}
+
+function resolvePaymentLegChannel(pay: any, job: Job): string {
+  return (
+    pay?.channel ||
+    (job.paymentChannel && job.paymentChannel !== "Split Payment" ? job.paymentChannel : undefined) ||
+    pay?.method ||
+    job.paymentMethod ||
+    "Cash"
+  );
+}
+
 export function normalizePaymentType(raw?: string | null): string {
-  if (!raw) return "Cash";
+  if (!raw || !raw.trim()) return "Cash / COD";
   const trimmed = raw.trim();
   const lower = trimmed.toLowerCase();
 
-  if (lower === "cash" || lower === "cash / cod" || lower === "cod") {
-    return "Cash";
+  // 1. Cash
+  if (lower === "cash" || lower === "cash / cod" || lower === "cash/cod" || lower === "cod" || lower.includes("เงินสด")) {
+    return "Cash / COD";
   }
-  if (lower.includes("rounding")) {
-    return "Cash rounding";
+  // 2. HQ/Credit (must precede Deduct/Credit/Member)
+  if (lower.includes("hq/credit") || lower === "hq credit") {
+    return "HQ/Credit";
   }
-  if (lower.includes("tax") || lower.includes("ภาษี") || lower.includes("com tax")) {
-    return "COM TAX/ใบกำกับภาษี";
-  }
+  // 3. Deduct Member (Member Wallet only)
   if (
-    lower === "credit/debit card" || 
-    lower === "credit card" || 
-    lower === "card" || 
-    lower === "debit"
-  ) {
-    return "CREDIT/DEBIT CARD";
-  }
-  if (
-    lower.includes("deduct") || 
-    lower.includes("package") || 
-    lower.includes("hq/credit") || 
+    lower.includes("deduct") ||
+    lower.includes("package") ||
     lower.includes("member credit") ||
-    lower === "credit"
+    lower === "wallet" ||
+    lower === "member_wallet" ||
+    lower === "credit" ||
+    lower.includes("member")
   ) {
-    return "DEDUCT PACKAGE";
+    return "Deduct Member";
   }
-  if (lower.includes("gateway") || (lower.includes("kbank") && lower.includes("credit"))) {
-    return "KBANK GATEWAY-CREDIT";
+  // 4. KBank Gateway (must precede generic gateway)
+  if ((lower.includes("kbank") && (lower.includes("gateway") || lower.includes("credit"))) || lower.includes("kbank gateway")) {
+    return "KBank Gateway";
   }
-  if (lower.includes("qr") || lower.includes("promptpay") || lower.includes("qr code")) {
-    return "QR CODE-KBANK";
+  // 5. Beam Gateway (must precede PromptPay/QR — captures "Gateway", "BEAM Gateway", "Beam Checkout (Thai PromptPay QR)")
+  if (lower.includes("beam") || lower.includes("gateway")) {
+    return "Beam Gateway";
   }
-  if (lower.includes("transer-kbank") || lower.includes("transfer-kbank") || (lower.includes("kbank") && lower.includes("transfer"))) {
-    return "TRANSER-KBANK";
+  // 6. EDC QR Code (must precede generic EDC and generic QR)
+  if (lower.includes("edc") && (lower.includes("qr") || lower.includes("promptpay"))) {
+    return "EDC QR Code";
   }
-  if (lower.includes("bbl") || lower.includes("bangkok bank")) {
-    return "TRANSFER - BBL";
+  // 7. EDC Credit Card
+  if (
+    lower.includes("edc") ||
+    lower.includes("credit card") ||
+    lower.includes("credit/debit") ||
+    lower === "credit_card" ||
+    lower === "card" ||
+    lower === "debit" ||
+    lower === "บัตรเครดิต"
+  ) {
+    return "EDC Credit Card";
   }
+  // 8. PromptPay (includes Top-Up "QR Code" & "QR CODE-KBANK")
+  if (
+    lower === "promptpay" ||
+    lower === "prompt pay" ||
+    lower.includes("promptpay") ||
+    lower.includes("พร้อมเพย์") ||
+    lower.includes("qr")
+  ) {
+    return "PromptPay";
+  }
+  // 9. Wise
   if (lower === "wise" || lower.includes("wise") || lower.includes("transferwise")) {
-    return "WISE";
+    return "Wise";
   }
-  if (lower.includes("transfer") || lower === "bank transfer") {
-    return "TRANSER-KBANK";
+  // 10. Transfer (includes legacy "TRANSER-KBANK" typo)
+  if (lower.includes("transfer") || lower.includes("transer") || lower === "โอน" || lower === "โอนเงิน") {
+    return "Transfer";
   }
 
   // Preserve recognized standard name if case-insensitive match
   const matchedStandard = STANDARD_PAYMENT_TYPES.find(s => s.toLowerCase() === lower);
   if (matchedStandard) return matchedStandard;
 
-  return trimmed.toUpperCase();
+  return trimmed;
 }
 
 export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onViewJob }: ReportsSalesByPaymentTypeProps) {
@@ -342,20 +399,13 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
     return true;
   };
 
-  // --- Filter Jobs by Scope ---
-  const currentPeriodJobs = useMemo(() => {
+  // --- Filter Jobs by Scope (Store & Employee; date filtering happens per payment leg/date below) ---
+  const scopedJobs = useMemo(() => {
     return jobs.filter(j => {
-      if (!j.createdAt) return false;
-      const jDate = new Date(j.createdAt);
-      if (jDate < startDate || jDate > endDate) return false;
+      if (isTopUpJob(j)) return false;
 
       // Store filter
       if (selectedStore !== "all" && j.branchId !== selectedStore) {
-        return false;
-      }
-
-      // Time filter
-      if (!isInTimeRange(jDate, selectedTimeRange)) {
         return false;
       }
 
@@ -367,7 +417,7 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
 
       return true;
     });
-  }, [jobs, startDate, endDate, selectedStore, selectedTimeRange, selectedEmployee]);
+  }, [jobs, selectedStore, selectedEmployee]);
 
   // --- Filter Topups by Scope ---
   const currentPeriodTopUps = useMemo(() => {
@@ -427,8 +477,8 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
       return initial;
     };
 
-    // 1. Process Jobs
-    currentPeriodJobs.forEach(job => {
+    // 1. Process Jobs strictly by payment date
+    scopedJobs.forEach(job => {
       const isCancelled =
         job.status === "cancel" &&
         Boolean(job.isShopPaid || (job as any).refundId || (job.remark && job.remark.toLowerCase().includes("refund")));
@@ -439,7 +489,18 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
       const totalAmount = Number(job.totalAmount) || 0;
 
       if (isCancelled) {
-        // Refund item
+        const refundDate =
+          parseValidDate((job as any).shopPaidAt) ||
+          parseValidDate((job as any).csoPaidAt) ||
+          parseValidDate((job as any).updatedAt) ||
+          parseValidDate(job.createdAt);
+        if (!refundDate || refundDate < startDate || refundDate > endDate || !isInTimeRange(refundDate, selectedTimeRange)) {
+          return;
+        }
+        // Skip ฿0 Pre-paid / Split Delivery cancelled Part-2 stubs
+        if (totalAmount === 0 && (job.paymentChannel || "").toLowerCase().includes("pre-paid")) {
+          return;
+        }
         const pType = normalizePaymentType(job.paymentChannel || job.paymentMethod || "Cash");
         const row = getOrCreate(pType);
         row.refundTransactions += 1;
@@ -455,8 +516,12 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
           if (parsed && Array.isArray(parsed.payments) && parsed.payments.length > 0) {
             hasSplitPayments = true;
             parsed.payments.forEach((pay: any) => {
+              const payDate = parseValidDate(pay?.timestamp) || getJobFallbackPaymentDate(job);
+              if (!payDate || payDate < startDate || payDate > endDate || !isInTimeRange(payDate, selectedTimeRange)) {
+                return;
+              }
               const amount = Number(pay.amount) || 0;
-              const pType = normalizePaymentType(pay.channel || pay.method || job.paymentChannel || job.paymentMethod || "Cash");
+              const pType = normalizePaymentType(resolvePaymentLegChannel(pay, job));
               const row = getOrCreate(pType);
               row.paymentTransactions += 1;
               row.paymentAmount += amount;
@@ -466,6 +531,10 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
       }
 
       if (!hasSplitPayments) {
+        const payDate = getJobFallbackPaymentDate(job);
+        if (!payDate || payDate < startDate || payDate > endDate || !isInTimeRange(payDate, selectedTimeRange)) {
+          return;
+        }
         const pType = normalizePaymentType(job.paymentChannel || job.paymentMethod || "Cash");
         const row = getOrCreate(pType);
         row.paymentTransactions += 1;
@@ -476,7 +545,7 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
     // 2. Process Top-ups
     currentPeriodTopUps.forEach(topup => {
       const amount = Number(topup.amount) || 0;
-      const pType = normalizePaymentType(topup.paymentChannel || "TRANSER-KBANK");
+      const pType = normalizePaymentType(topup.paymentChannel || "Transfer");
       const row = getOrCreate(pType);
 
       if (topup.status === "cancelled") {
@@ -498,7 +567,7 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
       .filter(row => row.paymentTransactions > 0 || row.refundTransactions > 0 || STANDARD_PAYMENT_TYPES.includes(row.paymentType));
 
     return rows;
-  }, [currentPeriodJobs, currentPeriodTopUps]);
+  }, [scopedJobs, currentPeriodTopUps, startDate, endDate, selectedTimeRange]);
 
   // --- Sorting ---
   const handleSort = (column: keyof PaymentTypeRow) => {
@@ -732,13 +801,16 @@ export function ReportsSalesByPaymentType({ jobs, selectedBranch = "all", onView
       <div className="bg-white dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden">
         
         {/* Card Header with EXPORT Button */}
-        <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+        <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
           <button
             onClick={handleExportCSV}
             className="text-xs font-extrabold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 tracking-wider uppercase transition-colors cursor-pointer"
           >
             EXPORT
           </button>
+          <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-900/60">
+            Filtered by Payment Date
+          </span>
         </div>
 
         {/* Table Content */}

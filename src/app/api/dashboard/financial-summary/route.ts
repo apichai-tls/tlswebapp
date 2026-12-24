@@ -89,7 +89,11 @@ function extractMemberUsageAmount(job: {
         for (const p of parsed.payments) {
           const amt = Math.max(0, Number(p?.amount) || 0);
           if (amt <= 0) continue;
-          const ch = normalizePaymentChannel(p?.channel || p?.method);
+          const ch = normalizePaymentChannel(
+            p?.channel ||
+            (job.paymentChannel && job.paymentChannel !== "Split Payment" ? job.paymentChannel : undefined) ||
+            p?.method
+          );
           if (ch === "Deduct Member") {
             memberSum += amt;
           }
@@ -219,6 +223,8 @@ export async function GET(request: NextRequest) {
             memberUsageOrders: 0,
             riderCommissions: 0,
             netPlatformEarnings: 0,
+            unpaidCompletedCount: 0,
+            unpaidCompletedAmount: 0,
           });
         }
       }
@@ -237,6 +243,8 @@ export async function GET(request: NextRequest) {
             memberUsageOrders: 0,
             riderCommissions: 0,
             netPlatformEarnings: 0,
+            unpaidCompletedCount: 0,
+            unpaidCompletedAmount: 0,
           });
         }
         branchFilter = { branchId: rawBranchId };
@@ -271,6 +279,8 @@ export async function GET(request: NextRequest) {
       select: {
         id: true,
         status: true,
+        isPaid: true,
+        isShopPaid: true,
         totalAmount: true,
         pickupCommission: true,
         deliveryCommission: true,
@@ -339,9 +349,16 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    // Fetch actual recorded RiderTransaction commission payouts for these completed jobs (chunked for safety)
+    // Split paid vs unpaid completed orders (exclude unpaid completed orders from financial totals)
+    const paidCompleted = filtered.filter((j) => Boolean(j.isPaid || j.isShopPaid));
+    const unpaidCompleted = filtered.filter((j) => !j.isPaid && !j.isShopPaid);
+    const unpaidCompletedAmount = round2(
+      unpaidCompleted.reduce((s, j) => s + Math.max(0, Number(j.totalAmount) || 0), 0)
+    );
+
+    // Fetch actual recorded RiderTransaction commission payouts for these paid completed jobs (chunked for safety)
     const txCommissionByJobId = new Map<string, number>();
-    const jobIds = filtered.map((j) => j.id);
+    const jobIds = paidCompleted.map((j) => j.id);
     const CHUNK_SIZE = 4000;
     for (let i = 0; i < jobIds.length; i += CHUNK_SIZE) {
       const chunk = jobIds.slice(i, i + CHUNK_SIZE);
@@ -370,7 +387,7 @@ export async function GET(request: NextRequest) {
     let memberUsageOrders = 0;
     let riderCommissionsSum = 0;
 
-    for (const job of filtered) {
+    for (const job of paidCompleted) {
       grossRevenueSum += Math.max(0, Number(job.totalAmount) || 0);
 
       const usedMember = extractMemberUsageAmount(job);
@@ -403,12 +420,14 @@ export async function GET(request: NextRequest) {
         period,
         branchId: rawBranchId,
         segment,
-        completedCount: filtered.length,
+        completedCount: paidCompleted.length,
         grossRevenue,
         memberUsage,
         memberUsageOrders,
         riderCommissions,
         netPlatformEarnings,
+        unpaidCompletedCount: unpaidCompleted.length,
+        unpaidCompletedAmount,
       },
       {
         headers: {

@@ -34,6 +34,12 @@ import {
 import { shopStore, jobStore, type Job } from "@/lib/store";
 import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import {
+  isTopUpJob,
+  getJobEffectivePaymentDate,
+  isZeroPrepaidCancelStub,
+  isJobVatExempt,
+} from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -400,11 +406,13 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
   const previousTopUpTotals = useMemo(() => calculateTopUpTotals(previousPeriodTopUps), [previousPeriodTopUps]);
   const topUpDelta = useMemo(() => calculateDiff(currentTopUpTotals.amount, previousTopUpTotals.amount), [currentTopUpTotals.amount, previousTopUpTotals.amount]);
 
-  // --- Filtering Helper ---
+  // --- Filtering Helper (by Payment Date) ---
   const filterJobsByScope = (jobList: Job[], start: Date, end: Date) => {
     return jobList.filter(job => {
-      if (!job.createdAt) return false;
-      const jobDate = new Date(job.createdAt);
+      if (isTopUpJob(job)) return false;
+      if (isZeroPrepaidCancelStub(job)) return false;
+      const jobDate = getJobEffectivePaymentDate(job);
+      if (!jobDate) return false;
       if (jobDate < start || jobDate > end) return false;
 
       // Store filter
@@ -448,15 +456,19 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     let refunds = 0;
     let discounts = 0;
     let paidOrderCount = 0;
+    let taxableNetSales = 0;
 
     jobList.forEach(job => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const total = Number(job.totalAmount) || 0;
       const discount = Number(job.discount) || 0;
       const isCancel = job.status === "cancel";
       const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));
+      const isExempt = isJobVatExempt(job);
 
       if (isRefund) {
         refunds += total;
+        if (!isExempt) taxableNetSales -= total;
         return;
       }
 
@@ -469,12 +481,13 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
         // Gross sales is value before discount
         grossSales += (total + discount);
         discounts += discount;
+        if (!isExempt) taxableNetSales += total;
       }
     });
 
     const netSales = Math.max(0, grossSales - refunds - discounts);
     const grossProfit = netSales; // Service business: Gross Profit = Net Sales
-    const taxes = (netSales * 7) / 107; // 7% VAT inclusive
+    const taxes = (Math.max(0, taxableNetSales) * 7) / 107; // 7% VAT inclusive on taxable orders
 
     return {
       grossSales,
@@ -483,6 +496,7 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
       netSales,
       grossProfit,
       taxes,
+      taxableNetSales: Math.max(0, taxableNetSales),
       paidOrderCount
     };
   };
@@ -502,7 +516,7 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     const combinedGross = currentTotals.grossSales + currentTopUpTotals.amount;
     const combinedNet = currentTotals.netSales + currentTopUpTotals.amount;
     const combinedProfit = currentTotals.grossProfit + currentTopUpTotals.amount;
-    const combinedTaxes = (combinedNet * 7) / 107;
+    const combinedTaxes = ((currentTotals.taxableNetSales + currentTopUpTotals.amount) * 7) / 107;
     return {
       ...currentTotals,
       grossSales: combinedGross,
@@ -532,22 +546,25 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
   const buckets = useMemo<TimeBucket[]>(() => {
     if (effectiveInterval === "hours") {
       // 24 Hourly Buckets (00:00 to 23:00)
-      const hourlyMap: Record<number, { gross: number; ref: number; disc: number; orders: number; topup: number; topupCount: number }> = {};
+      const hourlyMap: Record<number, { gross: number; ref: number; disc: number; taxableNet: number; orders: number; topup: number; topupCount: number }> = {};
       for (let h = 0; h < 24; h++) {
-        hourlyMap[h] = { gross: 0, ref: 0, disc: 0, orders: 0, topup: 0, topupCount: 0 };
+        hourlyMap[h] = { gross: 0, ref: 0, disc: 0, taxableNet: 0, orders: 0, topup: 0, topupCount: 0 };
       }
 
       currentPeriodJobs.forEach(job => {
-        if (!job.createdAt) return;
-        const d = new Date(job.createdAt);
+        if (isZeroPrepaidCancelStub(job)) return;
+        const d = getJobEffectivePaymentDate(job);
+        if (!d) return;
         const h = d.getHours();
         const total = Number(job.totalAmount) || 0;
         const discount = Number(job.discount) || 0;
         const isCancel = job.status === "cancel";
         const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));
+        const isExempt = isJobVatExempt(job);
 
         if (isRefund) {
           hourlyMap[h].ref += total;
+          if (!isExempt) hourlyMap[h].taxableNet -= total;
           return;
         }
         if (isCancel) return;
@@ -556,6 +573,7 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
           hourlyMap[h].gross += (total + discount);
           hourlyMap[h].disc += discount;
           hourlyMap[h].orders += 1;
+          if (!isExempt) hourlyMap[h].taxableNet += total;
         }
       });
 
@@ -585,7 +603,8 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
         const grossSales = includeTopUpInBreakdown ? baseGross + data.topup : baseGross;
         const netSales = includeTopUpInBreakdown ? baseNet + data.topup : baseNet;
         const orders = includeTopUpInBreakdown ? data.orders + data.topupCount : data.orders;
-        const taxes = (netSales * 7) / 107;
+        const taxableBase = Math.max(0, includeTopUpInBreakdown ? data.taxableNet + data.topup : data.taxableNet);
+        const taxes = (taxableBase * 7) / 107;
 
         return {
           id: `h-${h}`,
@@ -613,8 +632,8 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
         const dayEnd = endOfDay(currentDay);
 
         const dayJobs = currentPeriodJobs.filter(j => {
-          if (!j.createdAt) return false;
-          const jd = new Date(j.createdAt);
+          const jd = getJobEffectivePaymentDate(j);
+          if (!jd) return false;
           return jd >= dayStart && jd <= dayEnd;
         });
 
@@ -636,7 +655,8 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
         const grossSales = includeTopUpInBreakdown ? baseGross + dayTopupAmount : baseGross;
         const netSales = includeTopUpInBreakdown ? baseNet + dayTopupAmount : baseNet;
         const orders = includeTopUpInBreakdown ? dayTotals.paidOrderCount + dayTopupCount : dayTotals.paidOrderCount;
-        const taxes = (netSales * 7) / 107;
+        const taxableBase = Math.max(0, includeTopUpInBreakdown ? dayTotals.taxableNetSales + dayTopupAmount : dayTotals.taxableNetSales);
+        const taxes = (taxableBase * 7) / 107;
 
         dayBuckets.push({
           id: `d-${format(currentDay, "yyyyMMdd")}`,
@@ -737,6 +757,7 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     };
 
     currentPeriodJobs.forEach((job) => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const total = Number(job.totalAmount) || 0;
       const isCancel = job.status === "cancel";
       const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));
@@ -752,6 +773,7 @@ export function ReportsSalesSummary({ jobs, selectedBranch = "all", onViewJob }:
     });
 
     previousPeriodJobs.forEach((job) => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const total = Number(job.totalAmount) || 0;
       const isCancel = job.status === "cancel";
       const isRefund = isCancel && (job.isShopPaid || (job.remark && job.remark.toLowerCase().includes("refund")));

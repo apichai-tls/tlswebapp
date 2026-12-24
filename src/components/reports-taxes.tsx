@@ -26,6 +26,12 @@ import {
 import { shopStore, jobStore, type Job } from "@/lib/store";
 import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import {
+  isTopUpJob,
+  getJobEffectivePaymentDate,
+  isZeroPrepaidCancelStub,
+  isJobVatExempt,
+} from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -275,11 +281,13 @@ export function ReportsTaxes({ jobs, selectedBranch = "all", onViewJob }: Report
     return true;
   };
 
-  // --- Filter Jobs by Scope ---
+  // --- Filter Jobs by Scope (by Payment Date) ---
   const currentPeriodJobs = useMemo(() => {
     return jobs.filter(j => {
-      if (!j.createdAt) return false;
-      const jDate = new Date(j.createdAt);
+      if (isTopUpJob(j)) return false;
+      if (isZeroPrepaidCancelStub(j)) return false;
+      const jDate = getJobEffectivePaymentDate(j);
+      if (!jDate) return false;
       if (jDate < startDate || jDate > endDate) return false;
 
       // Store filter
@@ -333,8 +341,9 @@ export function ReportsTaxes({ jobs, selectedBranch = "all", onViewJob }: Report
     let taxableSales = 0;
     let nonTaxableSales = 0;
 
-    // 1. Process Jobs
+    // 1. Process Jobs (by Payment Date)
     currentPeriodJobs.forEach(job => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const isCancelled =
         job.status === "cancel" &&
         Boolean(job.isShopPaid || (job as any).refundId || (job.remark && job.remark.toLowerCase().includes("refund")));
@@ -343,36 +352,34 @@ export function ReportsTaxes({ jobs, selectedBranch = "all", onViewJob }: Report
       if (!isPaid && !isCancelled) return;
 
       const total = Number(job.totalAmount) || 0;
-      const discount = Number(job.discount) || 0;
-      const gross = total + discount;
-      const net = Math.max(0, gross - (isCancelled ? total : 0) - discount);
-
-      // Check for explicit non-taxable / tax-exempt
-      let isNonTaxable = false;
-      if (job.adminNotesJson) {
-        try {
-          const parsed = JSON.parse(job.adminNotesJson);
-          if (parsed.vatType === "none") {
-            isNonTaxable = true;
-          }
-        } catch (e) {}
-      }
+      const isNonTaxable = isJobVatExempt(job);
 
       if (isNonTaxable) {
-        nonTaxableSales += isCancelled ? -total : net;
+        nonTaxableSales += isCancelled ? -total : total;
       } else {
-        taxableSales += isCancelled ? -total : net;
+        taxableSales += isCancelled ? -total : total;
+      }
+    });
+
+    // 2. Process Member Wallet Top-Ups (VAT 7% inclusive on cash received)
+    currentPeriodTopUps.forEach(topup => {
+      const amount = Number(topup.amount) || 0;
+      if (amount <= 0) return;
+      if (topup.status === "cancelled") {
+        taxableSales -= amount;
+      } else {
+        taxableSales += amount;
       }
     });
 
     // Ensure non-negative numbers
-    taxableSales = Math.max(0, taxableSales);
-    nonTaxableSales = Math.max(0, nonTaxableSales);
-    const totalNetSales = taxableSales + nonTaxableSales;
+    taxableSales = Math.max(0, Math.round(taxableSales * 100) / 100);
+    nonTaxableSales = Math.max(0, Math.round(nonTaxableSales * 100) / 100);
+    const totalNetSales = Math.round((taxableSales + nonTaxableSales) * 100) / 100;
 
     // 7% VAT Inclusive formula: Tax Amount = Taxable Sales * 7 / 107
     const vatRateNum = 7;
-    const taxAmount = (taxableSales * vatRateNum) / (100 + vatRateNum);
+    const taxAmount = Math.round(((taxableSales * vatRateNum) / (100 + vatRateNum)) * 100) / 100;
 
     const rows: TaxRow[] = [
       {
@@ -391,7 +398,7 @@ export function ReportsTaxes({ jobs, selectedBranch = "all", onViewJob }: Report
       taxAmount,
       rows,
     };
-  }, [currentPeriodJobs]);
+  }, [currentPeriodJobs, currentPeriodTopUps]);
 
   // --- Sorting & Pagination ---
   const handleSort = (column: keyof TaxRow) => {

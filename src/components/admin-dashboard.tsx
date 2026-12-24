@@ -33,6 +33,7 @@ import {
 import { getJobKanbanColumn, getJobBillingMeta, getBranchShortName, type KanbanColumnId } from "@/components/admin-all-jobs";
 import { isItemMatchingCategory } from "@/lib/promotions";
 import { normalizePaymentChannel } from "@/lib/sales-forecast-engine";
+import { safeCeil } from "@/lib/utils";
 
 type PipelineStageKey = "all" | "tba" | "pending" | "pickup" | "billing" | "process" | "delivery" | "completed" | "cancel";
 
@@ -305,7 +306,7 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
   // Helper: check if job matches selected dateScope
   const matchesDateScope = useCallback(
     (job: Job): boolean => {
-      if (job.status === "topup") return false;
+      if (job.status === "topup" || String(job.id || "").toUpperCase().startsWith("TU-")) return false;
       const now = new Date();
       const yesterday = subDays(now, 1);
       const isActivePipeline = !["completed", "cancel", "return", "topup"].includes(job.status);
@@ -412,8 +413,10 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
     for (const j of segmentScopedJobs) {
       const amt = Number(j.totalAmount) || 0;
       const st = getJobStageKey(j);
-      counts.all.count++;
-      if (st !== "cancel") counts.all.amount += amt;
+      if (st !== "cancel") {
+        counts.all.count++;
+        counts.all.amount += amt;
+      }
       counts[st].count++;
       counts[st].amount += amt;
     }
@@ -482,12 +485,16 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       }
 
       if (parsedItems.length > 0) {
+        const lineEntries: Array<{ matchedCat: string; qty: number; rawLineTotal: number }> = [];
+        let rawItemsSum = 0;
+
         for (const it of parsedItems) {
-          const qty = Math.max(1, Number(it.quantity ?? it.qty ?? 1) || 1);
-          const lineTotal =
+          const rawQty = Number(it.quantity ?? it.qty);
+          const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+          const rawLineTotal =
             it.totalPrice != null
               ? Number(it.totalPrice)
-              : (Number(it.price) || 0) * qty;
+              : safeCeil((Number(it.price) || 0) * qty);
 
           let matchedCat = "OTHER";
           if (isItemMatchingCategory(it, "SHOES")) matchedCat = "SHOES";
@@ -496,10 +503,21 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
           else if (isItemMatchingCategory(it, "LINENS")) matchedCat = "LINENS";
           else if (isItemMatchingCategory(it, "KILO")) matchedCat = "KILO";
 
-          catTotals[matchedCat].orderIds.add(j.id);
-          catTotals[matchedCat].itemCount += qty;
-          catTotals[matchedCat].revenue += lineTotal;
-          jCats.add(matchedCat);
+          lineEntries.push({ matchedCat, qty, rawLineTotal: Number.isFinite(rawLineTotal) ? rawLineTotal : 0 });
+          rawItemsSum += Number.isFinite(rawLineTotal) ? rawLineTotal : 0;
+        }
+
+        const scale = rawItemsSum > 0 ? totalAmt / rawItemsSum : 0;
+        for (const entry of lineEntries) {
+          catTotals[entry.matchedCat].orderIds.add(j.id);
+          catTotals[entry.matchedCat].itemCount += entry.qty;
+          catTotals[entry.matchedCat].revenue += rawItemsSum > 0 ? entry.rawLineTotal * scale : 0;
+          jCats.add(entry.matchedCat);
+        }
+
+        if (rawItemsSum <= 0 && totalAmt !== 0) {
+          catTotals.OTHER.revenue += totalAmt;
+          jCats.add("OTHER");
         }
       } else {
         // Fallback when itemsJson is empty
@@ -520,8 +538,8 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       return {
         ...meta,
         orderCount: stat.orderIds.size,
-        itemCount: Math.round(stat.itemCount * 10) / 10,
-        revenue: Math.round(stat.revenue),
+        itemCount: Math.round(stat.itemCount * 100) / 100,
+        revenue: Math.round(stat.revenue * 100) / 100,
         sharePct,
       };
     });
@@ -548,7 +566,9 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
     const q = deferredSearchQuery.trim().toLowerCase();
     return segmentScopedJobs
       .filter((j) => {
-        if (activeStage !== "all" && getJobStageKey(j) !== activeStage) return false;
+        const st = getJobStageKey(j);
+        if (activeStage === "all" && st === "cancel") return false;
+        if (activeStage !== "all" && st !== activeStage) return false;
         if (selectedServiceCat !== "ALL") {
           const cats = jobCategoryMap.get(j.id);
           if (!cats || !cats.has(selectedServiceCat)) return false;
@@ -591,6 +611,8 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
     memberUsageOrders: number;
     riderCommissions: number;
     netPlatformEarnings: number;
+    unpaidCompletedCount: number;
+    unpaidCompletedAmount: number;
   } | null>(null);
   const [loadingFinance, setLoadingFinance] = useState(false);
 
@@ -636,6 +658,8 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
             memberUsageOrders: Number(data.memberUsageOrders) || 0,
             riderCommissions: Number(data.riderCommissions) || 0,
             netPlatformEarnings: Number(data.netPlatformEarnings) || 0,
+            unpaidCompletedCount: Number(data.unpaidCompletedCount) || 0,
+            unpaidCompletedAmount: Number(data.unpaidCompletedAmount) || 0,
           });
         }
       } catch (err: any) {
@@ -663,7 +687,7 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
     const lastMonth = lastMonthDate.getMonth();
     const lastMonthYear = lastMonthDate.getFullYear();
 
-    const filtered = jobs.filter((j) => {
+    const allCompletedInRange = jobs.filter((j) => {
       if (j.status !== "completed") return false;
       if (String(j.id).toUpperCase().startsWith("TU-")) return false;
       if (selectedBranchId !== "ALL" && j.branchId !== selectedBranchId) return false;
@@ -689,6 +713,10 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       return true; // all_time
     });
 
+    const filtered = allCompletedInRange.filter((j) => Boolean(j.isPaid || j.isShopPaid));
+    const unpaidCompleted = allCompletedInRange.filter((j) => !j.isPaid && !j.isShopPaid);
+    const unpaidCompletedAmount = Math.round(unpaidCompleted.reduce((sum, j) => sum + Math.max(0, Number(j.totalAmount) || 0), 0) * 100) / 100;
+
     const revenue = Math.round(filtered.reduce((sum, j) => sum + Math.max(0, Number(j.totalAmount) || 0), 0) * 100) / 100;
     let memberUsageSum = 0;
     let memberUsageOrders = 0;
@@ -702,7 +730,11 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
           if (Array.isArray(parsed?.payments) && parsed.payments.length > 0) {
             parsedSplit = true;
             for (const p of parsed.payments) {
-              const ch = normalizePaymentChannel(p?.channel || p?.method);
+              const ch = normalizePaymentChannel(
+                p?.channel ||
+                (j.paymentChannel && j.paymentChannel !== "Split Payment" ? j.paymentChannel : undefined) ||
+                p?.method
+              );
               if (ch === "Deduct Member") {
                 used += Math.max(0, Number(p?.amount) || 0);
               }
@@ -738,6 +770,8 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
       memberUsageOrders,
       riderCommissions: riderPayout,
       netPlatformEarnings: profit,
+      unpaidCompletedCount: unpaidCompleted.length,
+      unpaidCompletedAmount,
     };
   }, [jobs, selectedBranchId, customerSegment, getJobCustomerInfo, financePeriod]);
 
@@ -747,6 +781,8 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
   const monthlyMemberUsageOrders = serverFinance ? serverFinance.memberUsageOrders : localFinanceFallback.memberUsageOrders;
   const monthlyRiderPayout = serverFinance ? serverFinance.riderCommissions : localFinanceFallback.riderCommissions;
   const platformProfit = serverFinance ? serverFinance.netPlatformEarnings : localFinanceFallback.netPlatformEarnings;
+  const unpaidCompletedCount = serverFinance ? serverFinance.unpaidCompletedCount : localFinanceFallback.unpaidCompletedCount;
+  const unpaidCompletedAmount = serverFinance ? serverFinance.unpaidCompletedAmount : localFinanceFallback.unpaidCompletedAmount;
 
   // Daily Order Intake & Open Backlog (New Orders Created Today, Pending & Unpaid, Total Not Completed)
   const dailyOrderPulse = useMemo(() => {
@@ -923,7 +959,7 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
           </div>
           <p className="text-xs sm:text-sm text-slate-500 font-medium">
             {isAdmin
-              ? `Real-time summary across ${stageStats.all.count} orders (฿${stageStats.all.amount.toLocaleString()}) · ${activeTasksCount} active team tasks`
+              ? `Real-time summary across ${stageStats.all.count} orders (฿${Math.round(stageStats.all.amount).toLocaleString()})${stageStats.cancel.count > 0 ? ` · ${stageStats.cancel.count} cancelled` : ""} · ${activeTasksCount} active team tasks`
               : `Personal workspace and action center for ${currentUserName}`}
           </p>
         </div>
@@ -1338,7 +1374,9 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
 
                     <div className="space-y-1.5">
                       <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-lg font-black text-slate-900">฿{cat.revenue.toLocaleString()}</span>
+                        <span className="text-lg font-black text-slate-900">
+                          ฿{cat.revenue.toLocaleString("en-US", { maximumFractionDigits: 2 })}
+                        </span>
                         <span className="text-[11px] font-bold text-slate-500">
                           {cat.orderCount} {cat.orderCount === 1 ? "order" : "orders"} · {cat.itemCount} qty
                         </span>
@@ -1370,8 +1408,13 @@ export const AdminDashboard = memo(function AdminDashboard({ jobs }: { jobs: Job
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Banknote size={15} className="text-emerald-600" />
-                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
-                      <span>Completed Financial Performance ({completedOrdersCount.toLocaleString()} Completed Orders)</span>
+                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5 flex-wrap">
+                      <span>Completed Financial Performance ({completedOrdersCount.toLocaleString()} Paid Completed Orders)</span>
+                      {unpaidCompletedCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold normal-case bg-amber-50 text-amber-800 border border-amber-200">
+                          {unpaidCompletedCount} Unpaid Excluded (฿{unpaidCompletedAmount.toLocaleString("en-US", { maximumFractionDigits: 2 })})
+                        </span>
+                      )}
                       {loadingFinance && <Loader2 size={12} className="animate-spin text-indigo-500" />}
                     </h2>
                   </div>

@@ -226,27 +226,69 @@ export function normalizePaymentChannel(name?: string | null): string {
   if (!name || !name.trim()) return "Unspecified";
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
-  if (lower === "cash" || lower === "cash / cod" || lower === "cash/cod") return "Cash / COD";
+
+  // 1. Cash
+  if (lower === "cash" || lower === "cash / cod" || lower === "cash/cod" || lower === "cod" || lower.includes("เงินสด")) {
+    return "Cash / COD";
+  }
+  // 2. HQ/Credit (must precede Deduct/Credit/Member)
+  if (lower.includes("hq/credit") || lower === "hq credit") {
+    return "HQ/Credit";
+  }
+  // 3. Deduct Member (Member Wallet only)
+  if (
+    lower.includes("deduct") ||
+    lower.includes("package") ||
+    lower.includes("member credit") ||
+    lower === "wallet" ||
+    lower === "member_wallet" ||
+    lower === "credit" ||
+    lower.includes("member")
+  ) {
+    return "Deduct Member";
+  }
+  // 4. KBank Gateway (must precede generic gateway)
+  if ((lower.includes("kbank") && (lower.includes("gateway") || lower.includes("credit"))) || lower.includes("kbank gateway")) {
+    return "KBank Gateway";
+  }
+  // 5. Beam Gateway (must precede PromptPay/QR — captures "Gateway", "BEAM Gateway", "Beam Checkout (Thai PromptPay QR)")
+  if (lower.includes("beam") || lower.includes("gateway")) {
+    return "Beam Gateway";
+  }
+  // 6. EDC QR Code (must precede generic EDC and generic QR)
+  if (lower.includes("edc") && (lower.includes("qr") || lower.includes("promptpay"))) {
+    return "EDC QR Code";
+  }
+  // 7. EDC Credit Card
+  if (
+    lower.includes("edc") ||
+    lower.includes("credit card") ||
+    lower.includes("credit/debit") ||
+    lower === "credit_card" ||
+    lower === "card" ||
+    lower === "debit" ||
+    lower === "บัตรเครดิต"
+  ) {
+    return "EDC Credit Card";
+  }
+  // 8. PromptPay (includes Top-Up "QR Code" & "QR CODE-KBANK")
   if (
     lower === "promptpay" ||
     lower === "prompt pay" ||
     lower.includes("promptpay") ||
     lower.includes("พร้อมเพย์") ||
-    lower === "qr code" ||
-    lower === "qr" ||
-    lower.includes("qr code")
+    lower.includes("qr")
   ) {
-    return "PromptPay / QR";
+    return "PromptPay";
   }
-  if (lower === "transfer" || lower === "โอน" || lower === "โอนเงิน") return "Transfer";
-  if (lower === "credit card" || lower === "credit_card" || lower === "card" || lower === "บัตรเครดิต") {
-    return "Credit Card";
+  // 9. Wise
+  if (lower === "wise" || lower.includes("wise") || lower.includes("transferwise")) {
+    return "Wise";
   }
-  if (lower === "deduct member" || lower === "wallet" || lower === "credit" || lower.includes("member")) {
-    return "Deduct Member";
+  // 10. Transfer (includes legacy "TRANSER-KBANK" typo)
+  if (lower.includes("transfer") || lower.includes("transer") || lower === "โอน" || lower === "โอนเงิน") {
+    return "Transfer";
   }
-  if (lower === "hq/credit" || lower === "hq credit") return "HQ/Credit";
-  if (lower.includes("beam") || lower.includes("gateway")) return "Beam Gateway";
   return trimmed;
 }
 
@@ -761,7 +803,7 @@ export function buildSalesForecast(params: {
       cRow.qty += 1;
       categoryStats.set("TOP UP", cRow);
 
-      const ch = normalizePaymentChannel(tu.paymentChannel || "PromptPay / QR");
+      const ch = normalizePaymentChannel(tu.paymentChannel || "PromptPay");
       const existingCh = channelStats.get(ch) || { amount: 0, isWalletDeduction: false };
       existingCh.amount += amt;
       channelStats.set(ch, existingCh);

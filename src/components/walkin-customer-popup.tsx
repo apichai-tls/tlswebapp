@@ -26,12 +26,14 @@ import {
   ArrowLeftRight,
   Database,
   Globe,
+  Mail,
+  Crown,
 } from "lucide-react";
 import { toast } from "sonner";
 import { COUNTRY_CODES } from "@/lib/country-codes";
 import { lookupCustomerByPhoneAction, addCustomerAddressAction } from "@/actions/db";
 import { ensurePoisLoaded } from "@/lib/api";
-import { customerStore, poiStore, type Customer } from "@/lib/store";
+import { customerStore, poiStore, priceListStore, type Customer } from "@/lib/store";
 import { searchLocation, type SearchResult } from "@/lib/map-api";
 
 export interface WalkinCustomerPopupProps {
@@ -115,6 +117,7 @@ interface LargeCountryCodePickerProps {
   onChange: (code: string) => void;
   heightClass?: string;
   largeDisplay?: boolean;
+  skipTab?: boolean;
 }
 
 function LargeCountryCodePicker({
@@ -122,10 +125,13 @@ function LargeCountryCodePicker({
   onChange,
   heightClass = "h-[120px] sm:h-[144px] lg:h-[168px]",
   largeDisplay = false,
+  skipTab = false,
 }: LargeCountryCodePickerProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [highlightedIdx, setHighlightedIdx] = useState(-1);
   const containerRef = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -161,6 +167,38 @@ function LargeCountryCodePicker({
     );
   }, [search]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setHighlightedIdx(-1);
+      return;
+    }
+    if (filtered.length === 0) {
+      setHighlightedIdx(-1);
+    } else {
+      const exactIdx = filtered.findIndex((c) => c.code === value);
+      setHighlightedIdx(exactIdx >= 0 ? exactIdx : 0);
+    }
+  }, [isOpen, search, filtered.length]);
+
+  useEffect(() => {
+    if (isOpen && highlightedIdx >= 0) {
+      optionRefs.current[highlightedIdx]?.scrollIntoView({ block: "nearest" });
+    }
+  }, [isOpen, highlightedIdx]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleEscape, true);
+    return () => document.removeEventListener("keydown", handleEscape, true);
+  }, [isOpen]);
+
   return (
     <div className="relative shrink-0" ref={containerRef}>
       <div
@@ -186,6 +224,7 @@ function LargeCountryCodePicker({
           value={value}
           placeholder="+66"
           aria-label="Country code"
+          tabIndex={skipTab ? -1 : undefined}
           onFocus={(e) => {
             setSearch("");
             setIsOpen(true);
@@ -208,10 +247,31 @@ function LargeCountryCodePicker({
               if (!value || value === "+") {
                 onChange("+66");
               }
+              setIsOpen(false);
             }
           }}
           onKeyDown={(e) => {
-            if (e.key === "Escape") {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              if (!isOpen) {
+                setIsOpen(true);
+                return;
+              }
+              if (filtered.length > 0) {
+                setHighlightedIdx((prev) =>
+                  prev < filtered.length - 1 ? prev + 1 : 0
+                );
+              }
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              if (isOpen && filtered.length > 0) {
+                setHighlightedIdx((prev) =>
+                  prev > 0 ? prev - 1 : filtered.length - 1
+                );
+              }
+            } else if (e.key === "Enter" && isOpen && highlightedIdx >= 0 && filtered[highlightedIdx]) {
+              e.preventDefault();
+              onChange(filtered[highlightedIdx].code);
               setIsOpen(false);
             }
           }}
@@ -242,8 +302,40 @@ function LargeCountryCodePicker({
             <input
               type="text"
               autoComplete="off"
+              tabIndex={-1}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onBlur={(e) => {
+                if (!containerRef.current?.contains(e.relatedTarget as Node)) {
+                  if (!value || value === "+") {
+                    onChange("+66");
+                  }
+                  setIsOpen(false);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (filtered.length > 0) {
+                    setHighlightedIdx((prev) =>
+                      prev < filtered.length - 1 ? prev + 1 : 0
+                    );
+                  }
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (filtered.length > 0) {
+                    setHighlightedIdx((prev) =>
+                      prev > 0 ? prev - 1 : filtered.length - 1
+                    );
+                  }
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (highlightedIdx >= 0 && filtered[highlightedIdx]) {
+                    onChange(filtered[highlightedIdx].code);
+                    setIsOpen(false);
+                  }
+                }
+              }}
               placeholder="Search country or code..."
               className="w-full bg-transparent text-lg py-1.5 font-medium outline-none"
             />
@@ -254,16 +346,23 @@ function LargeCountryCodePicker({
                 No matching country
               </div>
             ) : (
-              filtered.map((c) => (
+              filtered.map((c, idx) => (
                 <button
                   key={`${c.code}-${c.country}`}
+                  ref={(el) => {
+                    optionRefs.current[idx] = el;
+                  }}
                   type="button"
+                  tabIndex={-1}
+                  onMouseEnter={() => setHighlightedIdx(idx)}
                   onClick={() => {
                     onChange(c.code);
                     setIsOpen(false);
                   }}
                   className={`w-full flex items-center justify-between gap-2 px-4 py-3.5 rounded-xl text-lg font-semibold transition-colors cursor-pointer ${
-                    c.code === value
+                    idx === highlightedIdx
+                      ? "bg-indigo-100 text-indigo-800 ring-2 ring-indigo-500/30"
+                      : c.code === value
                       ? "bg-indigo-50 text-indigo-700"
                       : "text-slate-700 hover:bg-slate-50"
                   }`}
@@ -304,6 +403,9 @@ function AddressSearchOverlay({
   const [googleResults, setGoogleResults] = useState<SearchResult[]>([]);
   const [hasSearchedGoogle, setHasSearchedGoogle] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const trimmed = query.trim();
   const localResults = useMemo(() => {
@@ -328,6 +430,26 @@ function AddressSearchOverlay({
     return merged;
   }, [localResults, googleResults]);
 
+  const canSearchGoogle = !hasSearchedGoogle && trimmed.length >= 3;
+  const totalNavigable = combinedResults.length + (canSearchGoogle ? 1 : 0);
+  const googleActionIndex = canSearchGoogle ? combinedResults.length : -1;
+
+  useEffect(() => {
+    if (combinedResults.length > 0) {
+      setHighlightedIndex(0);
+    } else if (canSearchGoogle) {
+      setHighlightedIndex(0);
+    } else {
+      setHighlightedIndex(-1);
+    }
+  }, [combinedResults.length, canSearchGoogle, trimmed]);
+
+  useEffect(() => {
+    if (highlightedIndex >= 0) {
+      itemRefs.current[highlightedIndex]?.scrollIntoView({ block: "nearest" });
+    }
+  }, [highlightedIndex]);
+
   const handleManualGoogleSearch = async () => {
     if (trimmed.length < 3 || loading) return;
     setLoading(true);
@@ -335,9 +457,11 @@ function AddressSearchOverlay({
       const data = await searchLocation(trimmed, true);
       setGoogleResults(Array.isArray(data) ? data : []);
       setHasSearchedGoogle(true);
+      setTimeout(() => searchInputRef.current?.focus(), 0);
     } catch {
       setGoogleResults([]);
       setHasSearchedGoogle(true);
+      setTimeout(() => searchInputRef.current?.focus(), 0);
     } finally {
       setLoading(false);
     }
@@ -352,6 +476,7 @@ function AddressSearchOverlay({
         <div className="flex items-center gap-3.5 min-w-0">
           <button
             type="button"
+            tabIndex={-1}
             onClick={onClose}
             className="inline-flex items-center gap-2 h-12 px-5 rounded-2xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-base sm:text-lg font-bold text-slate-800 transition-colors cursor-pointer shrink-0"
           >
@@ -365,6 +490,7 @@ function AddressSearchOverlay({
 
         <button
           type="button"
+          tabIndex={-1}
           onClick={onClose}
           className="w-11 h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-900 flex items-center justify-center transition-colors cursor-pointer shrink-0"
           aria-label="Close address search"
@@ -382,6 +508,7 @@ function AddressSearchOverlay({
               className="absolute left-5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
             />
             <Input
+              ref={searchInputRef}
               type="text"
               autoComplete="off"
               autoFocus
@@ -395,21 +522,43 @@ function AddressSearchOverlay({
                 if (e.key === "Escape") {
                   e.stopPropagation();
                   onClose();
-                } else if (e.key === "Enter" && trimmed.length > 0) {
+                } else if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  onUseCustomText(trimmed);
+                  if (totalNavigable > 0) {
+                    setHighlightedIndex((prev) =>
+                      prev < totalNavigable - 1 ? prev + 1 : 0
+                    );
+                  }
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (totalNavigable > 0) {
+                    setHighlightedIndex((prev) =>
+                      prev > 0 ? prev - 1 : totalNavigable - 1
+                    );
+                  }
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (highlightedIndex >= 0 && highlightedIndex < combinedResults.length) {
+                    onSelectLocation(combinedResults[highlightedIndex]);
+                  } else if (highlightedIndex === googleActionIndex && canSearchGoogle) {
+                    void handleManualGoogleSearch();
+                  } else if (trimmed.length > 0) {
+                    onUseCustomText(trimmed);
+                  }
                 }
               }}
               placeholder="Search hotel, condo, or street name..."
-              className="h-[80px] sm:h-[96px] pl-16 pr-16 rounded-3xl border-2 border-indigo-300 focus:border-indigo-600 bg-white text-2xl sm:text-4xl md:text-4xl font-extrabold shadow-xs"
+              className="h-[80px] sm:h-[96px] pl-16 pr-16 rounded-3xl border-2 border-indigo-300 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-500/20 bg-white text-2xl sm:text-4xl md:text-4xl font-extrabold shadow-xs"
             />
             {query && (
               <button
                 type="button"
+                tabIndex={-1}
                 onClick={() => {
                   setQuery("");
                   setGoogleResults([]);
                   setHasSearchedGoogle(false);
+                  searchInputRef.current?.focus();
                 }}
                 className="absolute right-4 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
                 aria-label="Clear search"
@@ -422,6 +571,7 @@ function AddressSearchOverlay({
           {trimmed.length > 0 && (
             <button
               type="button"
+              tabIndex={-1}
               onClick={() => onUseCustomText(trimmed)}
               className="h-[80px] sm:h-[96px] px-6 sm:px-8 max-w-full sm:max-w-[340px] rounded-3xl bg-slate-900 hover:bg-slate-800 text-white text-lg sm:text-2xl font-extrabold shrink-0 cursor-pointer transition-colors truncate"
               title={`Use "${trimmed}"`}
@@ -430,6 +580,9 @@ function AddressSearchOverlay({
             </button>
           )}
         </div>
+        <p className="mt-2.5 text-xs sm:text-sm font-semibold text-slate-500">
+          ↑ / ↓: เลือกรายการ • Enter: ยืนยันที่อยู่ • Esc: ยกเลิกกลับไปหน้ากรอกข้อมูล
+        </p>
       </div>
 
       {/* Scrollable Results Body */}
@@ -448,12 +601,73 @@ function AddressSearchOverlay({
           </div>
         ) : (
           <>
-            {!hasSearchedGoogle && trimmed.length >= 3 && (
+            {combinedResults.map((result, idx) => {
+              const isHighlighted = idx === highlightedIndex;
+              return (
+                <button
+                  key={`${result.placeId || "loc"}-${idx}`}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  tabIndex={-1}
+                  onMouseEnter={() => setHighlightedIndex(idx)}
+                  onClick={() => onSelectLocation(result)}
+                  className={`w-full px-6 py-5 rounded-2xl border-2 text-left flex items-start gap-4 transition-all cursor-pointer ${
+                    isHighlighted
+                      ? "border-indigo-500 bg-indigo-50/80 ring-4 ring-indigo-500/20"
+                      : result.isLocal
+                      ? "border-amber-100 hover:border-amber-400 hover:bg-amber-50/50 bg-white"
+                      : "border-slate-100 hover:border-indigo-400 hover:bg-indigo-50/60 bg-white"
+                  }`}
+                >
+                  {result.isLocal ? (
+                    <Database size={28} className="mt-1 shrink-0 text-amber-500" />
+                  ) : (
+                    <MapPin size={28} className="mt-1 shrink-0 text-indigo-500" />
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <p
+                      className={`text-2xl sm:text-3xl font-extrabold truncate ${
+                        result.isLocal && !isHighlighted ? "text-amber-950" : "text-slate-900"
+                      }`}
+                    >
+                      {result.name}
+                    </p>
+                    {result.address && result.address !== result.name && (
+                      <p
+                        className={`text-base sm:text-lg font-medium line-clamp-2 mt-1 ${
+                          result.isLocal && !isHighlighted ? "text-amber-700/80" : "text-slate-500"
+                        }`}
+                      >
+                        {result.address}
+                      </p>
+                    )}
+                  </div>
+                  {isHighlighted && (
+                    <span className="self-center px-3 py-1 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-black shrink-0">
+                      ↵ Enter
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {canSearchGoogle && (
               <button
+                ref={(el) => {
+                  itemRefs.current[googleActionIndex] = el;
+                }}
                 type="button"
+                tabIndex={-1}
                 disabled={loading}
+                onMouseEnter={() => setHighlightedIndex(googleActionIndex)}
                 onClick={handleManualGoogleSearch}
-                className="h-[76px] sm:h-[84px] w-full px-6 rounded-2xl bg-indigo-50 hover:bg-indigo-100 border-2 border-indigo-200 text-indigo-700 text-xl sm:text-2xl font-extrabold flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-60"
+                className={`h-[76px] sm:h-[84px] w-full px-6 rounded-2xl border-2 text-xl sm:text-2xl font-extrabold flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-60 ${
+                  highlightedIndex === googleActionIndex
+                    ? "border-indigo-500 bg-indigo-100 text-indigo-800 ring-4 ring-indigo-500/20"
+                    : "bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700"
+                }`}
               >
                 {loading ? (
                   <Loader2 size={26} className="animate-spin shrink-0" />
@@ -463,45 +677,13 @@ function AddressSearchOverlay({
                 <span className="truncate">
                   Search &ldquo;{trimmed}&rdquo; on Google Maps
                 </span>
+                {highlightedIndex === googleActionIndex && (
+                  <span className="px-3 py-1 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-black shrink-0">
+                    ↵ Enter
+                  </span>
+                )}
               </button>
             )}
-
-            {combinedResults.map((result, idx) => (
-              <button
-                key={`${result.placeId || "loc"}-${idx}`}
-                type="button"
-                onClick={() => onSelectLocation(result)}
-                className={`w-full px-6 py-5 rounded-2xl border-2 text-left flex items-start gap-4 transition-all cursor-pointer ${
-                  result.isLocal
-                    ? "border-amber-100 hover:border-amber-400 hover:bg-amber-50/50 bg-white"
-                    : "border-slate-100 hover:border-indigo-400 hover:bg-indigo-50/60 bg-white"
-                }`}
-              >
-                {result.isLocal ? (
-                  <Database size={28} className="mt-1 shrink-0 text-amber-500" />
-                ) : (
-                  <MapPin size={28} className="mt-1 shrink-0 text-indigo-500" />
-                )}
-                <div className="flex-1 min-w-0">
-                  <p
-                    className={`text-2xl sm:text-3xl font-extrabold truncate ${
-                      result.isLocal ? "text-amber-950" : "text-slate-900"
-                    }`}
-                  >
-                    {result.name}
-                  </p>
-                  {result.address && result.address !== result.name && (
-                    <p
-                      className={`text-base sm:text-lg font-medium line-clamp-2 mt-1 ${
-                        result.isLocal ? "text-amber-700/80" : "text-slate-500"
-                      }`}
-                    >
-                      {result.address}
-                    </p>
-                  )}
-                </div>
-              </button>
-            ))}
 
             {hasSearchedGoogle && combinedResults.length === 0 && (
               <div className="py-12 px-6 text-center rounded-2xl bg-slate-50 border-2 border-dashed border-slate-200">
@@ -535,6 +717,23 @@ export function WalkinCustomerPopup({
     poiStore.getSnapshot,
     poiStore.getSnapshot
   );
+  const priceLists = useSyncExternalStore(
+    priceListStore.subscribe,
+    priceListStore.getSnapshot,
+    priceListStore.getSnapshot
+  );
+  const defaultPriceListId = useMemo(() => {
+    const def = priceLists.find((pl) => pl.isDefault);
+    return def ? def.id : "regular";
+  }, [priceLists]);
+  const memberPriceListId = useMemo(() => {
+    const mem = priceLists.find(
+      (pl) =>
+        !pl.isCorporate &&
+        (pl.id === "PL-MP56NWKW" || (pl.name || "").toLowerCase().includes("member"))
+    );
+    return mem ? mem.id : "PL-MP56NWKW";
+  }, [priceLists]);
   const localPois = useMemo(
     () =>
       pois.map((p) => ({
@@ -561,9 +760,58 @@ export function WalkinCustomerPopup({
   const [hotelCoords, setHotelCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [addressSearchOpen, setAddressSearchOpen] = useState(false);
   const [roomNo, setRoomNo] = useState("");
+  const [email, setEmail] = useState("");
+  const [isMember, setIsMember] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Ordered refs for Keyboard-Only navigation on Step 2 (Details)
+  const fullNameRef = useRef<HTMLInputElement>(null);
+  const phoneLocalRef = useRef<HTMLInputElement>(null);
+  const addressBtnRef = useRef<HTMLButtonElement>(null);
+  const roomNoRef = useRef<HTMLInputElement>(null);
+  const emailRef = useRef<HTMLInputElement>(null);
+  const memberCheckboxRef = useRef<HTMLInputElement>(null);
+  const submitBtnRef = useRef<HTMLButtonElement>(null);
+
+  const isLockedVip = Boolean(
+    foundCustomer && (foundCustomer.isVIP || foundCustomer.tier === "vip")
+  );
+  const isLockedCorp = Boolean(
+    foundCustomer && (foundCustomer.isCorporate || foundCustomer.tier === "corporate")
+  );
+  const isMembershipLocked = isLockedVip || isLockedCorp;
+
+  const focusDetailField = (index: number) => {
+    const ordered: Array<HTMLElement | null> = [
+      fullNameRef.current,
+      phoneLocalRef.current,
+      addressBtnRef.current,
+      roomNoRef.current,
+      emailRef.current,
+      memberCheckboxRef.current,
+      submitBtnRef.current,
+    ];
+    const clamped = Math.max(0, Math.min(ordered.length - 1, index));
+    ordered[clamped]?.focus();
+  };
+
+  useEffect(() => {
+    if (!open || step !== "details") return;
+    const timer = setTimeout(() => {
+      if (foundCustomer) {
+        if (!String(foundCustomer.email || "").trim()) {
+          emailRef.current?.focus();
+        } else {
+          submitBtnRef.current?.focus();
+        }
+      } else {
+        fullNameRef.current?.focus();
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [open, step, foundCustomer]);
 
   useEffect(() => {
     if (open) {
@@ -580,6 +828,8 @@ export function WalkinCustomerPopup({
       setHotelCoords(null);
       setAddressSearchOpen(false);
       setRoomNo((initialRoomNo || "").trim());
+      setEmail("");
+      setIsMember(false);
       setErrorMsg(null);
       setIsSubmitting(false);
     }
@@ -604,6 +854,8 @@ export function WalkinCustomerPopup({
       setHotelAddress("");
       setHotelCoords(null);
       setRoomNo((initialRoomNo || "").trim());
+      setEmail("");
+      setIsMember(false);
       setStep("details");
       return;
     }
@@ -637,6 +889,15 @@ export function WalkinCustomerPopup({
           setHotelCoords(null);
         }
         setRoomNo(cleanDisplayRoom(cust) || (initialRoomNo || "").trim());
+        setEmail(String(cust.email || "").trim());
+        setIsMember(
+          Boolean(
+            cust.isMember ||
+              cust.tier === "member" ||
+              cust.isVIP ||
+              cust.tier === "vip"
+          )
+        );
       } else {
         setFoundCustomer(null);
         setFullName("");
@@ -645,6 +906,8 @@ export function WalkinCustomerPopup({
         setHotelAddress("");
         setHotelCoords(null);
         setRoomNo((initialRoomNo || "").trim());
+        setEmail("");
+        setIsMember(false);
       }
       setStep("details");
     } catch (err: any) {
@@ -660,12 +923,25 @@ export function WalkinCustomerPopup({
 
     const trimmedName = fullName.trim();
     const digits = phoneLocal.replace(/\D/g, "");
+    const trimmedEmail = email.trim();
     if (!trimmedName) {
       setErrorMsg("Please enter your full name.");
+      fullNameRef.current?.focus();
       return;
     }
     if (digits.length < 6) {
       setErrorMsg("Please enter a valid phone number (at least 6 digits).");
+      phoneLocalRef.current?.focus();
+      return;
+    }
+    if (!trimmedEmail) {
+      setErrorMsg("Please enter your email address.");
+      emailRef.current?.focus();
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMsg("Please enter a valid email address.");
+      emailRef.current?.focus();
       return;
     }
 
@@ -719,6 +995,37 @@ export function WalkinCustomerPopup({
           updates.roomNo = nextRoom || "";
           updates.secondaryAddress = nextRoom ? `Room ${nextRoom}` : "";
         }
+        const origEmail = String(foundCustomer.email || "").trim();
+        if (trimmedEmail !== origEmail) {
+          updates.email = trimmedEmail || null;
+        }
+        const origIsMember = Boolean(
+          foundCustomer.isMember ||
+            foundCustomer.tier === "member" ||
+            foundCustomer.isVIP ||
+            foundCustomer.tier === "vip"
+        );
+        if (!isMembershipLocked && isMember !== origIsMember) {
+          updates.isMember = isMember;
+          if (isMember) {
+            updates.tier = "member";
+            if (
+              !foundCustomer.priceListId ||
+              foundCustomer.priceListId === "regular" ||
+              foundCustomer.priceListId === defaultPriceListId
+            ) {
+              updates.priceListId = memberPriceListId;
+            }
+          } else {
+            updates.tier = "standard";
+            if (
+              foundCustomer.priceListId === memberPriceListId ||
+              foundCustomer.priceListId === "PL-MP56NWKW"
+            ) {
+              updates.priceListId = defaultPriceListId;
+            }
+          }
+        }
 
         let resultCustomer: Customer = foundCustomer;
         if (Object.keys(updates).length > 0) {
@@ -756,11 +1063,14 @@ export function WalkinCustomerPopup({
             : { lat: 0, lng: 0 },
           roomNo: nextRoom || null,
           secondaryAddress: nextRoom ? `Room ${nextRoom}` : null,
+          email: trimmedEmail || null,
           branchId: branchId || undefined,
           isWhatsapp: true,
           whatsappId: nextPhone,
           isNew: true,
-          isMember: false,
+          isMember,
+          tier: isMember ? "member" : "standard",
+          priceListId: isMember ? memberPriceListId : defaultPriceListId,
           isVIP: false,
           isCorporate: false,
           creditBalance: 0,
@@ -865,6 +1175,7 @@ export function WalkinCustomerPopup({
 
               <button
                 type="button"
+                tabIndex={-1}
                 onClick={() => {
                   setAddressSearchOpen(false);
                   setStep("phone");
@@ -882,6 +1193,7 @@ export function WalkinCustomerPopup({
             {onOpenFullCrmForm && (
               <button
                 type="button"
+                tabIndex={-1}
                 onClick={onOpenFullCrmForm}
                 className="inline-flex items-center gap-2 h-11 px-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm font-bold text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
                 title="Switch to full staff CRM form"
@@ -892,6 +1204,7 @@ export function WalkinCustomerPopup({
             )}
             <button
               type="button"
+              tabIndex={-1}
               onClick={() => onOpenChange(false)}
               className="w-11 h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-900 flex items-center justify-center transition-colors cursor-pointer"
               aria-label="Close"
@@ -946,6 +1259,7 @@ export function WalkinCustomerPopup({
                       <button
                         key={`${c.code}-${c.label}`}
                         type="button"
+                        tabIndex={-1}
                         onClick={() => setLookupCode(c.code)}
                         className={`h-14 sm:h-16 px-3 rounded-2xl text-base sm:text-lg font-bold border inline-flex items-center justify-center gap-2 transition-all cursor-pointer ${
                           active
@@ -984,34 +1298,40 @@ export function WalkinCustomerPopup({
               </Button>
             </form>
           ) : (
-            <form onSubmit={handleSubmitDetails} autoComplete="off" className="space-y-6 sm:space-y-7">
-              {/* 4 Large Full-Width Inputs — 2 rows for maximum height & font size */}
-              <div className="space-y-6">
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <div className="space-y-2.5">
-                    <label className="text-2xl sm:text-3xl font-black text-slate-800 flex items-center gap-2.5">
-                      <User size={28} className="text-indigo-600" />
+            <form onSubmit={handleSubmitDetails} noValidate autoComplete="off" className="space-y-4 sm:space-y-5">
+              {/* 3 balanced kiosk rows: Name/Phone, Hotel/Room, Email/Member */}
+              <div className="space-y-4 sm:space-y-5">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  <div className="space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <User size={24} className="text-indigo-600" />
                       <span>
                         Full Name <span className="text-rose-500">*</span>
                       </span>
                     </label>
                     <Input
+                      ref={fullNameRef}
                       type="text"
                       autoComplete="off"
-                      autoFocus={!foundCustomer}
                       value={fullName}
                       onChange={(e) => {
                         setFullName(e.target.value);
                         if (errorMsg) setErrorMsg(null);
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === "ArrowDown") {
+                          e.preventDefault();
+                          focusDetailField(1);
+                        }
+                      }}
                       placeholder="e.g. John Smith"
-                      className="h-[120px] sm:h-[144px] lg:h-[168px] px-6 sm:px-7 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 text-4xl sm:text-5xl md:text-5xl lg:text-6xl font-black bg-white"
+                      className="h-[92px] sm:h-[108px] lg:h-[120px] px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black bg-white"
                     />
                   </div>
 
-                  <div className="space-y-2.5">
-                    <label className="text-2xl sm:text-3xl font-black text-slate-800 flex items-center gap-2.5">
-                      <Phone size={28} className="text-indigo-600" />
+                  <div className="space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <Phone size={24} className="text-indigo-600" />
                       <span>
                         Phone Number <span className="text-rose-500">*</span>
                       </span>
@@ -1020,9 +1340,11 @@ export function WalkinCustomerPopup({
                       <LargeCountryCodePicker
                         value={phoneCode}
                         onChange={setPhoneCode}
-                        heightClass="h-[120px] sm:h-[144px] lg:h-[168px]"
+                        heightClass="h-[92px] sm:h-[108px] lg:h-[120px]"
+                        skipTab
                       />
                       <Input
+                        ref={phoneLocalRef}
                         type="tel"
                         inputMode="tel"
                         autoComplete="off"
@@ -1031,29 +1353,48 @@ export function WalkinCustomerPopup({
                           setPhoneLocal(e.target.value.replace(/[^\d\s-]/g, ""));
                           if (errorMsg) setErrorMsg(null);
                         }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === "ArrowDown") {
+                            e.preventDefault();
+                            focusDetailField(2);
+                          } else if (e.key === "ArrowUp") {
+                            e.preventDefault();
+                            focusDetailField(0);
+                          }
+                        }}
                         placeholder="081 234 5678"
-                        className="h-[120px] sm:h-[144px] lg:h-[168px] flex-1 px-6 sm:px-7 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 text-4xl sm:text-5xl md:text-5xl lg:text-6xl font-black tracking-wide bg-white"
+                        className="h-[92px] sm:h-[108px] lg:h-[120px] flex-1 px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black tracking-wide bg-white"
                       />
                     </div>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  <div className="lg:col-span-8 space-y-2.5">
-                    <label className="text-2xl sm:text-3xl font-black text-slate-800 flex items-center gap-2.5">
-                      <MapPin size={28} className="text-slate-400" />
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-8 space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <MapPin size={24} className="text-slate-400" />
                       <span>
                         Hotel / Address{" "}
-                        <span className="text-slate-400 font-semibold text-xl">(Optional)</span>
+                        <span className="text-slate-400 font-semibold text-lg">(Optional)</span>
                       </span>
                     </label>
                     <button
+                      ref={addressBtnRef}
                       type="button"
                       onClick={() => setAddressSearchOpen(true)}
-                      className="h-[120px] sm:h-[144px] lg:h-[168px] w-full px-6 sm:px-7 rounded-3xl border-2 border-slate-200 hover:border-indigo-400 focus:border-indigo-500 bg-white flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          focusDetailField(3);
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          focusDetailField(1);
+                        }
+                      }}
+                      className="h-[92px] sm:h-[108px] lg:h-[120px] w-full px-5 sm:px-6 rounded-3xl border-2 border-slate-200 hover:border-indigo-400 focus:border-indigo-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-indigo-500/30 bg-white flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
                     >
                       <span
-                        className={`flex-1 min-w-0 truncate text-4xl sm:text-5xl md:text-5xl lg:text-6xl font-black ${
+                        className={`flex-1 min-w-0 truncate text-3xl sm:text-4xl lg:text-5xl font-black ${
                           hotelAddress.trim() ? "text-slate-900" : "text-slate-400"
                         }`}
                       >
@@ -1061,12 +1402,12 @@ export function WalkinCustomerPopup({
                       </span>
                       <div className="flex items-center gap-3 shrink-0">
                         {hotelCoords && hotelAddress.trim() && (
-                          <CheckCircle2 size={32} className="text-emerald-600" />
+                          <CheckCircle2 size={28} className="text-emerald-600" />
                         )}
                         {hotelAddress.trim() ? (
                           <span
                             role="button"
-                            tabIndex={0}
+                            tabIndex={-1}
                             aria-label="Clear address"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1081,48 +1422,153 @@ export function WalkinCustomerPopup({
                                 setHotelCoords(null);
                               }
                             }}
-                            className="w-12 h-12 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
+                            className="w-11 h-11 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
                           >
-                            <X size={24} />
+                            <X size={22} />
                           </span>
                         ) : (
-                          <Search size={32} className="text-slate-400" />
+                          <Search size={28} className="text-slate-400" />
                         )}
                       </div>
                     </button>
                   </div>
 
-                  <div className="lg:col-span-4 space-y-2.5">
-                    <label className="text-2xl sm:text-3xl font-black text-slate-800 flex items-center gap-2.5">
-                      <DoorClosed size={28} className="text-slate-400" />
+                  <div className="lg:col-span-4 space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <DoorClosed size={24} className="text-slate-400" />
                       <span>
                         Room No.{" "}
-                        <span className="text-slate-400 font-semibold text-xl">(Optional)</span>
+                        <span className="text-slate-400 font-semibold text-lg">(Optional)</span>
                       </span>
                     </label>
                     <Input
+                      ref={roomNoRef}
                       type="text"
                       autoComplete="off"
                       value={roomNo}
                       onChange={(e) => setRoomNo(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === "ArrowDown") {
+                          e.preventDefault();
+                          focusDetailField(4);
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          focusDetailField(2);
+                        }
+                      }}
                       placeholder="e.g. 1204"
-                      className="h-[120px] sm:h-[144px] lg:h-[168px] px-6 sm:px-7 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 text-4xl sm:text-5xl md:text-5xl lg:text-6xl font-black bg-white"
+                      className="h-[92px] sm:h-[108px] lg:h-[120px] px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black bg-white"
                     />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-8 space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <Mail size={24} className="text-indigo-600" />
+                      <span>
+                        Email <span className="text-rose-500">*</span>
+                      </span>
+                    </label>
+                    <Input
+                      ref={emailRef}
+                      type="email"
+                      inputMode="email"
+                      autoComplete="off"
+                      value={email}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === "ArrowDown") {
+                          e.preventDefault();
+                          focusDetailField(isMembershipLocked ? 6 : 5);
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          focusDetailField(3);
+                        }
+                      }}
+                      placeholder="e.g. john@example.com"
+                      className="h-[92px] sm:h-[108px] lg:h-[120px] px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black bg-white"
+                    />
+                  </div>
+
+                  <div className="lg:col-span-4 space-y-2">
+                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                      <Crown size={24} className={isMember || isLockedVip ? "text-amber-500" : "text-slate-400"} />
+                      <span>Membership</span>
+                    </label>
+                    <label
+                      className={`h-[92px] sm:h-[108px] lg:h-[120px] w-full px-5 sm:px-6 rounded-3xl border-2 flex items-center gap-4 transition-all select-none ${
+                        isMembershipLocked
+                          ? isLockedVip
+                            ? "border-amber-400 bg-amber-50/90 text-amber-950 cursor-not-allowed opacity-90"
+                            : "border-indigo-300 bg-indigo-50/80 text-indigo-950 cursor-not-allowed opacity-90"
+                          : `cursor-pointer focus-within:ring-4 focus-within:ring-indigo-500/30 focus-within:border-indigo-500 ${
+                              isMember
+                                ? "border-amber-500 bg-amber-50/90 text-amber-950 shadow-sm shadow-amber-500/15"
+                                : "border-slate-200 bg-slate-50/70 hover:border-indigo-300 hover:bg-indigo-50/30 text-slate-700"
+                            }`
+                      }`}
+                    >
+                      <input
+                        ref={memberCheckboxRef}
+                        type="checkbox"
+                        checked={isLockedVip ? true : isMember}
+                        disabled={isMembershipLocked}
+                        onChange={(e) => {
+                          if (isMembershipLocked) return;
+                          setIsMember(e.target.checked);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === "ArrowDown") {
+                            e.preventDefault();
+                            focusDetailField(6);
+                          } else if (e.key === "ArrowUp") {
+                            e.preventDefault();
+                            focusDetailField(4);
+                          }
+                        }}
+                        className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl border-2 border-amber-400 text-amber-500 accent-amber-500 cursor-pointer disabled:cursor-not-allowed shrink-0 focus:outline-none"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-2xl sm:text-3xl font-black flex items-center gap-2 leading-tight">
+                          <Crown
+                            size={24}
+                            className={`shrink-0 ${isMember || isLockedVip ? "text-amber-500" : isLockedCorp ? "text-indigo-500" : "text-slate-400"}`}
+                          />
+                          <span>
+                            {isLockedVip ? "VIP Member" : isLockedCorp ? "Corporate B2B" : "Member"}
+                          </span>
+                        </div>
+                        <p className={`text-sm sm:text-base font-bold truncate mt-0.5 ${isLockedVip || isMember ? "text-amber-800" : isLockedCorp ? "text-indigo-700" : "text-slate-500"}`}>
+                          {isMembershipLocked ? "Managed in CRM / สถานะคงเดิม" : "Member Pricing / สมาชิก"}
+                        </p>
+                      </div>
+                    </label>
                   </div>
                 </div>
               </div>
 
               {errorMsg && (
-                <div className="flex items-center gap-3 px-6 py-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-lg sm:text-xl font-semibold">
+                <div className="flex items-center gap-3 px-6 py-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-lg sm:text-xl font-semibold">
                   <AlertCircle size={24} className="shrink-0" />
                   <span>{errorMsg}</span>
                 </div>
               )}
 
               <Button
+                ref={submitBtnRef}
                 type="submit"
                 disabled={isSubmitting}
-                className={`h-[104px] sm:h-[120px] w-full rounded-3xl text-white text-3xl sm:text-4xl lg:text-5xl font-black shadow-lg cursor-pointer ${
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    focusDetailField(isMembershipLocked ? 4 : 5);
+                  }
+                }}
+                className={`h-[84px] sm:h-[96px] w-full rounded-3xl text-white text-2xl sm:text-3xl lg:text-4xl font-black shadow-lg cursor-pointer focus-visible:ring-4 focus-visible:ring-indigo-500/40 ${
                   foundCustomer
                     ? "bg-emerald-600 hover:bg-emerald-700 shadow-emerald-500/20"
                     : "bg-indigo-600 hover:bg-indigo-700 shadow-indigo-500/20"
@@ -1139,6 +1585,10 @@ export function WalkinCustomerPopup({
                   "Submit & Continue"
                 )}
               </Button>
+
+              <p className="text-center text-xs sm:text-sm font-bold text-slate-400 tracking-wide">
+                Tab / Enter / ↓: Next Field &nbsp;•&nbsp; Shift+Tab / ↑: Previous &nbsp;•&nbsp; Space: Open / Toggle Member
+              </p>
             </form>
           )}
           </div>
@@ -1152,6 +1602,7 @@ export function WalkinCustomerPopup({
               setHotelAddress(loc.name);
               setHotelCoords({ lat: loc.lat, lng: loc.lng });
               setAddressSearchOpen(false);
+              setTimeout(() => roomNoRef.current?.focus(), 0);
             }}
             onUseCustomText={(text) => {
               if (text.trim() !== hotelAddress.trim()) {
@@ -1159,8 +1610,12 @@ export function WalkinCustomerPopup({
               }
               setHotelAddress(text.trim());
               setAddressSearchOpen(false);
+              setTimeout(() => roomNoRef.current?.focus(), 0);
             }}
-            onClose={() => setAddressSearchOpen(false)}
+            onClose={() => {
+              setAddressSearchOpen(false);
+              setTimeout(() => addressBtnRef.current?.focus(), 0);
+            }}
           />
         )}
       </DialogContent>

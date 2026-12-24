@@ -342,9 +342,9 @@ export function ItemCheckDepartmentStation({
 
   const outerWrapperClass = embedded
     ? selectedJob
-      ? "h-[calc(100dvh-148px)] sm:h-[calc(100dvh-140px)] w-full flex flex-col bg-slate-100 overflow-hidden select-none rounded-2xl border border-slate-200 shadow-xs"
+      ? "min-h-[calc(100dvh-148px)] lg:h-[calc(100dvh-140px)] w-full flex flex-col bg-slate-100 lg:overflow-hidden select-none rounded-2xl border border-slate-200 shadow-xs"
       : "w-full flex flex-col bg-transparent select-none space-y-3"
-    : "h-[100dvh] w-full flex flex-col bg-slate-100 overflow-hidden select-none";
+    : "min-h-[100dvh] lg:h-[100dvh] w-full flex flex-col bg-slate-100 lg:overflow-hidden select-none";
 
   return (
     <div className={outerWrapperClass}>
@@ -578,15 +578,15 @@ export function ItemCheckDepartmentStation({
           {/* Search, Employee Selector & Stage Filter Bar */}
           <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 bg-indigo-50 border border-indigo-200 rounded-xl px-3 py-1.5">
+              <div className="flex items-center gap-2 bg-indigo-50 border border-indigo-200 rounded-xl px-3 py-1.5 min-w-0 max-w-full w-full sm:w-auto">
                 <UserCheck size={16} className="text-indigo-600 shrink-0" />
-                <span className="text-xs font-extrabold text-indigo-950">
+                <span className="text-xs font-extrabold text-indigo-950 shrink-0">
                   Working as Employee:
                 </span>
                 <select
                   value={activeOperator.id}
                   onChange={(e) => selectOperator(e.target.value)}
-                  className="h-7 rounded-lg bg-white border border-indigo-300 px-2.5 text-xs font-black text-slate-900 outline-none"
+                  className="h-7 min-w-0 flex-1 max-w-full sm:max-w-[260px] rounded-lg bg-white border border-indigo-300 px-2.5 text-xs font-black text-slate-900 outline-none truncate"
                 >
                   {staffOptions.map((op) => (
                     <option key={op.id} value={op.id}>

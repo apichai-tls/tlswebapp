@@ -29,6 +29,12 @@ import {
 import { shopStore, jobStore, serviceStore, type Job } from "@/lib/store";
 import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import {
+  isTopUpJob,
+  getJobEffectivePaymentDate,
+  isZeroPrepaidCancelStub,
+  computeJobCommercialBreakdown,
+} from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -324,11 +330,13 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
     return true;
   };
 
-  // --- Filter Jobs by Scope ---
+  // --- Filter Jobs by Scope (by Payment Date) ---
   const currentPeriodJobs = useMemo(() => {
     return jobs.filter(j => {
-      if (!j.createdAt) return false;
-      const jDate = new Date(j.createdAt);
+      if (isTopUpJob(j)) return false;
+      if (isZeroPrepaidCancelStub(j)) return false;
+      const jDate = getJobEffectivePaymentDate(j);
+      if (!jDate) return false;
       if (jDate < startDate || jDate > endDate) return false;
 
       // Store filter
@@ -433,39 +441,25 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
       return initial;
     };
 
-    // 1. Process Jobs Line Items & Fees
+    // 1. Process Jobs Line Items, Express Surcharge, Fees & Discounts (reconciles 100% with Sales Summary)
     currentPeriodJobs.forEach(job => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const isCancelled =
         job.status === "cancel" &&
         Boolean(job.isShopPaid || (job as any).refundId || (job.remark && job.remark.toLowerCase().includes("refund")));
       const isPaid = Boolean(job.isShopPaid) && job.status !== "cancel";
 
-      // We process jobs that had commercial value (paid or cancelled-after-payment)
       if (!isPaid && !isCancelled) return;
 
-      // Line items from items or itemsJson
-      let jobItems: any[] = [];
-      if (Array.isArray(job.items) && job.items.length > 0) {
-        jobItems = job.items;
-      } else if (job.itemsJson) {
-        try {
-          const parsed = JSON.parse(job.itemsJson);
-          if (Array.isArray(parsed)) {
-            jobItems = parsed;
-          }
-        } catch (e) {}
-      }
+      const breakdown = computeJobCommercialBreakdown(job);
 
-      jobItems.forEach(item => {
-        const rawName = item.name || item.nameEn || "Other (Custom Service)";
-        let cleanName = rawName.trim();
+      breakdown.items.forEach(({ item, qty, gross, net }) => {
+        const rawName = item?.name || item?.nameEn || "Other (Custom Service)";
+        let cleanName = String(rawName).trim();
         if (cleanName.toUpperCase() === "PACKAGE") {
           cleanName = "TOP UP";
         }
-        const sku = resolveSKU(cleanName, item.serviceId);
-        const qty = Number(item.quantity) || 1;
-        const price = Number(item.price) || 0;
-        const lineGross = qty * price;
+        const sku = resolveSKU(cleanName, item?.serviceId);
 
         const row = getOrCreate(cleanName, sku);
         if (row.sku === "-" && sku !== "-") {
@@ -473,71 +467,80 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
         }
 
         if (isCancelled) {
-          // If the order was cancelled, count as refunded
-          row.itemsRefunded = Math.round((row.itemsRefunded + qty) * 100) / 100;
+          row.itemsRefunded += qty;
+          row.netSales -= net;
         } else {
-          row.itemsSold = Math.round((row.itemsSold + qty) * 100) / 100;
-          row.grossSales = Math.round((row.grossSales + lineGross) * 100) / 100;
-          row.netSales = Math.round((row.netSales + lineGross) * 100) / 100;
+          row.itemsSold += qty;
+          row.grossSales += gross;
+          row.netSales += net;
         }
       });
 
-      // 2. Process Delivery & Pickup Fees
-      const fee = Number(job.fee) || 0;
-      if (fee > 0) {
-        let hasPickup = true;
-        let hasDelivery = true;
-
-        if (job.legs) {
-          hasPickup = Boolean(job.legs.pickupOutbound || job.legs.pickupInbound);
-          hasDelivery = Boolean(job.legs.deliveryOutbound || job.legs.deliveryInbound);
-        } else if (job.legsJson) {
-          try {
-            const legs = JSON.parse(job.legsJson);
-            hasPickup = Boolean(legs.pickupOutbound || legs.pickupInbound);
-            hasDelivery = Boolean(legs.deliveryOutbound || legs.deliveryInbound);
-          } catch (e) {}
+      // Express Surcharge line
+      if (breakdown.expressSurcharge > 0) {
+        const eRow = getOrCreate("EXPRESS SURCHARGE", "EXP-SURCHARGE");
+        if (isCancelled) {
+          eRow.itemsRefunded += 1;
+          eRow.netSales -= breakdown.expressNet;
+        } else {
+          eRow.itemsSold += 1;
+          eRow.grossSales += breakdown.expressGross;
+          eRow.netSales += breakdown.expressNet;
         }
+      }
 
+      // Delivery & Pickup Fees
+      if (breakdown.effectiveFee > 0) {
+        const { hasPickup, hasDelivery, feeGross, feeNet } = breakdown;
         if (hasPickup && hasDelivery) {
-          const halfFee = fee / 2;
-          // Pickup Fee
           const pRow = getOrCreate("PICK UP FEES", KNOWN_SKU_MAP["PICK UP FEES"] || "10072");
-          if (isCancelled) {
-            pRow.itemsRefunded += 1;
-          } else {
-            pRow.itemsSold += 1;
-            pRow.grossSales += halfFee;
-            pRow.netSales += halfFee;
-          }
-
-          // Delivery Fee
           const dRow = getOrCreate("DELIVERY FEES", KNOWN_SKU_MAP["DELIVERY FEES"] || "10073");
           if (isCancelled) {
+            pRow.itemsRefunded += 1;
+            pRow.netSales -= feeNet / 2;
             dRow.itemsRefunded += 1;
+            dRow.netSales -= feeNet / 2;
           } else {
+            pRow.itemsSold += 1;
+            pRow.grossSales += feeGross / 2;
+            pRow.netSales += feeNet / 2;
             dRow.itemsSold += 1;
-            dRow.grossSales += halfFee;
-            dRow.netSales += halfFee;
+            dRow.grossSales += feeGross / 2;
+            dRow.netSales += feeNet / 2;
           }
         } else if (hasPickup) {
           const pRow = getOrCreate("PICK UP FEES", KNOWN_SKU_MAP["PICK UP FEES"] || "10072");
           if (isCancelled) {
             pRow.itemsRefunded += 1;
+            pRow.netSales -= feeNet;
           } else {
             pRow.itemsSold += 1;
-            pRow.grossSales += fee;
-            pRow.netSales += fee;
+            pRow.grossSales += feeGross;
+            pRow.netSales += feeNet;
           }
         } else {
           const dRow = getOrCreate("DELIVERY FEES", KNOWN_SKU_MAP["DELIVERY FEES"] || "10073");
           if (isCancelled) {
             dRow.itemsRefunded += 1;
+            dRow.netSales -= feeNet;
           } else {
             dRow.itemsSold += 1;
-            dRow.grossSales += fee;
-            dRow.netSales += fee;
+            dRow.grossSales += feeGross;
+            dRow.netSales += feeNet;
           }
+        }
+      }
+
+      // Fallback when order has totalAmount but no items/fees
+      if (breakdown.fallbackLine) {
+        const fRow = getOrCreate("Other (Custom Service)", "-");
+        if (isCancelled) {
+          fRow.itemsRefunded += 1;
+          fRow.netSales -= breakdown.fallbackLine.net;
+        } else {
+          fRow.itemsSold += 1;
+          fRow.grossSales += breakdown.fallbackLine.gross;
+          fRow.netSales += breakdown.fallbackLine.net;
         }
       }
     });
@@ -546,7 +549,6 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
     currentPeriodTopUps.forEach(topup => {
       const topUpAmount = Number(topup.amount) || 0;
       if (topUpAmount > 0) {
-        // Derive clean package name e.g. "฿3,000 x1" -> "฿3,000" or "Package S"
         const rawPkg = (topup.packageName || "").replace(/x\d+$/i, '').trim();
         let itemName = "TOP UP";
         if (rawPkg && !["top up", "topup"].includes(rawPkg.toLowerCase())) {
@@ -559,14 +561,25 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
 
         const sku = KNOWN_SKU_MAP["TOP UP"] || "10071";
         const pkgRow = getOrCreate(itemName, sku);
-        pkgRow.itemsSold += 1;
-        pkgRow.grossSales += topUpAmount;
-        pkgRow.netSales += topUpAmount;
+        if (topup.status === "cancelled") {
+          pkgRow.itemsRefunded += 1;
+          pkgRow.netSales -= topUpAmount;
+        } else {
+          pkgRow.itemsSold += 1;
+          pkgRow.grossSales += topUpAmount;
+          pkgRow.netSales += topUpAmount;
+        }
       }
     });
 
-    // Return as array
-    return Array.from(itemsMap.values());
+    // Round accumulated totals once at the end to prevent floating-point drift
+    return Array.from(itemsMap.values()).map(row => ({
+      ...row,
+      itemsSold: Math.round(row.itemsSold * 100) / 100,
+      itemsRefunded: Math.round(row.itemsRefunded * 100) / 100,
+      grossSales: Math.round(row.grossSales * 100) / 100,
+      netSales: Math.round(row.netSales * 100) / 100,
+    }));
   }, [currentPeriodJobs, currentPeriodTopUps, serviceSkuMap]);
 
   // --- Top 5 Items Ranked by Net Sales ---
@@ -577,16 +590,17 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
 
   // Total Net Sales for percentage calculation
   const totalNetSales = useMemo(() => {
-    return aggregatedItems.reduce((sum, item) => sum + Math.max(0, item.netSales), 0);
+    return Math.round(aggregatedItems.reduce((sum, item) => sum + item.netSales, 0) * 100) / 100;
   }, [aggregatedItems]);
 
-  // --- Pie Chart Slices Calculation ---
+  // --- Pie Chart Slices Calculation (uses sum of positive netSales so slices always sum to 100%) ---
   const pieSlices = useMemo(() => {
-    if (totalNetSales <= 0) return [];
+    const positiveTotalNetSales = aggregatedItems.reduce((sum, item) => sum + Math.max(0, item.netSales), 0);
+    if (positiveTotalNetSales <= 0) return [];
 
     const top5 = top5Items.filter(item => item.netSales > 0);
     const top5NetSum = top5.reduce((sum, item) => sum + item.netSales, 0);
-    const otherNet = Math.max(0, totalNetSales - top5NetSum);
+    const otherNet = Math.max(0, positiveTotalNetSales - top5NetSum);
 
     const slices: Array<{
       name: string;
@@ -601,7 +615,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
     let currentAngle = -Math.PI / 2; // Start at 12 o'clock
 
     top5.forEach((item, index) => {
-      const percentage = item.netSales / totalNetSales;
+      const percentage = item.netSales / positiveTotalNetSales;
       const sliceAngle = percentage * 2 * Math.PI;
       const endAngle = currentAngle + sliceAngle;
 
@@ -620,7 +634,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
 
     // If there's an "Other" category
     if (otherNet > 0) {
-      const percentage = otherNet / totalNetSales;
+      const percentage = otherNet / positiveTotalNetSales;
       const sliceAngle = percentage * 2 * Math.PI;
       const endAngle = currentAngle + sliceAngle;
 
@@ -636,7 +650,13 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
     }
 
     return slices;
-  }, [top5Items, totalNetSales]);
+  }, [top5Items, aggregatedItems]);
+
+  const formatCurrency = (val: number) => {
+    const num = Number(val) || 0;
+    const formatted = Math.abs(num).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return num < 0 ? `-฿${formatted}` : `฿${formatted}`;
+  };
 
   // --- Table Sorting & Pagination ---
   const handleSort = (column: keyof ItemSalesRow) => {
@@ -902,7 +922,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
                       </span>
                     </div>
                     <span className="text-xs font-bold text-slate-800 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                      ฿{item.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      {formatCurrency(item.netSales)}
                     </span>
                   </div>
                 ))}
@@ -1002,7 +1022,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
                       <div className="text-[11px] font-black uppercase tracking-tight max-w-[150px] truncate">{hoveredSlice.name}</div>
                     </div>
                     <div className="text-xs font-black text-amber-300">
-                      ฿{hoveredSlice.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      {formatCurrency(hoveredSlice.netSales)}
                     </div>
                     <div className="text-[10px] text-slate-300 font-bold mt-0.5">
                       {(hoveredSlice.percentage * 100).toFixed(1)}% of total
@@ -1204,7 +1224,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
                     {/* Gross Sales */}
                     {visibleColumns.grossSales && (
                       <td className="py-3 px-4 text-right tabular-nums">
-                        ฿{row.grossSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.grossSales)}
                       </td>
                     )}
 
@@ -1220,7 +1240,7 @@ export function ReportsSalesByItem({ jobs, selectedBranch = "all", onViewJob }: 
                     {/* Net Sales */}
                     {visibleColumns.netSales && (
                       <td className="py-3 px-5 text-right font-bold text-slate-800 dark:text-slate-100 tabular-nums">
-                        ฿{row.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.netSales)}
                       </td>
                     )}
                   </tr>

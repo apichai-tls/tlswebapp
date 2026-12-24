@@ -32,6 +32,7 @@ import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction, getJobRefundsAction } from "@/actions/db";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cleanProformaNumber, formatJobDisplayId, generateCreditNoteNumber } from "@/lib/utils";
+import { isZeroPrepaidCancelStub } from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -384,9 +385,10 @@ export function ReportsReceipts({ jobs, selectedBranch = "all", onViewJob }: Rep
 
     // 1. Process Jobs (Shop Paid only, excluding Top-up jobs, using shopPaidAt date)
     jobs.forEach(job => {
-      // ดึงเฉพาะรายการที่หน้าร้านรับชำระ (Shop Paid) และไม่รวมงาน Top-up
+      // ดึงเฉพาะรายการที่หน้าร้านรับชำระ (Shop Paid) และไม่รวมงาน Top-up / ฿0 Pre-paid cancelled stubs
       if (!job.isShopPaid) return;
       if (isTopUpJob(job)) return;
+      if (isZeroPrepaidCancelStub(job)) return;
 
       const rawPaidDate = (job as any).shopPaidAt || (job as any).csoPaidAt || job.createdAt;
       if (!rawPaidDate) return;
@@ -588,10 +590,10 @@ export function ReportsReceipts({ jobs, selectedBranch = "all", onViewJob }: Rep
         beforeTaxes = totalCollected - taxes;
 
         // Payment Type
-        const channel = job.paymentChannel || job.paymentMethod || "Cash";
-        if (channel.toLowerCase() === "cash") paymentType = "Cash";
-        else if (channel.toLowerCase() === "credit") paymentType = "DEDUCT PACKAGE";
-        else if (channel.toLowerCase() === "card") paymentType = "Credit Card";
+        const channel = job.paymentChannel || job.paymentMethod || "Cash / COD";
+        if (channel.toLowerCase() === "cash") paymentType = "Cash / COD";
+        else if (channel.toLowerCase() === "credit") paymentType = "Deduct Member";
+        else if (channel.toLowerCase() === "card") paymentType = "EDC Credit Card";
         else paymentType = channel;
 
         // Description: items + fees

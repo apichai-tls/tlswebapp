@@ -28,6 +28,11 @@ import { shopStore, jobStore, type Job } from "@/lib/store";
 import { useCustomers } from "@/lib/use-customers";
 import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import {
+  isTopUpJob,
+  getJobEffectivePaymentDate,
+  isZeroPrepaidCancelStub,
+} from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -295,11 +300,13 @@ export function ReportsSalesByEmployee({ jobs, selectedBranch = "all", onViewJob
     return true;
   };
 
-  // --- Filter Jobs by Scope ---
+  // --- Filter Jobs by Scope (by Payment Date) ---
   const currentPeriodJobs = useMemo(() => {
     return jobs.filter(j => {
-      if (!j.createdAt) return false;
-      const jDate = new Date(j.createdAt);
+      if (isTopUpJob(j)) return false;
+      if (isZeroPrepaidCancelStub(j)) return false;
+      const jDate = getJobEffectivePaymentDate(j);
+      if (!jDate) return false;
       if (jDate < startDate || jDate > endDate) return false;
 
       // Store filter
@@ -411,33 +418,50 @@ export function ReportsSalesByEmployee({ jobs, selectedBranch = "all", onViewJob
       const amount = Number(topup.amount) || 0;
       if (amount > 0) {
         const row = getOrCreate(creator);
-        row.grossSales += amount;
-        row.receipts += 1;
+        if (topup.status === "cancelled") {
+          row.refunds += amount;
+        } else {
+          row.grossSales += amount;
+          row.receipts += 1;
+        }
       }
     });
 
-    // 3. Process Customers signed up attribution
+    // 3. Process Customers signed up attribution (only when creator can be verified — never dump unattributed signups on first employee)
+    const jobsByCustomerId = new Map<string, Job[]>();
+    currentPeriodJobs.forEach(j => {
+      if (j.customerId) {
+        const arr = jobsByCustomerId.get(j.customerId) || [];
+        arr.push(j);
+        jobsByCustomerId.set(j.customerId, arr);
+      }
+    });
+
     newCustomersInPeriod.forEach(c => {
-      // Check if customer was created by a specific employee (or in remark)
-      let creator = "Staff";
+      let creator: string | null = null;
       if (c.remark) {
         const match = c.remark.match(/(?:by|created by|staff|admin)[:\s]+([^\n,]+)/i);
         if (match && match[1]) creator = match[1].trim();
       }
-      
-      // If creator is among the active employees
-      if (empMap.has(creator)) {
+      if (!creator && (c as any).sourceSystem === "pos_store" && c.createdAt) {
+        const custTime = new Date(c.createdAt).getTime();
+        const linkedJobs = jobsByCustomerId.get(c.id) || [];
+        const nearby = linkedJobs.find(j => {
+          if (!j.createdBy || !j.createdAt) return false;
+          const diffMs = Math.abs(new Date(j.createdAt).getTime() - custTime);
+          return diffMs <= 24 * 60 * 60 * 1000;
+        });
+        if (nearby?.createdBy) creator = nearby.createdBy.trim();
+      }
+
+      if (creator && empMap.has(creator)) {
         empMap.get(creator)!.customersSignedUp += 1;
-      } else if (selectedEmployee === "all" && empMap.size > 0) {
-        // Attribute to first available or staff
-        const first = empMap.values().next().value;
-        if (first) first.customersSignedUp += 1;
       }
     });
 
-    // 4. Calculate Net sales & Average sale
+    // 4. Calculate Net sales & Average sale (no Math.max(0, ...) clamp so refund-only employees still reconcile 100%)
     const rows = Array.from(empMap.values()).map(r => {
-      const net = Math.max(0, r.grossSales - r.refunds - r.discounts);
+      const net = Math.round((r.grossSales - r.refunds - r.discounts) * 100) / 100;
       const avg = r.receipts > 0 ? net / r.receipts : 0;
       return {
         ...r,
@@ -879,28 +903,28 @@ export function ReportsSalesByEmployee({ jobs, selectedBranch = "all", onViewJob
                     {/* Gross Sales */}
                     {visibleColumns.grossSales && (
                       <td className="py-3 px-4 text-right tabular-nums">
-                        ฿{row.grossSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {row.grossSales < 0 ? `-฿${Math.abs(row.grossSales).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `฿${row.grossSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                     )}
 
                     {/* Refunds */}
                     {visibleColumns.refunds && (
                       <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                        ฿{row.refunds.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {row.refunds < 0 ? `-฿${Math.abs(row.refunds).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `฿${row.refunds.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                     )}
 
                     {/* Discounts */}
                     {visibleColumns.discounts && (
                       <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                        ฿{row.discounts.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {row.discounts < 0 ? `-฿${Math.abs(row.discounts).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `฿${row.discounts.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                     )}
 
                     {/* Net Sales */}
                     {visibleColumns.netSales && (
                       <td className="py-3 px-4 text-right font-bold text-slate-800 dark:text-slate-100 tabular-nums">
-                        ฿{row.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {row.netSales < 0 ? `-฿${Math.abs(row.netSales).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `฿${row.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                     )}
 
@@ -914,7 +938,7 @@ export function ReportsSalesByEmployee({ jobs, selectedBranch = "all", onViewJob
                     {/* Average sale */}
                     {visibleColumns.averageSale && (
                       <td className="py-3 px-4 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                        ฿{row.averageSale.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {row.averageSale < 0 ? `-฿${Math.abs(row.averageSale).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `฿${row.averageSale.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                     )}
 

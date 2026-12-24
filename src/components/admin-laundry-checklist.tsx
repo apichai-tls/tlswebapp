@@ -2930,11 +2930,11 @@ export function LaundryChecklistWorkspace({
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden bg-slate-50">
+    <div className="flex flex-col flex-1 min-h-0 lg:h-full overflow-y-auto lg:overflow-hidden bg-slate-50">
       {/* Header */}
-      <div className="px-4 sm:px-5 py-3.5 bg-white border-b border-slate-200 shrink-0">
-        <div className={`flex flex-wrap items-center justify-between gap-3 ${!isStandalonePage ? "pr-6" : ""}`}>
-          <div className="flex items-center gap-3">
+      <div className="px-3 sm:px-5 py-2.5 sm:py-3 bg-white border-b border-slate-200 shrink-0">
+        <div className={`flex flex-wrap items-center justify-between gap-2 sm:gap-3 ${!isStandalonePage ? "pr-6" : ""}`}>
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             {isStandalonePage && onBackToQueue && (
               <Button
                 type="button"
@@ -2944,22 +2944,22 @@ export function LaundryChecklistWorkspace({
                   await flushAutoSaveNow();
                   onBackToQueue();
                 }}
-                className="h-9 px-3 text-xs font-bold gap-1.5 border-slate-300"
+                className="h-8 px-2.5 sm:h-9 sm:px-3 text-[11px] sm:text-xs font-bold gap-1 border-slate-300 shrink-0"
               >
                 ← Queue
               </Button>
             )}
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
-              <ClipboardCheck size={20} />
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+              <ClipboardCheck size={18} />
             </div>
-            <div>
-              <h2 className="text-base sm:text-lg font-black text-slate-900 flex flex-wrap items-center gap-2">
-                <span>Laundry Item Count &amp; Department Handoff</span>
-                <span className="text-xs sm:text-sm font-extrabold px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-black text-slate-900 flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <span className="hidden sm:inline">Laundry Item Count &amp; Department Handoff</span>
+                <span className="text-xs sm:text-sm font-extrabold px-2 sm:px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
                   {job.billNo || formatJobDisplayId(job.id)}
                 </span>
               </h2>
-              <p className="text-xs sm:text-sm text-slate-500 font-medium">
+              <p className="text-[11px] sm:text-xs text-slate-500 font-medium truncate">
                 Customer: <strong className="text-slate-800">{job.customerName || "Walk-in"}</strong>
                 {job.weight ? ` • Weight: ${job.weight} kg` : ""}
                 {" • "}Total Counted:{" "}
@@ -2968,8 +2968,8 @@ export function LaundryChecklistWorkspace({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={`text-xs sm:text-[13px] font-bold px-3 py-1 rounded-full border ${stageMeta.badgeClass}`}>
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className={`text-[11px] sm:text-xs font-bold px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full border ${stageMeta.badgeClass}`}>
               {stageMeta.labelTh}
             </span>
             <Button
@@ -2977,10 +2977,10 @@ export function LaundryChecklistWorkspace({
               variant="outline"
               size="sm"
               onClick={handlePrintChecklistPdf}
-              className="h-9 text-xs sm:text-[13px] font-bold gap-1.5 border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+              className="h-8 px-2.5 sm:h-9 text-[11px] sm:text-xs font-bold gap-1.5 border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
               title="Open Print / Save as PDF layout with full item & photo details"
             >
-              <Printer size={15} />
+              <Printer size={14} />
               <span>Print / PDF</span>
             </Button>
             <Button
@@ -2988,9 +2988,9 @@ export function LaundryChecklistWorkspace({
               variant="outline"
               size="sm"
               onClick={() => setShowHistory((v) => !v)}
-              className="h-9 text-xs sm:text-[13px] font-bold gap-1.5"
+              className="h-8 px-2.5 sm:h-9 text-[11px] sm:text-xs font-bold gap-1.5"
             >
-              <History size={15} />
+              <History size={14} />
               <span>Log ({draftChecklist.history.length})</span>
             </Button>
             {!isStandalonePage && (
@@ -2998,7 +2998,7 @@ export function LaundryChecklistWorkspace({
                 href={`/item-check?jobId=${encodeURIComponent(job.id)}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs sm:text-[13px] font-bold transition-colors"
+                className="inline-flex items-center gap-1.5 h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] sm:text-xs font-bold transition-colors"
                 title="Open Standalone APK Page (/item-check)"
               >
                 <ExternalLink size={14} />
@@ -3009,12 +3009,12 @@ export function LaundryChecklistWorkspace({
         </div>
 
         {/* Active Employee & Department Ownership Bar */}
-        <div className="mt-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="mt-2.5 p-2 sm:p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             {isCurrentDeptStartedBySomeone && draftChecklist.activeAssignee ? (
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold shadow-2xs">
+              <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[11.5px] sm:text-xs font-bold shadow-2xs max-w-full min-w-0">
                 <UserCheck size={14} className="shrink-0" />
-                <span>
+                <span className="break-words min-w-0">
                   Managed by: <strong>{draftChecklist.activeAssignee.staffName}</strong>
                   {draftChecklist.activeAssignee.staffDepartment
                     ? ` (${draftChecklist.activeAssignee.staffDepartment})`
@@ -3022,7 +3022,7 @@ export function LaundryChecklistWorkspace({
                     ? ` (${draftChecklist.activeAssignee.staffRole})`
                     : ""}
                 </span>
-                <span className="text-[10.5px] text-indigo-200 font-medium">
+                <span className="text-[10.5px] text-indigo-200 font-medium shrink-0">
                   • Started{" "}
                   {new Date(draftChecklist.activeAssignee.startedAt).toLocaleTimeString([], {
                     hour: "2-digit",
@@ -3031,7 +3031,7 @@ export function LaundryChecklistWorkspace({
                 </span>
               </div>
             ) : (
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-100 border border-amber-300 text-amber-950 text-xs font-bold">
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-100 border border-amber-300 text-amber-950 text-[11.5px] sm:text-xs font-bold max-w-full">
                 <Play size={13} className="text-amber-700 shrink-0" />
                 <span>
                   Waiting for <strong>{currentDeptMeta.title}</strong> staff to click &amp; start managing this order
@@ -3040,13 +3040,13 @@ export function LaundryChecklistWorkspace({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-[11px] font-bold text-slate-500">Staff:</span>
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+            <div className="flex items-center gap-1.5 text-xs w-full sm:w-auto min-w-0">
+              <span className="text-[11px] font-bold text-slate-500 shrink-0">Staff:</span>
               <select
                 value={activeOperator.id}
                 onChange={(e) => selectOperator(e.target.value)}
-                className="h-8 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 outline-none"
+                className="h-8 flex-1 min-w-0 w-full sm:w-auto sm:max-w-[240px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 outline-none truncate"
                 title="Select employee operating this station"
               >
                 {staffOptions.map((op) => (
@@ -3063,7 +3063,7 @@ export function LaundryChecklistWorkspace({
                 size="sm"
                 disabled={isSaving}
                 onClick={handleStartManagingOrderInDept}
-                className={`h-8 text-xs font-black gap-1.5 cursor-pointer ${
+                className={`h-8 text-xs font-black gap-1.5 cursor-pointer w-full sm:w-auto max-w-full justify-center ${
                   isCurrentDeptStartedBySomeone &&
                   draftChecklist.activeAssignee?.staffName === currentActorName
                     ? "bg-emerald-600 hover:bg-emerald-700 text-white"
@@ -3121,7 +3121,7 @@ export function LaundryChecklistWorkspace({
               return (
                 <div
                   key={step.idx}
-                  className={`flex flex-col items-start px-3 py-2 rounded-xl border text-left transition-all select-none ${
+                  className={`flex flex-col items-start px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl border text-left transition-all select-none ${
                     isCurrent
                       ? "bg-indigo-50 border-indigo-400 ring-2 ring-indigo-500/20"
                       : isDone
@@ -3152,7 +3152,7 @@ export function LaundryChecklistWorkspace({
         </div>
 
         {/* Main Workspace Body — Split-Pane on Desktop for Checker, Full Spacious List for Departments */}
-        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden p-3.5 gap-3">
+        <div className="lg:flex-1 lg:min-h-0 flex flex-col lg:overflow-hidden p-3 sm:p-3.5 gap-3">
           {/* Top Alert / History / Stage 4 Banners (non-shrinking) */}
           {(draftChecklist.discrepancyAlert || showHistory || draftChecklist.stage === "packing_verify") && (
             <div className="shrink-0 space-y-2.5">
@@ -3231,8 +3231,8 @@ export function LaundryChecklistWorkspace({
           <div
             className={
               isCheckerEditable
-                ? "flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 gap-3.5 lg:overflow-hidden"
-                : "flex-1 min-h-0 flex flex-col overflow-hidden"
+                ? "lg:flex-1 lg:min-h-0 flex flex-col lg:grid lg:grid-cols-12 gap-3.5 lg:overflow-hidden"
+                : "lg:flex-1 lg:min-h-0 flex flex-col lg:overflow-hidden"
             }
           >
             {/* LEFT PANE: Quick-Tap Garment Buttons (Shown during Checker stage) */}
@@ -3456,8 +3456,8 @@ export function LaundryChecklistWorkspace({
             {/* RIGHT PANE (Checker) / FULL CANVAS (Departments): Recorded Laundry Items */}
             <div
               className={`${
-                isCheckerEditable ? "lg:col-span-5" : "flex-1"
-              } flex flex-col min-h-0 bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden`}
+                isCheckerEditable ? "lg:col-span-5" : "lg:flex-1"
+              } flex flex-col lg:min-h-0 bg-white rounded-xl border border-slate-200 shadow-2xs lg:overflow-hidden`}
             >
               {/* Sticky List Header + Department Checkbox Progress Bar */}
               <div className="p-3 border-b border-slate-100 space-y-2 shrink-0 bg-white">
@@ -3564,7 +3564,7 @@ export function LaundryChecklistWorkspace({
               </div>
 
               {/* Independently Scrollable Items List */}
-              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+              <div className="lg:flex-1 lg:min-h-0 lg:overflow-y-auto p-3 space-y-2">
                 {draftChecklist.items.length === 0 ? (
                   <div className="py-10 text-center text-slate-400 text-xs font-medium">
                     No items counted yet. Tap the garment buttons on the left as you pour out the laundry bag.
@@ -4537,21 +4537,21 @@ export function LaundryChecklistWorkspace({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             {/* STAGE 1: CHECKER ACTIONS */}
             {isCheckerEditable && (
               <Button
                 type="button"
                 disabled={isSaving || totalCheckerPieces === 0}
                 onClick={handlePassToWashing}
-                className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black gap-1.5 px-4"
+                className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
               >
                 <span>
                   {allAreIronOnly
                     ? "Pass Iron-Only Order Directly to Ironing Dept (ส่งแผนกรีดทันที)"
                     : "Pass to Washing Dept (ส่งแผนกซักตรวจนับ)"}
                 </span>
-                <ArrowRight size={15} />
+                <ArrowRight size={15} className="shrink-0" />
               </Button>
             )}
 
@@ -4563,18 +4563,18 @@ export function LaundryChecklistWorkspace({
                   variant="outline"
                   disabled={isSaving}
                   onClick={() => setShowDiscrepancyBox(true)}
-                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5"
+                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <RotateCcw size={14} />
+                  <RotateCcw size={14} className="shrink-0" />
                   <span>Mismatch → Return to Checker (ส่งกลับจุดตรวจนับ)</span>
                 </Button>
                 <Button
                   type="button"
                   disabled={isSaving}
                   onClick={handleVerifyAndStartWashing}
-                  className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-black gap-1.5 px-4"
+                  className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <CheckCircle2 size={15} />
+                  <CheckCircle2 size={15} className="shrink-0" />
                   <span>Verify All Match & Start Washing (ครบถูกต้อง • เริ่มซัก)</span>
                 </Button>
               </>
@@ -4586,19 +4586,19 @@ export function LaundryChecklistWorkspace({
                 type="button"
                 disabled={isSaving}
                 onClick={() => handleFinishWashingPassNext(anyNeedsIroning)}
-                className={
+                className={`${
                   anyNeedsIroning
-                    ? "bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black gap-1.5 px-4"
-                    : "bg-teal-600 hover:bg-teal-700 text-white text-xs font-black gap-1.5 px-4"
-                }
+                    ? "bg-indigo-600 hover:bg-indigo-700"
+                    : "bg-teal-600 hover:bg-teal-700"
+                } text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto`}
               >
-                {anyNeedsIroning ? <Shirt size={15} /> : <PackageCheck size={15} />}
+                {anyNeedsIroning ? <Shirt size={15} className="shrink-0" /> : <PackageCheck size={15} className="shrink-0" />}
                 <span>
                   {anyNeedsIroning
                     ? `Washing Done → Send to Ironing Dept (${ironOrDryCleanPieces} pcs need Iron/Press)`
                     : "Washing Done (Wash Only) → Return All Items to Checker for Delivery Prep (ส่งกลับ Checker เตรียมส่ง)"}
                 </span>
-                <ArrowRight size={15} />
+                <ArrowRight size={15} className="shrink-0" />
               </Button>
             )}
 
@@ -4610,18 +4610,18 @@ export function LaundryChecklistWorkspace({
                   variant="outline"
                   disabled={isSaving}
                   onClick={() => setShowDiscrepancyBox(true)}
-                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5"
+                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <RotateCcw size={14} />
+                  <RotateCcw size={14} className="shrink-0" />
                   <span>Mismatch → Return to Checker</span>
                 </Button>
                 <Button
                   type="button"
                   disabled={isSaving}
                   onClick={handleVerifyAndStartIroning}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black gap-1.5 px-4"
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <CheckCircle2 size={15} />
+                  <CheckCircle2 size={15} className="shrink-0" />
                   <span>Verify Count & Start Ironing (เริ่มรีด)</span>
                 </Button>
               </>
@@ -4633,9 +4633,9 @@ export function LaundryChecklistWorkspace({
                 type="button"
                 disabled={isSaving}
                 onClick={handleFinishIroningPassToPacking}
-                className="bg-teal-600 hover:bg-teal-700 text-white text-xs font-black gap-1.5 px-4"
+                className="bg-teal-600 hover:bg-teal-700 text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
               >
-                <PackageCheck size={15} />
+                <PackageCheck size={15} className="shrink-0" />
                 <span>All Departments Done → Return to Checker for Delivery Prep (ส่งกลับ Checker เตรียมส่งไรเดอร์)</span>
               </Button>
             )}
@@ -4648,18 +4648,18 @@ export function LaundryChecklistWorkspace({
                   variant="outline"
                   disabled={isSaving}
                   onClick={() => setShowDiscrepancyBox(true)}
-                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5"
+                  className="border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold gap-1.5 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <RotateCcw size={14} />
+                  <RotateCcw size={14} className="shrink-0" />
                   <span>Missing Item → Flag for Recheck (ของไม่ครบ)</span>
                 </Button>
                 <Button
                   type="button"
                   disabled={isSaving}
                   onClick={handleConfirmFinalPackingReady}
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black gap-1.5 px-4"
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black gap-1.5 px-4 h-auto min-h-9 py-2 whitespace-normal text-center leading-snug w-full sm:w-auto"
                 >
-                  <CheckCircle2 size={15} />
+                  <CheckCircle2 size={15} className="shrink-0" />
                   <span>Checker Final Count Verified → Ready for Delivery Rider (Checker ตรวจนับครบ • พร้อมส่งไรเดอร์)</span>
                 </Button>
               </>

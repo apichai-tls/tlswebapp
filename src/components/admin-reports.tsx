@@ -47,6 +47,7 @@ import {
   CalendarDays
 } from "lucide-react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import { normalizePaymentChannel } from "@/lib/sales-forecast-engine";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
 import dynamic from "next/dynamic";
 import { format, subDays, startOfDay, endOfDay } from "date-fns";
@@ -65,17 +66,7 @@ const ReportsCorporatePricing = dynamic(() => import("@/components/reports-corpo
 const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false });
 
 function normalizeReportChannelName(name?: string | null): string {
-  if (!name || !name.trim()) return "Unspecified";
-  const trimmed = name.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "cash" || lower === "cash / cod" || lower === "cash/cod") return "Cash / COD";
-  if (lower === "promptpay" || lower === "prompt pay" || lower.includes("promptpay") || lower.includes("พร้อมเพย์") || lower === "qr code" || lower === "qr" || lower.includes("qr code")) return "PromptPay / QR";
-  if (lower === "transfer" || lower === "โอน" || lower === "โอนเงิน") return "Transfer";
-  if (lower === "credit card" || lower === "credit_card" || lower === "card" || lower === "บัตรเครดิต") return "Credit Card";
-  if (lower === "deduct member" || lower === "wallet" || lower === "credit") return "Deduct Member";
-  if (lower === "hq/credit" || lower === "hq credit") return "HQ/Credit";
-  if (lower.includes("beam") || lower.includes("gateway")) return "Beam Gateway";
-  return trimmed;
+  return normalizePaymentChannel(name);
 }
 
 function getChannelBadgeStyle(channelName: string) {
@@ -445,7 +436,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
         bonusAmount: bonus,
         totalCredit: credit,
         packageName: t.packageName || "Member Top-Up",
-        paymentChannel: t.paymentChannel || "PromptPay / QR",
+        paymentChannel: t.paymentChannel || "PromptPay",
         branchId: t.branchId || null,
         createdAt: t.createdAt,
       });
@@ -481,7 +472,7 @@ export function AdminReports({ onViewJob, currentUser }: AdminReportsProps) {
         bonusAmount: 0,
         totalCredit: amt,
         packageName: "Member Top-Up",
-        paymentChannel: job.paymentChannel || job.paymentMethod || "PromptPay / QR",
+        paymentChannel: job.paymentChannel || job.paymentMethod || "PromptPay",
         branchId: job.branchId || null,
         createdAt: jDate.toISOString(),
       });

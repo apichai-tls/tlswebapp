@@ -51,7 +51,11 @@ function extractJobPayments(job: {
         const list = parsed.payments
           .map((p: any) => {
             const amt = Math.max(0, Number(p?.amount) || 0);
-            const ch = normalizePaymentChannel(p?.channel || p?.method);
+            const ch = normalizePaymentChannel(
+              p?.channel ||
+              (job.paymentChannel && job.paymentChannel !== "Split Payment" ? job.paymentChannel : undefined) ||
+              p?.method
+            );
             return {
               channel: ch,
               amount: amt,

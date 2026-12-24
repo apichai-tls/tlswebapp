@@ -27,6 +27,12 @@ import {
 import { shopStore, jobStore, serviceStore, type Job } from "@/lib/store";
 import { useSyncExternalStore } from "react";
 import { getTopUpTransactionsAction } from "@/actions/db";
+import {
+  isTopUpJob,
+  getJobEffectivePaymentDate,
+  isZeroPrepaidCancelStub,
+  computeJobCommercialBreakdown,
+} from "@/lib/report-utils";
 
 export interface TopUpTransaction {
   id: string;
@@ -304,11 +310,13 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
     return true;
   };
 
-  // --- Filter Jobs by Scope ---
+  // --- Filter Jobs by Scope (by Payment Date) ---
   const currentPeriodJobs = useMemo(() => {
     return jobs.filter(j => {
-      if (!j.createdAt) return false;
-      const jDate = new Date(j.createdAt);
+      if (isTopUpJob(j)) return false;
+      if (isZeroPrepaidCancelStub(j)) return false;
+      const jDate = getJobEffectivePaymentDate(j);
+      if (!jDate) return false;
       if (jDate < startDate || jDate > endDate) return false;
 
       // Store filter
@@ -401,10 +409,10 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
     if (upperSid.startsWith("PKG-") || upperSid.startsWith("PAC-")) return "TOP UP";
     if (upperSid.startsWith("OTH-")) return "OTHERS";
 
-    // Keyword heuristics
-    if (name.includes("ซักพับ") || name.includes("wash/fold") || name.includes("kilo")) return "KILO";
-    if (name.includes("ซักรีด") || name.includes("รีด") || name.includes("iron")) return "IRON";
+    // Keyword heuristics — check WASH/IRON & WASH/FOLD (KILO) before IRON
+    if (name.includes("wash/iron") || name.includes("wash/fold") || name.includes("ซักพับ") || name.includes("kilo")) return "KILO";
     if (name.includes("dry clean") || name.includes("ซักแห้ง")) return "DRY CLEAN";
+    if (name.includes("ซักรีด") || name.includes("รีด") || name.includes("iron")) return "IRON";
     if (name.includes("ผ้าม่าน") || name.includes("curtain") || name.includes("bed") || name.includes("linen")) return "LINENS";
     if (name.includes("รองเท้า") || name.includes("shoe")) return "SHOES";
     if (name.includes("package") || name.includes("top up") || name.includes("topup")) return "TOP UP";
@@ -434,8 +442,9 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
       return initial;
     };
 
-    // 1. Process Jobs
+    // 1. Process Jobs (reconciles 100% with Sales Summary & Sale by Item)
     currentPeriodJobs.forEach(job => {
+      if (isZeroPrepaidCancelStub(job)) return;
       const isCancelled =
         job.status === "cancel" &&
         Boolean(job.isShopPaid || (job as any).refundId || (job.remark && job.remark.toLowerCase().includes("refund")));
@@ -443,100 +452,60 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
 
       if (!isPaid && !isCancelled) return;
 
-      // Top-up jobs recorded in Job model
-      if (job.status === "topup") {
-        const row = getOrCreate("TOP UP");
-        const amount = Number(job.totalAmount) || 0;
-        if (isCancelled) {
-          row.itemsRefunded += 1;
-          row.refunds += amount;
-        } else {
-          row.itemsSold += 1;
-          row.grossSales += amount;
-        }
-        return;
-      }
-
-      // Extract line items
-      let jobItems: any[] = [];
-      if (Array.isArray(job.items) && job.items.length > 0) {
-        jobItems = job.items;
-      } else if (job.itemsJson) {
-        try {
-          const parsed = JSON.parse(job.itemsJson);
-          if (Array.isArray(parsed)) {
-            jobItems = parsed;
-          }
-        } catch (e) {}
-      }
-
-      // Calculate order subtotal before discount to proportionally attribute job.discount
-      const jobFee = Number(job.fee) || 0;
-      let orderItemsSubtotal = 0;
-      jobItems.forEach(it => {
-        const qty = Number(it.quantity) || 1;
-        const pr = Number(it.price) || 0;
-        orderItemsSubtotal += qty * pr;
-      });
-
-      const orderGrossSubtotal = orderItemsSubtotal + jobFee;
-      const orderDiscount = Number(job.discount) || 0;
+      const breakdown = computeJobCommercialBreakdown(job);
 
       // Attribute line items
-      jobItems.forEach(it => {
-        const cat = resolveCategory(it);
-        const qty = Number(it.quantity) || 1;
-        const price = Number(it.price) || 0;
-        const itemGross = qty * price;
-
-        // Proportional discount for this item
-        let itemDiscount = 0;
-        if (orderGrossSubtotal > 0 && orderDiscount > 0) {
-          itemDiscount = (itemGross / orderGrossSubtotal) * orderDiscount;
-        }
-
+      breakdown.items.forEach(({ item, qty, gross, net, discount }) => {
+        const cat = resolveCategory(item);
         const row = getOrCreate(cat);
 
         if (isCancelled) {
           row.itemsRefunded += qty;
-          row.refunds += Math.max(0, itemGross - itemDiscount);
+          row.refunds += net;
         } else {
           row.itemsSold += qty;
-          row.grossSales += itemGross;
-          row.discounts += itemDiscount;
+          row.grossSales += gross;
+          row.discounts += discount;
         }
       });
 
+      // Express Surcharge category
+      if (breakdown.expressSurcharge > 0) {
+        const row = getOrCreate("EXPRESS");
+        if (isCancelled) {
+          row.itemsRefunded += 1;
+          row.refunds += breakdown.expressNet;
+        } else {
+          row.itemsSold += 1;
+          row.grossSales += breakdown.expressGross;
+          row.discounts += breakdown.expressDiscount;
+        }
+      }
+
       // Attribute Delivery & Pickup fees (both belong to "OTHERS" category)
-      if (jobFee > 0) {
+      if (breakdown.effectiveFee > 0) {
         const row = getOrCreate("OTHERS");
-        
-        let feeDiscount = 0;
-        if (orderGrossSubtotal > 0 && orderDiscount > 0) {
-          feeDiscount = (jobFee / orderGrossSubtotal) * orderDiscount;
-        }
-
-        let legCount = 1;
-        if (job.legs) {
-          const hasP = Boolean(job.legs.pickupOutbound || job.legs.pickupInbound);
-          const hasD = Boolean(job.legs.deliveryOutbound || job.legs.deliveryInbound);
-          if (hasP && hasD) legCount = 2;
-        } else if (job.legsJson) {
-          try {
-            const legs = JSON.parse(job.legsJson);
-            const hasP = Boolean(legs.pickupOutbound || legs.pickupInbound);
-            const hasD = Boolean(legs.deliveryOutbound || legs.deliveryInbound);
-            if (hasP && hasD) legCount = 2;
-          } catch (e) {}
-        }
-
+        const legCount = breakdown.hasPickup && breakdown.hasDelivery ? 2 : 1;
         if (isCancelled) {
           row.itemsRefunded += legCount;
-          row.refunds += Math.max(0, jobFee - feeDiscount);
+          row.refunds += breakdown.feeNet;
         } else {
           row.itemsSold += legCount;
-          row.grossSales += jobFee;
-          row.discounts += feeDiscount;
+          row.grossSales += breakdown.feeGross;
+          row.discounts += breakdown.feeDiscount;
+        }
+      }
+
+      // Fallback when order has totalAmount but no items/fees
+      if (breakdown.fallbackLine) {
+        const row = getOrCreate("OTHERS");
+        if (isCancelled) {
+          row.itemsRefunded += 1;
+          row.refunds += breakdown.fallbackLine.net;
+        } else {
+          row.itemsSold += 1;
+          row.grossSales += breakdown.fallbackLine.gross;
+          row.discounts += breakdown.fallbackLine.discount;
         }
       }
     });
@@ -546,16 +515,29 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
       const topUpAmount = Number(topup.amount) || 0;
       if (topUpAmount > 0) {
         const row = getOrCreate("TOP UP");
-        row.itemsSold += 1;
-        row.grossSales += topUpAmount;
+        if (topup.status === "cancelled") {
+          row.itemsRefunded += 1;
+          row.refunds += topUpAmount;
+        } else {
+          row.itemsSold += 1;
+          row.grossSales += topUpAmount;
+        }
       }
     });
 
-    // 3. Compute Net sales: Gross sales - Refunds - Discounts
+    // 3. Compute Net sales: Gross sales - Refunds - Discounts (rounded once)
     const rows = Array.from(catMap.values()).map(r => {
-      const net = Math.max(0, r.grossSales - r.refunds - r.discounts);
+      const grossSales = Math.round(r.grossSales * 100) / 100;
+      const refunds = Math.round(r.refunds * 100) / 100;
+      const discounts = Math.round(r.discounts * 100) / 100;
+      const net = Math.round((r.grossSales - r.refunds - r.discounts) * 100) / 100;
       return {
         ...r,
+        itemsSold: Math.round(r.itemsSold * 100) / 100,
+        itemsRefunded: Math.round(r.itemsRefunded * 100) / 100,
+        grossSales,
+        refunds,
+        discounts,
         netSales: net,
       };
     });
@@ -632,6 +614,12 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
       return val.toLocaleString("en-US");
     }
     return val.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  };
+
+  const formatCurrency = (val: number) => {
+    const num = Number(val) || 0;
+    const formatted = Math.abs(num).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return num < 0 ? `-฿${formatted}` : `฿${formatted}`;
   };
 
   return (
@@ -990,7 +978,7 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
                     {/* Gross Sales */}
                     {visibleColumns.grossSales && (
                       <td className="py-3 px-4 text-right tabular-nums">
-                        ฿{row.grossSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.grossSales)}
                       </td>
                     )}
 
@@ -1004,21 +992,21 @@ export function ReportsSalesByCategory({ jobs, selectedBranch = "all", onViewJob
                     {/* Refunds */}
                     {visibleColumns.refunds && (
                       <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                        ฿{row.refunds.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.refunds)}
                       </td>
                     )}
 
                     {/* Discounts */}
                     {visibleColumns.discounts && (
                       <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                        ฿{row.discounts.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.discounts)}
                       </td>
                     )}
 
                     {/* Net Sales */}
                     {visibleColumns.netSales && (
                       <td className="py-3 px-5 text-right font-bold text-slate-800 dark:text-slate-100 tabular-nums">
-                        ฿{row.netSales.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(row.netSales)}
                       </td>
                     )}
                   </tr>
