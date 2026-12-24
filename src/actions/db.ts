@@ -131,6 +131,7 @@ export async function lookupCustomerByPhoneAction(
         isVIP: true,
         isCorporate: true,
         isFreeDelivery: true,
+        corporateDeliveryFee: true,
         isWhatsapp: true,
         whatsappId: true,
         lineId: true,
@@ -304,6 +305,15 @@ export async function addCustomerAction(data: any): Promise<{ success: boolean; 
             companyName: data.companyName,
             vatType: data.vatType || 'default',
             isFreeDelivery: Boolean(data.isCorporate && data.isFreeDelivery),
+            corporateDeliveryFee:
+              data.isCorporate &&
+              !data.isFreeDelivery &&
+              data.corporateDeliveryFee !== undefined &&
+              data.corporateDeliveryFee !== null &&
+              data.corporateDeliveryFee !== "" &&
+              !Number.isNaN(Number(data.corporateDeliveryFee))
+                ? Math.max(0, Number(data.corporateDeliveryFee))
+                : null,
             corporateCommissionType: data.corporateCommissionType || 'default',
             corporatePickupCommission: data.corporatePickupCommission != null ? Number(data.corporatePickupCommission) : 0,
             corporateDeliveryCommission: data.corporateDeliveryCommission != null ? Number(data.corporateDeliveryCommission) : 0,
@@ -665,6 +675,7 @@ const CUSTOMER_FIELD_LABELS: Record<string, string> = {
   taxId: 'เลขประจำตัวผู้เสียภาษี (Tax ID)',
   vatType: 'รูปแบบภาษี (VAT Type)',
   isFreeDelivery: 'ส่งฟรีอัตโนมัติ (Free Delivery)',
+  corporateDeliveryFee: 'ค่ารับ-ส่งแบบ Fix (Corporate Delivery Fee)',
   corporateCommissionType: 'รูปแบบค่าคอมฯ องค์กร',
   corporatePickupCommission: 'ค่าคอมฯ รับผ้าองค์กร',
   corporateDeliveryCommission: 'ค่าคอมฯ ส่งผ้าองค์กร',
@@ -878,7 +889,21 @@ export async function updateCustomerAction(
           if (updates.companyName !== undefined) data.companyName = updates.companyName;
           if (updates.vatType !== undefined) data.vatType = updates.vatType;
           if (updates.isFreeDelivery !== undefined) data.isFreeDelivery = Boolean(updates.isFreeDelivery);
-          if (data.isCorporate === false) data.isFreeDelivery = false;
+          if (updates.corporateDeliveryFee !== undefined) {
+            data.corporateDeliveryFee =
+              updates.corporateDeliveryFee !== null &&
+              updates.corporateDeliveryFee !== "" &&
+              !Number.isNaN(Number(updates.corporateDeliveryFee))
+                ? Math.max(0, Number(updates.corporateDeliveryFee))
+                : null;
+          }
+          if (data.isCorporate === false) {
+            data.isFreeDelivery = false;
+            data.corporateDeliveryFee = null;
+          }
+          if (data.isFreeDelivery === true) {
+            data.corporateDeliveryFee = null;
+          }
           if (updates.corporateCommissionType !== undefined) data.corporateCommissionType = updates.corporateCommissionType;
           if (updates.corporatePickupCommission !== undefined) {
             data.corporatePickupCommission = updates.corporatePickupCommission != null ? Number(updates.corporatePickupCommission) : 0;
@@ -964,7 +989,7 @@ export async function updateCustomerAction(
                 }
 
                 // Group related membership/tier fields and corporate commission fields
-                const tierGroup = ['tier', 'isMember', 'isVIP', 'isCorporate', 'isFreeDelivery', 'memberId', 'priceListId'];
+                const tierGroup = ['tier', 'isMember', 'isVIP', 'isCorporate', 'isFreeDelivery', 'corporateDeliveryFee', 'memberId', 'priceListId'];
                 if (tierGroup.some((f) => interveningFields.has(f))) {
                   tierGroup.forEach((f) => interveningFields.add(f));
                 }
@@ -13178,6 +13203,14 @@ async function buildRecurringJobPayload(params: {
       : '';
 
   const isCustFreeDelivery = Boolean((customer as any)?.isCorporate && (customer as any)?.isFreeDelivery);
+  const custFixedDeliveryFee =
+    !isCustFreeDelivery &&
+    Boolean((customer as any)?.isCorporate) &&
+    (customer as any)?.corporateDeliveryFee != null &&
+    !Number.isNaN(Number((customer as any).corporateDeliveryFee)) &&
+    Number((customer as any).corporateDeliveryFee) >= 0
+      ? Number((customer as any).corporateDeliveryFee)
+      : null;
   const freeDeliverySuffix = isCustFreeDelivery ? ' | Free Delivery' : '';
   const specialNotes = schedule.specialInstructions ? ` [Notes: ${schedule.specialInstructions}]` : '';
   const remarkPrefix =
@@ -13219,7 +13252,7 @@ async function buildRecurringJobPayload(params: {
       pickupCoords: { lat: pickupLat, lng: pickupLng },
       dropoffCoords: { lat: dropoffLat, lng: dropoffLng },
       distance: latestCustomerJob?.distance ?? 0,
-      fee: isCustFreeDelivery ? 0 : (latestCustomerJob?.fee ?? 0),
+      fee: isCustFreeDelivery ? 0 : (custFixedDeliveryFee !== null ? custFixedDeliveryFee : (latestCustomerJob?.fee ?? 0)),
       branchId: resolvedBranchId,
       brand: schedule.brand || customer?.brand || 'that_laundry_shop',
       type: 'full_service',

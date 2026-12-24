@@ -6,6 +6,8 @@ import {
   signStaffSessionToken,
   verifyStaffSessionToken,
   isTokenRevoked,
+  isTokenExpiredByDailyReset,
+  lookupAuthoritativeUser,
   invalidateServerAuthCache,
   assertServerActionAuthorized,
   resolveServerActionUser,
@@ -128,6 +130,7 @@ export async function loginUser(email: string, password?: string, rememberMe?: b
       branchId: user.branchId || null,
       area: user.area || null,
       rememberMe: isRememberMe,
+      requiresDailyRelogin,
     });
 
     try {
@@ -212,12 +215,14 @@ export async function changePasswordWithReauthAction(params: {
     invalidateServerAuthCache(dbUser.id);
 
     // Issue a fresh session token after revoking prior sessions
+    const requiresDailyRelogin = await resolveUserRequiresDailyRelogin(dbUser);
     const freshToken = signStaffSessionToken({
       id: dbUser.id,
       email: dbUser.email,
       role: dbUser.role,
       branchId: dbUser.branchId || null,
       area: dbUser.area || null,
+      requiresDailyRelogin,
     });
     try {
       const { cookies } = await import("next/headers");
@@ -227,7 +232,7 @@ export async function changePasswordWithReauthAction(params: {
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",
         path: "/",
-        maxAge: 60 * 60 * 18,
+        maxAge: requiresDailyRelogin ? getSecondsUntilNextBangkokMidnight() : 60 * 60 * 18,
       });
     } catch {}
 
@@ -262,15 +267,21 @@ export async function syncSessionCookieAction(
   try {
     const verified = verifyStaffSessionToken(token);
     if (verified?.id && !isTokenRevoked(token, verified)) {
-      const remainingSecs = Math.max(60, Math.floor((verified.exp - Date.now()) / 1000));
+      const dbUser = await lookupAuthoritativeUser(verified.id);
       const { cookies } = await import("next/headers");
       const cookieStore = await cookies();
+      if (!dbUser || !dbUser.isActive || isTokenExpiredByDailyReset(verified, dbUser)) {
+        cookieStore.delete("tls_session");
+        return { success: false };
+      }
+      const enforceDaily = Boolean(requiresDailyRelogin || dbUser.requiresDailyRelogin);
+      const remainingSecs = Math.max(60, Math.floor((verified.exp - Date.now()) / 1000));
       cookieStore.set("tls_session", token, {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",
         path: "/",
-        maxAge: requiresDailyRelogin
+        maxAge: enforceDaily
           ? getSecondsUntilNextBangkokMidnight()
           : rememberMe
           ? Math.max(remainingSecs, 60 * 60 * 24 * 30)

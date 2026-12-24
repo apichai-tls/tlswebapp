@@ -1,6 +1,7 @@
 import { format } from "date-fns";
 import type { ReceiptData, ShopInfo } from "@/components/thermal-receipt-dialog";
 import { ensureReceiptFontsLoaded } from "@/lib/receipt-font-loader";
+import { inlineLoadedStylesheetsIntoClone } from "@/lib/html2canvas-style-inline";
 import { getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatReceiptCustomerPhone } from "@/lib/utils";
 import { customerStore } from "@/lib/store";
 import { getClientAuthHeaders } from "@/lib/api";
@@ -236,6 +237,9 @@ async function generateThermalReceiptImageInternal(
       backgroundColor: "#ffffff",
       logging: false,
       imageTimeout: 5000,
+      onclone: (clonedDoc: Document) => {
+        inlineLoadedStylesheetsIntoClone(clonedDoc);
+      },
       ignoreElements: (el) => {
         const tag = el.tagName?.toUpperCase();
         if (tag === "HEAD" || tag === "STYLE" || tag === "LINK" || el.closest?.("head")) return false;

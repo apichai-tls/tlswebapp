@@ -202,7 +202,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       // - Otherwise, if "Remember Me" is enabled, keep the user signed in across days/reopened tabs for up to 30 days.
       // - Otherwise, expire on a new calendar day.
       if (mustReloginDaily) {
-        const isNewDay = savedBkkDate ? savedBkkDate !== todayBkk : lastLoginDate !== today;
+        const isNewDay = !savedBkkDate || savedBkkDate !== todayBkk;
         if (isNewDay) {
           forceLogoutWithReason('daily_reset').finally(() => setIsLoading(false));
           return;
@@ -274,14 +274,20 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         setUser(parsed);
         setWorkingBranchIdState(readStoredWorkingBranch(parsed.id));
         localStorage.setItem('lastActivityAt', String(Date.now()));
-        if (!savedBkkDate && lastLoginDate === today) {
+        if (!mustReloginDaily && !savedBkkDate && lastLoginDate === today) {
           localStorage.setItem(LAST_LOGIN_BANGKOK_DATE_KEY, todayBkk);
         }
         if (isRememberMe && !mustReloginDaily) {
           localStorage.setItem('lastLoginDate', today);
         }
         import('@/actions/auth').then(({ syncSessionCookieAction }) => {
-          syncSessionCookieAction(parsed!.sessionToken!, isRememberMe, mustReloginDaily).catch(() => {});
+          syncSessionCookieAction(parsed!.sessionToken!, isRememberMe, mustReloginDaily)
+            .then((res) => {
+              if (res && res.success === false && mustReloginDaily) {
+                forceLogoutWithReason('daily_reset');
+              }
+            })
+            .catch(() => {});
         }).catch(() => {});
         if (typeof document !== 'undefined') {
           document.cookie = 'tls_user_id=; path=/; max-age=0; SameSite=Lax';
@@ -346,11 +352,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     const checkDailyReset = () => {
       const todayBkk = getBangkokDateKey();
       const savedBkkDate = localStorage.getItem(LAST_LOGIN_BANGKOK_DATE_KEY);
-      const savedLastLoginDate = localStorage.getItem('lastLoginDate');
       const mustReloginDaily = doesUserRequireDailyRelogin(user, shopStore.getSnapshot());
-      const isDifferentDay = savedBkkDate
-        ? savedBkkDate !== todayBkk
-        : Boolean(savedLastLoginDate && savedLastLoginDate !== new Date().toDateString());
+      const isDifferentDay = !savedBkkDate || savedBkkDate !== todayBkk;
       if (mustReloginDaily && isDifferentDay) {
         forceLogoutWithReason('daily_reset');
         return true;

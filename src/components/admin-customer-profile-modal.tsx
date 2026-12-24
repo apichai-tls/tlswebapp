@@ -1152,6 +1152,12 @@ export function AdminCustomerProfileModal({
                       </span>
                     )}
 
+                    {(customer.isCorporate || customer.tier === "corporate") && !customer.isFreeDelivery && customer.corporateDeliveryFee != null && (
+                      <span className="bg-sky-100 text-sky-800 border border-sky-300 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider rounded-full flex items-center gap-1 shadow-2xs">
+                        🚚 Fix Delivery: ฿{Number(customer.corporateDeliveryFee).toLocaleString()}
+                      </span>
+                    )}
+
                     {customer.brand === "noname_laundry" && (
                       <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase rounded-md shadow-2xs">
                         Noname

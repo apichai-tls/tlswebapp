@@ -1,6 +1,7 @@
 import React from "react";
 import type { ReceiptData, ShopInfo } from "@/components/thermal-receipt-dialog";
 import { ensureReceiptFontsLoaded } from "@/lib/receipt-font-loader";
+import { inlineLoadedStylesheetsIntoClone } from "@/lib/html2canvas-style-inline";
 
 let a5RenderQueue: Promise<unknown> = Promise.resolve();
 const recentOrInFlightCaptures = new Map<string, number>();
@@ -120,6 +121,9 @@ async function generateA5ReceiptImageInternal(
       windowWidth: 559,
       windowHeight: 793,
       imageTimeout: 8000,
+      onclone: (clonedDoc: Document) => {
+        inlineLoadedStylesheetsIntoClone(clonedDoc);
+      },
       ignoreElements: (el) => {
         const tag = el.tagName?.toUpperCase();
         if (tag === "HEAD" || tag === "STYLE" || tag === "LINK" || el.closest?.("head")) return false;

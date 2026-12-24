@@ -300,6 +300,8 @@ export async function GET(request?: NextRequest) {
                   taxId: true,
                   companyName: true,
                   vatType: true,
+                  isFreeDelivery: true,
+                  corporateDeliveryFee: true,
                   corporateCommissionType: true,
                   corporatePickupCommission: true,
                   corporateDeliveryCommission: true,

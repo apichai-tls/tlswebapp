@@ -166,6 +166,8 @@ export function AdminCustomerDialog({
   const [priceListId, setPriceListId] = useState("regular");
   const [customerVatType, setCustomerVatType] = useState<"default" | "inclusive" | "exclusive" | "none">("default");
   const [customerFreeDelivery, setCustomerFreeDelivery] = useState(false);
+  const [corporateDeliveryFeeMode, setCorporateDeliveryFeeMode] = useState<"default" | "fixed" | "free">("default");
+  const [corporateDeliveryFee, setCorporateDeliveryFee] = useState<string>("");
   const [corporateCommissionType, setCorporateCommissionType] = useState<"default" | "fixed" | "custom_km" | "none">("default");
   const [corporatePickupCommission, setCorporatePickupCommission] = useState<number>(0);
   const [corporateDeliveryCommission, setCorporateDeliveryCommission] = useState<number>(0);
@@ -367,6 +369,10 @@ export function AdminCustomerDialog({
       isVIP: isVipBool,
       isCorporate: isCorpBool,
       isFreeDelivery: isCorpBool ? Boolean(cust.isFreeDelivery) : false,
+      corporateDeliveryFee:
+        isCorpBool && !cust.isFreeDelivery && cust.corporateDeliveryFee != null && !Number.isNaN(Number(cust.corporateDeliveryFee))
+          ? Number(cust.corporateDeliveryFee)
+          : null,
       corporateCommissionType: isCorpBool ? commType : "default",
       corporatePickupCommission: isCorpBool && commType === "fixed" ? Number(cust.corporatePickupCommission) || 0 : 0,
       corporateDeliveryCommission: isCorpBool && commType === "fixed" ? Number(cust.corporateDeliveryCommission) || 0 : 0,
@@ -451,7 +457,24 @@ export function AdminCustomerDialog({
     }
     if (shouldSet("priceListId")) setPriceListId(cust.priceListId || "regular");
     if (shouldSet("vatType")) setCustomerVatType((cust.vatType as any) || "default");
-    if (shouldSet("isFreeDelivery")) setCustomerFreeDelivery(Boolean(cust.isFreeDelivery));
+    if (shouldSet("isFreeDelivery") || shouldSet("corporateDeliveryFee")) {
+      const nextFree = Boolean(cust.isFreeDelivery);
+      const nextFixed =
+        !nextFree && cust.corporateDeliveryFee != null && !Number.isNaN(Number(cust.corporateDeliveryFee))
+          ? Number(cust.corporateDeliveryFee)
+          : null;
+      setCustomerFreeDelivery(nextFree);
+      if (nextFree) {
+        setCorporateDeliveryFeeMode("free");
+        setCorporateDeliveryFee("");
+      } else if (nextFixed !== null) {
+        setCorporateDeliveryFeeMode("fixed");
+        setCorporateDeliveryFee(String(nextFixed));
+      } else {
+        setCorporateDeliveryFeeMode("default");
+        setCorporateDeliveryFee("");
+      }
+    }
     if (shouldSet("corporateCommissionType")) setCorporateCommissionType((cust.corporateCommissionType as any) || "default");
     if (shouldSet("corporatePickupCommission")) setCorporatePickupCommission(cust.corporatePickupCommission || 0);
     if (shouldSet("corporateDeliveryCommission")) setCorporateDeliveryCommission(cust.corporateDeliveryCommission || 0);
@@ -553,6 +576,8 @@ export function AdminCustomerDialog({
       setPriceListId("regular");
       setCustomerVatType("default");
       setCustomerFreeDelivery(false);
+      setCorporateDeliveryFeeMode("default");
+      setCorporateDeliveryFee("");
       setCorporateCommissionType("default");
       setCorporatePickupCommission(0);
       setCorporateDeliveryCommission(0);
@@ -716,6 +741,12 @@ export function AdminCustomerDialog({
         return;
       }
 
+      if (isCorporateBool && corporateDeliveryFeeMode === "fixed" && corporateDeliveryFee.trim() === "") {
+        toast.error("กรุณาระบุยอดค่ารับ-ส่งแบบ Fix (บาท)");
+        setIsSaving(false);
+        return;
+      }
+
       const baseCust = originalCustomerRef.current || customer || null;
       const baseline = baseCust ? buildNormalizedSnapshot(baseCust) : null;
       const tierOrPriceListChanged =
@@ -791,7 +822,11 @@ export function AdminCustomerDialog({
         companyName: requiresTaxInvoice ? companyName.trim() || null : null,
         isVIP: isVIPBool,
         isCorporate: isCorporateBool,
-        isFreeDelivery: isCorporateBool ? customerFreeDelivery : false,
+        isFreeDelivery: isCorporateBool && corporateDeliveryFeeMode === "free",
+        corporateDeliveryFee:
+          isCorporateBool && corporateDeliveryFeeMode === "fixed"
+            ? Math.max(0, parseFloat(corporateDeliveryFee) || 0)
+            : null,
         corporateCommissionType: isCorporateBool ? corporateCommissionType : "default",
         corporatePickupCommission: isCorporateBool && corporateCommissionType === "fixed" ? Number(corporatePickupCommission) || 0 : 0,
         corporateDeliveryCommission: isCorporateBool && corporateCommissionType === "fixed" ? Number(corporateDeliveryCommission) || 0 : 0,
@@ -1345,30 +1380,73 @@ export function AdminCustomerDialog({
                       </div>
                     </div>
 
-                    {/* Free Delivery Auto-Check Setting for Corporate */}
-                    <div className="pt-2 border-t border-amber-200/60 col-span-1 sm:col-span-2">
-                      <label
-                        className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
-                          customerFreeDelivery
-                            ? "bg-emerald-50/90 border-emerald-300 text-emerald-950"
-                            : "bg-white border-amber-200/80 text-slate-700 hover:bg-amber-50/40"
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={customerFreeDelivery}
-                          onChange={(e) => setCustomerFreeDelivery(e.target.checked)}
-                          className="mt-0.5 h-4 w-4 rounded border-emerald-400 text-emerald-600 accent-emerald-600 cursor-pointer shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-xs font-extrabold flex items-center gap-1.5">
-                            <span>🚚 Free Delivery (ติ๊กฟรีค่าส่งอัตโนมัติเมื่อเปิดงาน)</span>
-                          </div>
-                          <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
-                            เมื่อเปิดงานใหม่หรือสร้างงานประจำให้ลูกค้านิติบุคคลรายนี้ ระบบจะติ๊ก Free Delivery และคิดค่าส่ง ฿0 ให้อัตโนมัติ (สามารถเอาออกเฉพาะบิลได้)
-                          </p>
+                    {/* Corporate Delivery Fee Setting */}
+                    <div className="pt-2 border-t border-amber-200/60 space-y-2 col-span-1 sm:col-span-2">
+                      <div className="flex items-center justify-between flex-wrap gap-1">
+                        <span className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                          <span>🚚 ค่ารับ-ส่งลูกค้าองค์กร (Corporate Delivery Fee Setting):</span>
+                        </span>
+                        <span className="text-[10px] font-semibold text-amber-800">
+                          คิดเฉพาะเมื่อมีการติ๊ก Pickup หรือ Delivery (Walk-in = ฿0)
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div className="col-span-1">
+                          <Label className="text-[10px] font-bold text-amber-900 uppercase block mb-1">รูปแบบค่ารับ-ส่ง</Label>
+                          <select
+                            value={corporateDeliveryFeeMode}
+                            onChange={(e) => {
+                              const nextMode = e.target.value as "default" | "fixed" | "free";
+                              setCorporateDeliveryFeeMode(nextMode);
+                              setCustomerFreeDelivery(nextMode === "free");
+                              if (nextMode !== "fixed") {
+                                setCorporateDeliveryFee("");
+                              }
+                            }}
+                            className="h-8.5 text-xs font-semibold bg-white border border-amber-300 rounded-xl px-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-2xs cursor-pointer w-full"
+                          >
+                            <option value="default">🌐 ตามระยะทางปกติ (Default Distance)</option>
+                            <option value="fixed">💰 ฟิกซ์ค่ารับ-ส่งคงที่ต่อออเดอร์ (Fixed Fee)</option>
+                            <option value="free">🚚 Free Delivery (ส่งฟรี ฿0 อัตโนมัติ)</option>
+                          </select>
                         </div>
-                      </label>
+
+                        {corporateDeliveryFeeMode === "fixed" && (
+                          <div className="col-span-1 sm:col-span-2">
+                            <Label className="text-[10px] font-bold text-amber-900 uppercase block mb-1">ค่ารับ-ส่งแบบ Fix ต่อออเดอร์ (฿)</Label>
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                              <div className="relative w-full sm:w-44 shrink-0">
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={corporateDeliveryFee}
+                                  onChange={(e) => setCorporateDeliveryFee(e.target.value)}
+                                  placeholder="เช่น 60 หรือ 80"
+                                  className="h-8.5 text-xs font-mono font-bold bg-white border-amber-300 rounded-xl pl-2.5 pr-6"
+                                />
+                                <span className="absolute right-2.5 top-2 text-[10px] text-amber-700 font-bold select-none">฿</span>
+                              </div>
+                              <span className="text-[11px] font-medium text-amber-900 leading-snug">
+                                คิดค่ารับ-ส่งนี้ทันทีเมื่อเปิดงานที่มี Pickup หรือ Delivery (Walk-in = ฿0)
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {corporateDeliveryFeeMode === "free" && (
+                          <div className="col-span-1 sm:col-span-2 flex items-center bg-emerald-50/90 border border-emerald-300 rounded-xl px-3 py-1.5 text-[11px] font-medium text-emerald-950">
+                            <span>🚚 เมื่อเปิดงานใหม่หรือสร้างงานประจำ ระบบจะติ๊ก Free Delivery และคิดค่าส่ง ฿0 ให้อัตโนมัติ (สามารถเอาออกเฉพาะบิลได้)</span>
+                          </div>
+                        )}
+
+                        {corporateDeliveryFeeMode === "default" && (
+                          <div className="col-span-1 sm:col-span-2 flex items-center bg-amber-100/60 border border-amber-200 rounded-xl px-3 py-1.5 text-[11px] font-medium text-amber-900">
+                            <span>🌐 คำนวณค่ารับ-ส่งตามระยะทางจริงตามสูตรปกติของระบบ</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>

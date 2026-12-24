@@ -1381,6 +1381,16 @@ function AdminPageContent() {
   const roundHalfUp = (val: number) => Math.ceil(val * 2) / 2;
   
   const calculateTotalFee = () => {
+    if (!isPickup && !isDelivery) return 0;
+    const isCorpFixedFee =
+      Boolean(selectedProfileCustomer?.isCorporate || selectedProfileCustomer?.tier === "corporate") &&
+      !selectedProfileCustomer?.isFreeDelivery &&
+      selectedProfileCustomer?.corporateDeliveryFee != null &&
+      !Number.isNaN(Number(selectedProfileCustomer.corporateDeliveryFee)) &&
+      Number(selectedProfileCustomer.corporateDeliveryFee) >= 0;
+    if (isCorpFixedFee) {
+      return Number(selectedProfileCustomer!.corporateDeliveryFee);
+    }
     let total = 0;
     const ratePerKm = selectedVIPLabel ? 4 : 10;
     if (isPickup) {
@@ -1389,7 +1399,7 @@ function AdminPageContent() {
     if (isDelivery) {
       total += roundHalfUp(deliveryDist) * ratePerKm;
     }
-    return Math.max(isPickup || isDelivery ? 30 : 0, total);
+    return Math.max(30, total);
   };
 
 
@@ -2372,14 +2382,30 @@ function AdminPageContent() {
     }
 
     if (!isRewashJob) {
-      if (selectedProfileCustomer?.isCorporate && selectedProfileCustomer?.isFreeDelivery) {
+      const isSelectedCorp = Boolean(
+        selectedProfileCustomer?.isCorporate || selectedProfileCustomer?.tier === "corporate"
+      );
+      if (isSelectedCorp && selectedProfileCustomer?.isFreeDelivery) {
         setIsFreeDelivery(true);
         toast.info(currentLanguage === "en" ? "Corporate contract: Free Delivery applied" : "ลูกค้าองค์กร: ติ๊ก Free Delivery ให้อัตโนมัติแล้ว");
       } else {
         setIsFreeDelivery(false);
+        if (
+          !editingJobId &&
+          isSelectedCorp &&
+          selectedProfileCustomer?.corporateDeliveryFee != null &&
+          !Number.isNaN(Number(selectedProfileCustomer.corporateDeliveryFee)) &&
+          Number(selectedProfileCustomer.corporateDeliveryFee) >= 0
+        ) {
+          toast.info(
+            currentLanguage === "en"
+              ? `Corporate contract: Fixed delivery fee ฿${Number(selectedProfileCustomer.corporateDeliveryFee).toLocaleString()} applied`
+              : `ลูกค้าองค์กร: ใช้ค่ารับ-ส่งแบบ Fix ฿${Number(selectedProfileCustomer.corporateDeliveryFee).toLocaleString()} อัตโนมัติ`
+          );
+        }
       }
     }
-  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, selectedProfileCustomer?.isCorporate, selectedProfileCustomer?.isFreeDelivery, editingJobId, isRewashJob, currentLanguage]);
+  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, selectedProfileCustomer?.isCorporate, selectedProfileCustomer?.tier, selectedProfileCustomer?.isFreeDelivery, selectedProfileCustomer?.corporateDeliveryFee, editingJobId, isRewashJob, currentLanguage]);
 
   const [showAllStoreServicesInDialog, setShowAllStoreServicesInDialog] = useState(false);
 
@@ -2985,17 +3011,30 @@ function AdminPageContent() {
     setIsDeliveryDirty(Boolean(payload.isDeliveryDirty));
     const effectiveVip = Boolean(payload.isVip || c?.isVIP);
     setSelectedVIPLabel(effectiveVip ? "VIP" : "");
-    setIsFreeDelivery(Boolean(c?.isCorporate && c?.isFreeDelivery));
+    const isCorpCust = Boolean(c?.isCorporate || c?.tier === "corporate");
+    const hasCorpDeliveryRule =
+      isCorpCust &&
+      (Boolean(c?.isFreeDelivery) ||
+        (c?.corporateDeliveryFee != null &&
+          !Number.isNaN(Number(c.corporateDeliveryFee)) &&
+          Number(c.corporateDeliveryFee) >= 0));
+    setIsFreeDelivery(Boolean(isCorpCust && c?.isFreeDelivery));
 
     const hasAppliedLockedFee =
       !droppedPickupFromCalc &&
+      !hasCorpDeliveryRule &&
       payload.lockedFee > 0 &&
       Boolean(payload.pickupLoc || payload.deliveryLoc);
 
     if (hasAppliedLockedFee) {
       setEditingFeeLock(payload.lockedFee);
-    } else if (fallbackCustCoords && fallbackCustAddr) {
-      updateClosestStoreAsync(fallbackCustCoords, fallbackCustAddr);
+    } else {
+      if (hasCorpDeliveryRule) {
+        setEditingFeeLock(null);
+      }
+      if (fallbackCustCoords && fallbackCustAddr) {
+        updateClosestStoreAsync(fallbackCustCoords, fallbackCustAddr);
+      }
     }
 
     setDialogOpen(true);

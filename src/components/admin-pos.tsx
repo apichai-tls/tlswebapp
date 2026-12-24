@@ -1332,6 +1332,16 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
     addressStr: string = deliveryAddress
   ): Promise<number | null> => {
     if (type !== "both" && type !== "delivery_only") return null;
+    if (customer && (customer.isCorporate || customer.tier === "corporate")) {
+      if (customer.isFreeDelivery) return 0;
+      if (
+        customer.corporateDeliveryFee != null &&
+        !Number.isNaN(Number(customer.corporateDeliveryFee)) &&
+        Number(customer.corporateDeliveryFee) >= 0
+      ) {
+        return Number(customer.corporateDeliveryFee);
+      }
+    }
     const shopCoords = activeShop?.coords || ((activeShop as any)?.lat ? { lat: (activeShop as any).lat, lng: (activeShop as any).lng } : { lat: 13.7417, lng: 100.5526 });
     
     // 1. Resolve Target Coordinates & Distance
@@ -1406,7 +1416,7 @@ export function AdminPOS({ preselectedCustomer, preselectedCategory, onClearPres
     if (type !== "both" && type !== "delivery_only") return 0;
     const fee = await calculateAutoDeliveryFee(type, customer, addressStr);
     const resolvedPrice = fee !== null ? fee : (parseFloat(localDeliveryPrice) || 0);
-    if (fee !== null && fee > 0) {
+    if (fee !== null && fee >= 0) {
       setLocalDeliveryPrice(String(fee));
     }
     setCart(prev => {

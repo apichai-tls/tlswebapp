@@ -4,7 +4,11 @@ import path from 'path';
 import { AsyncLocalStorage } from 'async_hooks';
 import { prisma } from '@/lib/prisma';
 import { dbCache } from '@/lib/db-cache';
-import { doesUserRequireDailyRelogin } from '@/lib/daily-branch-session';
+import {
+  doesUserRequireDailyRelogin,
+  getBangkokDateKey,
+  getSecondsUntilNextBangkokMidnight,
+} from '@/lib/daily-branch-session';
 
 export interface ServerAuthUser {
   id: string;
@@ -18,6 +22,7 @@ export interface ServerAuthUser {
   permissions: string[];
   isActive: boolean;
   allowedBranchIds: string[] | 'ALL';
+  requiresDailyRelogin?: boolean;
 }
 
 // ─── Cryptographic Session Secret Management ───────────────────────────────
@@ -376,6 +381,14 @@ export function resolveAllowedBranchIds(
   return Array.from(ids);
 }
 
+export function isTokenExpiredByDailyReset(
+  verified: { iat: number },
+  user: { requiresDailyRelogin?: boolean }
+): boolean {
+  if (!user.requiresDailyRelogin) return false;
+  return getBangkokDateKey(new Date(verified.iat)) !== getBangkokDateKey();
+}
+
 export function signStaffSessionToken(payload: {
   id: string;
   email?: string;
@@ -383,10 +396,14 @@ export function signStaffSessionToken(payload: {
   branchId?: string | null;
   area?: string | null;
   rememberMe?: boolean;
+  requiresDailyRelogin?: boolean;
 }): string {
   const now = Date.now();
   const secret = getSessionSecret();
-  const ttlMs = payload.rememberMe ? REMEMBER_ME_SESSION_TTL_MS : SESSION_TTL_MS;
+  const baseTtlMs = payload.rememberMe ? REMEMBER_ME_SESSION_TTL_MS : SESSION_TTL_MS;
+  const ttlMs = payload.requiresDailyRelogin
+    ? Math.min(baseTtlMs, getSecondsUntilNextBangkokMidnight(new Date(now)) * 1000)
+    : baseTtlMs;
   const data = Buffer.from(
     JSON.stringify({
       id: payload.id,
@@ -513,6 +530,7 @@ export async function lookupAuthoritativeUser(userId: string): Promise<ServerAut
       permissions,
       isActive: adminUser.isActive !== false,
       allowedBranchIds,
+      requiresDailyRelogin: doesUserRequireDailyRelogin(adminUser, branches),
     };
     userAuthCache.set(userId, { user: resolved, cachedAt: now });
     return resolved;
@@ -534,6 +552,7 @@ export async function lookupAuthoritativeUser(userId: string): Promise<ServerAut
       permissions: [],
       isActive: rider.isActive !== false,
       allowedBranchIds: rider.branchId ? [rider.branchId] : 'ALL',
+      requiresDailyRelogin: false,
     };
     userAuthCache.set(userId, { user: resolved, cachedAt: now });
     return resolved;
@@ -570,7 +589,7 @@ export async function resolveRequestUser(request?: Request | null): Promise<{
     const verified = verifyStaffSessionToken(sessionToken);
     if (verified?.id && !isTokenRevoked(sessionToken, verified)) {
       const dbUser = await lookupAuthoritativeUser(verified.id);
-      if (dbUser) {
+      if (dbUser && !isTokenExpiredByDailyReset(verified, dbUser)) {
         return { user: dbUser, explicitCredentialsProvided: true };
       }
     }
@@ -672,6 +691,9 @@ export async function resolveServerActionUser(): Promise<{
     const verified = verifyStaffSessionToken(token);
     if (verified?.id && !isTokenRevoked(token, verified)) {
       const dbUser = await lookupAuthoritativeUser(verified.id);
+      if (dbUser && isTokenExpiredByDailyReset(verified, dbUser)) {
+        return { user: null, explicitCredentialsProvided: true };
+      }
       return { user: dbUser, explicitCredentialsProvided: true };
     }
     return { user: null, explicitCredentialsProvided: true };
@@ -696,7 +718,10 @@ export async function resolveServerActionUser(): Promise<{
       const verified = verifyStaffSessionToken(sessionToken);
       if (verified?.id && !isTokenRevoked(sessionToken, verified)) {
         const dbUser = await lookupAuthoritativeUser(verified.id);
-        return { user: dbUser, explicitCredentialsProvided: true };
+        if (dbUser && !isTokenExpiredByDailyReset(verified, dbUser)) {
+          return { user: dbUser, explicitCredentialsProvided: true };
+        }
+        return { user: null, explicitCredentialsProvided: true };
       }
       if (allowExplicitDevBypass) {
         const devUser = await prisma.adminUser.findFirst({

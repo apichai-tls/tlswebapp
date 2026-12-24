@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { type Job, customerStore, shopStore, serviceStore, type ServiceItem } from "@/lib/store";
 import { printImageUrl } from "@/components/ui/multi-image-uploader";
+import { inlineLoadedStylesheetsIntoClone } from "@/lib/html2canvas-style-inline";
 import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, formatJobDisplayId, generateReceiptNumber, getTransportFeeBreakdown, safeCeil, roundGrandTotal, findMatchingCustomer, formatBaht, formatReceiptCustomerPhone, isExpressIncludedInItemPrice, computeExpressEligibleSubtotal, resolveFirstProformaIssuedAt } from "@/lib/utils";
 
 export interface ReceiptItem {
@@ -542,7 +543,8 @@ export function ThermalReceiptDialog({
                 if (captureEl.contains(el) || el.contains(captureEl)) return false;
                 return true;
               },
-              onclone: (_clonedDoc: Document, clonedEl: HTMLElement) => {
+              onclone: (clonedDoc: Document, clonedEl: HTMLElement) => {
+                inlineLoadedStylesheetsIntoClone(clonedDoc);
                 const all = clonedEl.querySelectorAll("*");
                 all.forEach((el) => {
                   const s = (el as HTMLElement).style;

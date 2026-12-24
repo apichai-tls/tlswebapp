@@ -1736,6 +1736,13 @@ export const api = {
               ? { lat: savedCustomer.defaultLat, lng: savedCustomer.defaultLng }
               : updates.defaultCoords ?? c.defaultCoords,
           tier: (savedCustomer.tier as any) || updates.tier || c.tier,
+          isFreeDelivery: (savedCustomer as any).isFreeDelivery ?? updates.isFreeDelivery ?? c.isFreeDelivery,
+          corporateDeliveryFee:
+            (savedCustomer as any).corporateDeliveryFee !== undefined
+              ? (savedCustomer as any).corporateDeliveryFee
+              : updates.corporateDeliveryFee !== undefined
+                ? updates.corporateDeliveryFee
+                : c.corporateDeliveryFee,
           corporateCommissionType: (savedCustomer as any).corporateCommissionType ?? updates.corporateCommissionType ?? c.corporateCommissionType,
           corporatePickupCommission: (savedCustomer as any).corporatePickupCommission ?? updates.corporatePickupCommission ?? c.corporatePickupCommission,
           corporateDeliveryCommission: (savedCustomer as any).corporateDeliveryCommission ?? updates.corporateDeliveryCommission ?? c.corporateDeliveryCommission,

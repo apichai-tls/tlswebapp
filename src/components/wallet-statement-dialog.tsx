@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { type Customer } from "@/lib/store";
 import { formatBaht } from "@/lib/utils";
+import { inlineLoadedStylesheetsIntoClone } from "@/lib/html2canvas-style-inline";
 import { toast } from "sonner";
 
 interface ShopInfo {
@@ -359,6 +360,9 @@ export function WalletStatementDialog({
         useCORS: true,
         backgroundColor: "#ffffff",
         logging: false,
+        onclone: (clonedDoc: Document) => {
+          inlineLoadedStylesheetsIntoClone(clonedDoc);
+        },
         ignoreElements: (el) => {
           if (el.tagName === "HEAD" || el.tagName === "STYLE" || el.tagName === "LINK" || el.closest?.("head")) return false;
           if (targetEl.contains(el) || el.contains(targetEl)) return false;

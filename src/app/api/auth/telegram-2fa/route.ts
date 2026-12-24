@@ -102,6 +102,7 @@ export async function POST(req: NextRequest) {
         branchId: user.branchId || null,
         area: user.area || null,
         rememberMe: isRememberMe,
+        requiresDailyRelogin,
       });
       invalidateServerAuthCache(user.id);
 
