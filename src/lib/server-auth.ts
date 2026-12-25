@@ -751,6 +751,20 @@ export async function resolveServerActionUser(): Promise<{
   return { user: null, explicitCredentialsProvided: false };
 }
 
+export const SIMULATION_READONLY_ERROR_MESSAGE =
+  'โหมดจำลองมุมมอง (View Only) — ไม่สามารถแก้ไขหรือบันทึกข้อมูลได้ กรุณากดออกจากโหมดจำลองก่อน';
+
+/**
+ * Checks whether an incoming HTTP API request originates from a read-only
+ * Admin User Simulation session (per-tab header or legacy cookie).
+ */
+export function isSimulationReadOnlyRequest(request: Request | null | undefined): boolean {
+  if (!request) return false;
+  if (request.headers.get('x-tls-sim-readonly') === '1') return true;
+  const cookies = parseCookies(request.headers.get('cookie'));
+  return cookies['tls_sim_readonly'] === '1';
+}
+
 /**
  * Enforces server-side authorization for Server Actions.
  * Throws an Error if unauthenticated, deactivated, or missing required permissions.
@@ -795,6 +809,24 @@ export async function assertServerActionAuthorized(options?: {
 
   if (options?.requireWrite && role === 'spectator') {
     throw new Error('Forbidden: Spectator role has read-only access and cannot modify data');
+  }
+
+  if (options?.requireWrite && !serverActionAuthContext.getStore()?.internalSystemUser) {
+    try {
+      const { cookies, headers } = await import('next/headers');
+      const headerStore = await headers();
+      const cookieStore = await cookies();
+      if (
+        headerStore.get('x-tls-sim-readonly') === '1' ||
+        cookieStore.get('tls_sim_readonly')?.value === '1'
+      ) {
+        throw new Error(SIMULATION_READONLY_ERROR_MESSAGE);
+      }
+    } catch (simErr: any) {
+      if (simErr?.message?.includes('View Only')) {
+        throw simErr;
+      }
+    }
   }
 
   if (options?.requireAdmin) {

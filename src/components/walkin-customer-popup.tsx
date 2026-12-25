@@ -27,7 +27,6 @@ import {
   Database,
   Globe,
   Mail,
-  Crown,
 } from "lucide-react";
 import { toast } from "sonner";
 import { COUNTRY_CODES } from "@/lib/country-codes";
@@ -726,14 +725,6 @@ export function WalkinCustomerPopup({
     const def = priceLists.find((pl) => pl.isDefault);
     return def ? def.id : "regular";
   }, [priceLists]);
-  const memberPriceListId = useMemo(() => {
-    const mem = priceLists.find(
-      (pl) =>
-        !pl.isCorporate &&
-        (pl.id === "PL-MP56NWKW" || (pl.name || "").toLowerCase().includes("member"))
-    );
-    return mem ? mem.id : "PL-MP56NWKW";
-  }, [priceLists]);
   const localPois = useMemo(
     () =>
       pois.map((p) => ({
@@ -761,7 +752,6 @@ export function WalkinCustomerPopup({
   const [addressSearchOpen, setAddressSearchOpen] = useState(false);
   const [roomNo, setRoomNo] = useState("");
   const [email, setEmail] = useState("");
-  const [isMember, setIsMember] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -772,16 +762,7 @@ export function WalkinCustomerPopup({
   const addressBtnRef = useRef<HTMLButtonElement>(null);
   const roomNoRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
-  const memberCheckboxRef = useRef<HTMLInputElement>(null);
   const submitBtnRef = useRef<HTMLButtonElement>(null);
-
-  const isLockedVip = Boolean(
-    foundCustomer && (foundCustomer.isVIP || foundCustomer.tier === "vip")
-  );
-  const isLockedCorp = Boolean(
-    foundCustomer && (foundCustomer.isCorporate || foundCustomer.tier === "corporate")
-  );
-  const isMembershipLocked = isLockedVip || isLockedCorp;
 
   const focusDetailField = (index: number) => {
     const ordered: Array<HTMLElement | null> = [
@@ -790,7 +771,6 @@ export function WalkinCustomerPopup({
       addressBtnRef.current,
       roomNoRef.current,
       emailRef.current,
-      memberCheckboxRef.current,
       submitBtnRef.current,
     ];
     const clamped = Math.max(0, Math.min(ordered.length - 1, index));
@@ -829,7 +809,6 @@ export function WalkinCustomerPopup({
       setAddressSearchOpen(false);
       setRoomNo((initialRoomNo || "").trim());
       setEmail("");
-      setIsMember(false);
       setErrorMsg(null);
       setIsSubmitting(false);
     }
@@ -855,7 +834,6 @@ export function WalkinCustomerPopup({
       setHotelCoords(null);
       setRoomNo((initialRoomNo || "").trim());
       setEmail("");
-      setIsMember(false);
       setStep("details");
       return;
     }
@@ -890,14 +868,6 @@ export function WalkinCustomerPopup({
         }
         setRoomNo(cleanDisplayRoom(cust) || (initialRoomNo || "").trim());
         setEmail(String(cust.email || "").trim());
-        setIsMember(
-          Boolean(
-            cust.isMember ||
-              cust.tier === "member" ||
-              cust.isVIP ||
-              cust.tier === "vip"
-          )
-        );
       } else {
         setFoundCustomer(null);
         setFullName("");
@@ -907,7 +877,6 @@ export function WalkinCustomerPopup({
         setHotelCoords(null);
         setRoomNo((initialRoomNo || "").trim());
         setEmail("");
-        setIsMember(false);
       }
       setStep("details");
     } catch (err: any) {
@@ -999,33 +968,6 @@ export function WalkinCustomerPopup({
         if (trimmedEmail !== origEmail) {
           updates.email = trimmedEmail || null;
         }
-        const origIsMember = Boolean(
-          foundCustomer.isMember ||
-            foundCustomer.tier === "member" ||
-            foundCustomer.isVIP ||
-            foundCustomer.tier === "vip"
-        );
-        if (!isMembershipLocked && isMember !== origIsMember) {
-          updates.isMember = isMember;
-          if (isMember) {
-            updates.tier = "member";
-            if (
-              !foundCustomer.priceListId ||
-              foundCustomer.priceListId === "regular" ||
-              foundCustomer.priceListId === defaultPriceListId
-            ) {
-              updates.priceListId = memberPriceListId;
-            }
-          } else {
-            updates.tier = "standard";
-            if (
-              foundCustomer.priceListId === memberPriceListId ||
-              foundCustomer.priceListId === "PL-MP56NWKW"
-            ) {
-              updates.priceListId = defaultPriceListId;
-            }
-          }
-        }
 
         let resultCustomer: Customer = foundCustomer;
         if (Object.keys(updates).length > 0) {
@@ -1068,9 +1010,9 @@ export function WalkinCustomerPopup({
           isWhatsapp: true,
           whatsappId: nextPhone,
           isNew: true,
-          isMember,
-          tier: isMember ? "member" : "standard",
-          priceListId: isMember ? memberPriceListId : defaultPriceListId,
+          isMember: false,
+          tier: "standard",
+          priceListId: defaultPriceListId,
           isVIP: false,
           isCorporate: false,
           creditBalance: 0,
@@ -1299,7 +1241,7 @@ export function WalkinCustomerPopup({
             </form>
           ) : (
             <form onSubmit={handleSubmitDetails} noValidate autoComplete="off" className="space-y-4 sm:space-y-5">
-              {/* 3 balanced kiosk rows: Name/Phone, Hotel/Room, Email/Member */}
+              {/* 3 balanced kiosk rows: Name/Phone, Hotel/Room, Email */}
               <div className="space-y-4 sm:space-y-5">
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                   <div className="space-y-2">
@@ -1462,92 +1404,35 @@ export function WalkinCustomerPopup({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                  <div className="lg:col-span-8 space-y-2">
-                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
-                      <Mail size={24} className="text-indigo-600" />
-                      <span>
-                        Email <span className="text-rose-500">*</span>
-                      </span>
-                    </label>
-                    <Input
-                      ref={emailRef}
-                      type="email"
-                      inputMode="email"
-                      autoComplete="off"
-                      value={email}
-                      onChange={(e) => {
-                        setEmail(e.target.value);
-                        if (errorMsg) setErrorMsg(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === "ArrowDown") {
-                          e.preventDefault();
-                          focusDetailField(isMembershipLocked ? 6 : 5);
-                        } else if (e.key === "ArrowUp") {
-                          e.preventDefault();
-                          focusDetailField(3);
-                        }
-                      }}
-                      placeholder="e.g. john@example.com"
-                      className="h-[92px] sm:h-[108px] lg:h-[120px] px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black bg-white"
-                    />
-                  </div>
-
-                  <div className="lg:col-span-4 space-y-2">
-                    <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
-                      <Crown size={24} className={isMember || isLockedVip ? "text-amber-500" : "text-slate-400"} />
-                      <span>Membership</span>
-                    </label>
-                    <label
-                      className={`h-[92px] sm:h-[108px] lg:h-[120px] w-full px-5 sm:px-6 rounded-3xl border-2 flex items-center gap-4 transition-all select-none ${
-                        isMembershipLocked
-                          ? isLockedVip
-                            ? "border-amber-400 bg-amber-50/90 text-amber-950 cursor-not-allowed opacity-90"
-                            : "border-indigo-300 bg-indigo-50/80 text-indigo-950 cursor-not-allowed opacity-90"
-                          : `cursor-pointer focus-within:ring-4 focus-within:ring-indigo-500/30 focus-within:border-indigo-500 ${
-                              isMember
-                                ? "border-amber-500 bg-amber-50/90 text-amber-950 shadow-sm shadow-amber-500/15"
-                                : "border-slate-200 bg-slate-50/70 hover:border-indigo-300 hover:bg-indigo-50/30 text-slate-700"
-                            }`
-                      }`}
-                    >
-                      <input
-                        ref={memberCheckboxRef}
-                        type="checkbox"
-                        checked={isLockedVip ? true : isMember}
-                        disabled={isMembershipLocked}
-                        onChange={(e) => {
-                          if (isMembershipLocked) return;
-                          setIsMember(e.target.checked);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === "ArrowDown") {
-                            e.preventDefault();
-                            focusDetailField(6);
-                          } else if (e.key === "ArrowUp") {
-                            e.preventDefault();
-                            focusDetailField(4);
-                          }
-                        }}
-                        className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl border-2 border-amber-400 text-amber-500 accent-amber-500 cursor-pointer disabled:cursor-not-allowed shrink-0 focus:outline-none"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-2xl sm:text-3xl font-black flex items-center gap-2 leading-tight">
-                          <Crown
-                            size={24}
-                            className={`shrink-0 ${isMember || isLockedVip ? "text-amber-500" : isLockedCorp ? "text-indigo-500" : "text-slate-400"}`}
-                          />
-                          <span>
-                            {isLockedVip ? "VIP Member" : isLockedCorp ? "Corporate B2B" : "Member"}
-                          </span>
-                        </div>
-                        <p className={`text-sm sm:text-base font-bold truncate mt-0.5 ${isLockedVip || isMember ? "text-amber-800" : isLockedCorp ? "text-indigo-700" : "text-slate-500"}`}>
-                          {isMembershipLocked ? "Managed in CRM / สถานะคงเดิม" : "Member Pricing / สมาชิก"}
-                        </p>
-                      </div>
-                    </label>
-                  </div>
+                <div className="space-y-2">
+                  <label className="text-xl sm:text-2xl font-black text-slate-800 flex items-center gap-2">
+                    <Mail size={24} className="text-indigo-600" />
+                    <span>
+                      Email <span className="text-rose-500">*</span>
+                    </span>
+                  </label>
+                  <Input
+                    ref={emailRef}
+                    type="email"
+                    inputMode="email"
+                    autoComplete="off"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === "ArrowDown") {
+                        e.preventDefault();
+                        focusDetailField(5);
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        focusDetailField(3);
+                      }
+                    }}
+                    placeholder="e.g. john@example.com"
+                    className="h-[92px] sm:h-[108px] lg:h-[120px] px-5 sm:px-6 rounded-3xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 text-3xl sm:text-4xl lg:text-5xl font-black bg-white"
+                  />
                 </div>
               </div>
 
@@ -1565,7 +1450,7 @@ export function WalkinCustomerPopup({
                 onKeyDown={(e) => {
                   if (e.key === "ArrowUp") {
                     e.preventDefault();
-                    focusDetailField(isMembershipLocked ? 4 : 5);
+                    focusDetailField(4);
                   }
                 }}
                 className={`h-[84px] sm:h-[96px] w-full rounded-3xl text-white text-2xl sm:text-3xl lg:text-4xl font-black shadow-lg cursor-pointer focus-visible:ring-4 focus-visible:ring-indigo-500/40 ${
@@ -1587,7 +1472,7 @@ export function WalkinCustomerPopup({
               </Button>
 
               <p className="text-center text-xs sm:text-sm font-bold text-slate-400 tracking-wide">
-                Tab / Enter / ↓: Next Field &nbsp;•&nbsp; Shift+Tab / ↑: Previous &nbsp;•&nbsp; Space: Open / Toggle Member
+                Tab / Enter / ↓: Next Field &nbsp;•&nbsp; Shift+Tab / ↑: Previous &nbsp;•&nbsp; Space: Open Address Search
               </p>
             </form>
           )}

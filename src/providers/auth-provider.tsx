@@ -3,6 +3,7 @@
 import React, { createContext, useState, useContext, useEffect, useRef, useCallback, ReactNode } from 'react';
 import { loginUser } from '@/actions/auth';
 import { settingsStore, shopStore } from '@/lib/store';
+import { clearLegacySimulationCookie, setUserSimulationActive } from '@/lib/simulation-guard';
 import {
   WORKING_BRANCH_STORAGE_KEY,
   LAST_LOGIN_BANGKOK_DATE_KEY,
@@ -47,6 +48,12 @@ export type LoginResult =
 
 interface AuthContextType {
   user: User | null;
+  realUser: User | null;
+  simulatedUser: User | null;
+  isSimulating: boolean;
+  startSimulation: (targetUser: User, branchId?: string | null) => void;
+  stopSimulation: () => void;
+  setSimulatedWorkingBranchId: (branchId: string | null) => void;
   workingBranchId: string | null;
   setWorkingBranchId: (branchId: string) => void;
   clearWorkingBranch: () => void;
@@ -58,6 +65,12 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType>({
   user: null,
+  realUser: null,
+  simulatedUser: null,
+  isSimulating: false,
+  startSimulation: () => {},
+  stopSimulation: () => {},
+  setSimulatedWorkingBranchId: () => {},
   workingBranchId: null,
   setWorkingBranchId: () => {},
   clearWorkingBranch: () => {},
@@ -75,16 +88,50 @@ const DEFAULT_TIMEOUT_MINUTES = 20;
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
+  const [simulatedUser, setSimulatedUser] = useState<User | null>(null);
+  const [simulatedWorkingBranchId, setSimulatedWorkingBranchIdState] = useState<string | null>(null);
   const [workingBranchId, setWorkingBranchIdState] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const isLoggingOutRef = useRef(false);
   const userIdRef = useRef<string | null>(null);
+  const isSimulatingRef = useRef(false);
 
   useEffect(() => {
     userIdRef.current = user?.id || null;
   }, [user?.id]);
 
+  useEffect(() => {
+    isSimulatingRef.current = Boolean(simulatedUser);
+  }, [simulatedUser]);
+
+  // Clear any legacy browser-wide simulation cookie once on mount (per-tab guard uses header)
+  useEffect(() => {
+    clearLegacySimulationCookie();
+  }, []);
+
+  const startSimulation = useCallback((targetUser: User, branchId?: string | null) => {
+    const realRole = String(user?.role || '').toLowerCase();
+    if (realRole !== 'admin' && realRole !== 'superadmin') return;
+    setUserSimulationActive(true);
+    setSimulatedUser(targetUser);
+    setSimulatedWorkingBranchIdState(branchId ?? targetUser.branchId ?? null);
+  }, [user?.role]);
+
+  const stopSimulation = useCallback(() => {
+    setUserSimulationActive(false);
+    setSimulatedUser(null);
+    setSimulatedWorkingBranchIdState(null);
+  }, []);
+
+  const setSimulatedWorkingBranchId = useCallback((branchId: string | null) => {
+    setSimulatedWorkingBranchIdState(branchId);
+  }, []);
+
   const setWorkingBranchId = useCallback((branchId: string) => {
+    if (isSimulatingRef.current) {
+      setSimulatedWorkingBranchIdState(branchId || null);
+      return;
+    }
     const uid = userIdRef.current;
     if (uid && branchId) {
       writeStoredWorkingBranch(uid, branchId);
@@ -141,6 +188,9 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         if (parsed?.id) currentUserId = String(parsed.id);
       }
     } catch {}
+    setUserSimulationActive(false);
+    setSimulatedUser(null);
+    setSimulatedWorkingBranchIdState(null);
     setUser(null);
     setWorkingBranchIdState(null);
     clearAuthStorage();
@@ -492,6 +542,9 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     } catch {}
 
     isLoggingOutRef.current = false;
+    setUserSimulationActive(false);
+    setSimulatedUser(null);
+    setSimulatedWorkingBranchIdState(null);
     clearStoredWorkingBranch();
     setWorkingBranchIdState(null);
     setUser(userData);
@@ -570,8 +623,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   return (
     <AuthContext.Provider
       value={{
-        user,
-        workingBranchId,
+        user: simulatedUser ?? user,
+        realUser: user,
+        simulatedUser,
+        isSimulating: Boolean(simulatedUser),
+        startSimulation,
+        stopSimulation,
+        setSimulatedWorkingBranchId,
+        workingBranchId: simulatedUser ? simulatedWorkingBranchId : workingBranchId,
         setWorkingBranchId,
         clearWorkingBranch,
         login,

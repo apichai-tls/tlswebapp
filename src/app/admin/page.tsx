@@ -208,6 +208,7 @@ import { toast } from "sonner";
 import { useAuth } from "@/providers/auth-provider";
 import { getUserAssignedBranchIds, getCleanBranchName } from "@/components/branch-filter-dropdown";
 import { DailyBranchPickerModal } from "@/components/daily-branch-picker-modal";
+import { UserSimulatorButton, UserSimulationBanner } from "@/components/admin-user-simulator";
 import { ServiceItemVisual } from "@/components/service-item-visual";
 import {
   LaundryChecklistDialog,
@@ -292,7 +293,7 @@ export default function AdminPage() {
 }
 
 function AdminPageContent() {
-  const { user, logout, workingBranchId, setWorkingBranchId } = useAuth();
+  const { user, logout, workingBranchId, setWorkingBranchId, isSimulating, simulatedUser } = useAuth();
   const jobs = useJobs();
   const riders = useRiders();
   const customers = useCustomers();
@@ -710,7 +711,7 @@ function AdminPageContent() {
       : null;
   }, [workingBranchId, assignedBranchesForUser]);
 
-  const needsDailyBranchSelection = isMultiBranchNonAdmin && !validWorkingBranchId;
+  const needsDailyBranchSelection = !isSimulating && isMultiBranchNonAdmin && !validWorkingBranchId;
 
   const effectiveDefaultBranchId = useMemo(() => {
     if (validWorkingBranchId) return validWorkingBranchId;
@@ -1339,7 +1340,11 @@ function AdminPageContent() {
   useEffect(() => {
     if (!user?.id) return;
     let cancelled = false;
-    fetch("/api/remote-desk/access", { cache: "no-store" })
+    const accessUrl =
+      isSimulating && simulatedUser?.id
+        ? `/api/remote-desk/access?targetUserId=${encodeURIComponent(simulatedUser.id)}`
+        : "/api/remote-desk/access";
+    fetch(accessUrl, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data && typeof data.allowed === "boolean") {
@@ -1350,7 +1355,7 @@ function AdminPageContent() {
     return () => {
       cancelled = true;
     };
-  }, [user?.id, activeTab]);
+  }, [user?.id, activeTab, isSimulating, simulatedUser?.id]);
 
   const hasAccess = (key: string) => {
     if (key === 'remote-desk') {
@@ -1360,12 +1365,38 @@ function AdminPageContent() {
     if (user?.role === 'rider') {
       return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
     }
-    if (user?.role === 'admin') return true;
+    if (user?.role === 'admin' || (user?.role as string) === 'superadmin') return true;
     if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'supplies' || key === 'inbox') return true;
     if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
     return user?.permissions?.includes(key) ?? false;
   };
+
+  useEffect(() => {
+    if (!simulatedUser?.id) return;
+    if (!hasAccess(activeTab)) {
+      const candidates = [
+        "jobs",
+        "dashboard",
+        "pos",
+        "dispatch",
+        "customers",
+        "reports",
+        "petty-cash",
+        "tasks",
+        "inbox",
+        "calculator",
+        "item-check",
+        "settings",
+      ] as const;
+      const fallback = candidates.find((tab) => hasAccess(tab)) || "dashboard";
+      setActiveTab(fallback);
+      if (typeof window !== "undefined") {
+        window.location.hash = fallback;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [simulatedUser?.id]);
 
   const parseTime = (timeStr: string) => {
     if (timeStr.includes("T")) {
@@ -8225,6 +8256,8 @@ function AdminPageContent() {
               </button>
             </div>
           )}
+          {/* Read-Only User Simulation Banner (Admin View As) */}
+          <UserSimulationBanner shopLocations={shopLocations} />
           {/* Top bar */}
           <header className={`sticky top-0 z-20 flex h-16 items-center justify-between border-b border-slate-200/80 bg-white/85 backdrop-blur-md px-4 sm:px-6 lg:px-8 shrink-0 ${activeTab === 'pos' ? 'lg:hidden' : ''}`}>
             <div className="flex items-center gap-3 lg:hidden">
@@ -8414,6 +8447,7 @@ function AdminPageContent() {
                   </span>
                 </Button>
               )}
+              <UserSimulatorButton shopLocations={shopLocations} />
               <NotificationBell
                 onSelectTask={(taskId) => {
                   handleTabChange("tasks");
@@ -14447,6 +14481,7 @@ function AdminPageContent() {
               onTopUp={stableHandleTopUp}
               onSplitDelivery={stableHandleOpenSplitDelivery}
               savingJobIds={savingJobIds} 
+              isEditJobDialogOpen={dialogOpen}
             />
           )}
           {activeTab === "dispatch" && hasAccess("dispatch") && <AdminDispatch onEditJob={user?.role === "rider" ? undefined : stableHandleEditFullJob} />}

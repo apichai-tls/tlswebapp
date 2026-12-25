@@ -533,6 +533,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   onTopUp,
   onSplitDelivery,
   savingJobIds,
+  isEditJobDialogOpen,
 }: { 
   jobs: Job[], 
   onEditJob?: (job: Job) => void, 
@@ -540,6 +541,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   onTopUp?: () => void,
   onSplitDelivery?: (job: Job) => void,
   savingJobIds?: Set<string>,
+  isEditJobDialogOpen?: boolean,
 }) {
   const riders = useRiders();
   const systemSettings = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot, settingsStore.getSnapshot);
@@ -611,6 +613,23 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const [receiptJob, setReceiptJob] = useState<Job | null>(null);
   const [showReceipt, setShowReceipt] = useState(false);
   const [showDailySale, setShowDailySale] = useState(false);
+  const reopenDailySaleAfterEditRef = useRef(false);
+  const prevEditJobDialogOpenRef = useRef(Boolean(isEditJobDialogOpen));
+
+  useEffect(() => {
+    const wasOpen = prevEditJobDialogOpenRef.current;
+    prevEditJobDialogOpenRef.current = Boolean(isEditJobDialogOpen);
+    if (wasOpen && !isEditJobDialogOpen && reopenDailySaleAfterEditRef.current) {
+      reopenDailySaleAfterEditRef.current = false;
+      setShowDailySale(true);
+    }
+  }, [isEditJobDialogOpen]);
+
+  useEffect(() => {
+    if (showDailySale) {
+      reopenDailySaleAfterEditRef.current = false;
+    }
+  }, [showDailySale]);
   const [deliveryPhotoPreviewJobId, setDeliveryPhotoPreviewJobId] = useState<string | null>(null);
   const deliveryPhotoPreviewJob = useMemo(
     () => (deliveryPhotoPreviewJobId ? jobs.find((j) => j.id === deliveryPhotoPreviewJobId) || null : null),
@@ -719,7 +738,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const prevUserIdRef = useRef<string | undefined>(undefined);
   const [activeKanbanColumn, setActiveKanbanColumn] = useState<KanbanColumnId>("billing");
   
-  const { user, isLoading: isAuthLoading } = useAuth();
+  const { user, isLoading: isAuthLoading, isSimulating } = useAuth();
   const isCSO = user?.role === 'cso' || Boolean(user?.permissions?.includes('cso'));
   const isAdmin = user?.role === 'admin' || Boolean(user?.permissions?.includes('admin'));
   const isBranchManager = user?.role === 'manager' || Boolean(user?.permissions?.includes('manager') || user?.permissions?.includes('branch_manager'));
@@ -1412,14 +1431,15 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   useEffect(() => {
     if (isAuthLoading || shopLocations.length === 0) return;
 
-    if (prevUserIdRef.current !== user?.id) {
-      prevUserIdRef.current = user?.id;
+    const userScopeKey = `${user?.id || ""}|${isSimulating ? "sim" : "real"}`;
+    if (prevUserIdRef.current !== userScopeKey) {
+      prevUserIdRef.current = userScopeKey;
       isInitialBranchSetRef.current = false;
     }
 
     if (isInitialBranchSetRef.current) return;
 
-    if (typeof window !== "undefined" && user?.id) {
+    if (typeof window !== "undefined" && user?.id && !isSimulating) {
       try {
         const savedRaw = localStorage.getItem(`tls_alljobs_branches_${user.id}`);
         if (savedRaw) {
@@ -1456,7 +1476,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
 
     setSelectedBranchIds(shopLocations.map((s) => s.id));
     isInitialBranchSetRef.current = true;
-  }, [isAuthLoading, user, shopLocations, isAreaRestricted, allowedBranches]);
+  }, [isAuthLoading, user, isSimulating, shopLocations, isAreaRestricted, allowedBranches]);
 
   const availablePaymentChannels = useMemo(() => {
     const configured = getPaymentChannels(systemSettings).map((c) => c.name);
@@ -3257,7 +3277,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 selectedIds={isAreaRestricted ? effectiveSelectedBranchIds : selectedBranchIds}
                 onChange={(ids) => {
                   setSelectedBranchIds(ids);
-                  if (typeof window !== "undefined" && user?.id) {
+                  if (typeof window !== "undefined" && user?.id && !isSimulating) {
                     try {
                       localStorage.setItem(`tls_alljobs_branches_${user.id}`, JSON.stringify(ids));
                     } catch {}
@@ -6211,7 +6231,14 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         shopLocations={shopLocations}
         selectedBranchIds={selectedBranchIds}
         customers={customers}
-        onViewJob={onEditJob}
+        onViewJob={
+          onEditJob
+            ? (job) => {
+                reopenDailySaleAfterEditRef.current = true;
+                onEditJob(job);
+              }
+            : undefined
+        }
       />
 
       {/* Open Cashier Shift Dialog (for All Jobs & Create/Pay Guard) */}

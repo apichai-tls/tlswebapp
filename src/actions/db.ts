@@ -9,7 +9,7 @@ import { type CouponTemplate } from '@/lib/store';
 import { type PromotionCampaign, DEFAULT_PROMOTION_CAMPAIGNS, generateCouponCode, isItemMatchingCategory, getCategoryLabel, isItemMatchingInstantCampaign, cartHasWinterBeddingPromo, isWinterBeddingPromoItem, WINTER_BEDDING_PROMO_SERVICE_ID } from '@/lib/promotions';
 import { invalidateDbCache, sanitizeCustomerRecord, primeCustomerCache, removeCustomerFromCache, patchSettingsInCache, primeJobCache, isSafeUiPollSettingKey } from '@/lib/db-cache';
 import { publishOrderEvent } from '@/lib/realtime-bus';
-import { assertServerActionAuthorized, resolveServerActionUser, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
+import { assertServerActionAuthorized, resolveServerActionUser, buildJobAuthWhereClause, canUserAccessJob, canAccessCustomerRecords, canAccessCustomerOrLinkedJob, canAccessFinancialData, isAdminOrSuperadmin, hasAutoAssignLiveAccess } from '@/lib/server-auth';
 import { ensureDailyRiderOfflineReset, recordRiderGpsTimestamp, markRiderForceOffline, clearRiderForceOffline } from '@/lib/rider-presence'; import { resolveBeamSettlementDate, isBeamPaymentChannel } from '@/lib/beam';
 import { isThirdPartyRiderId, getThirdPartyDisplayName, parseJobThirdPartyInfo } from '@/lib/third-party-vendor';
 
@@ -3740,20 +3740,35 @@ async function updateJobActionInternal(id: string, updates: any) {
           const incomingUrls: string[] = JSON.parse(updates.billImageUrl);
           const existingUrls: string[] = JSON.parse(freshJob.billImageUrl);
           if (Array.isArray(incomingUrls) && Array.isArray(existingUrls)) {
-            const existingAlreadyHasReceipt = existingUrls.some(
-              (u) => typeof u === 'string' && (u.includes(`receipt-${id}`) || u.includes('/receipt-'))
+            const getBaseUrl = (u: string) => u.split('?')[0];
+            const existingBaseUrls = new Set(
+              existingUrls
+                .filter((u): u is string => typeof u === 'string')
+                .map(getBaseUrl)
             );
+            const isReceiptUrl = (u: string) =>
+              typeof u === 'string' && (u.includes(`receipt-${id}`) || u.includes('/receipt-'));
+            const existingAlreadyHasReceipt = existingUrls.some(isReceiptUrl);
+            const incomingHasReceipt = incomingUrls.some(isReceiptUrl);
             const incomingOnlyAddsReceipt = incomingUrls.every(
               (u) =>
-                typeof u === 'string' &&
-                (u.includes(`receipt-${id}`) || u.includes('/receipt-') || existingUrls.includes(u))
+                isReceiptUrl(u) ||
+                (typeof u === 'string' && existingBaseUrls.has(getBaseUrl(u)))
             );
-            if (existingAlreadyHasReceipt && incomingOnlyAddsReceipt) {
+            if (existingAlreadyHasReceipt && incomingHasReceipt && incomingOnlyAddsReceipt) {
               return { updatedJob: freshJob, effectiveChanges: {}, previousJob: freshJob };
             }
 
-            const incomingProforma = incomingUrls.find((u) => typeof u === 'string' && u.includes('proforma-'));
-            if (incomingProforma) {
+            const isAddingNewReceipt = incomingHasReceipt && !existingAlreadyHasReceipt;
+            const incomingProforma = incomingUrls.find(
+              (u) => typeof u === 'string' && u.includes('proforma-')
+            );
+            const incomingOnlyAddsProforma = incomingUrls.every(
+              (u) =>
+                typeof u === 'string' &&
+                (u.includes('proforma-') || existingBaseUrls.has(getBaseUrl(u)))
+            );
+            if (!isAddingNewReceipt && incomingProforma && incomingOnlyAddsProforma) {
               const match = incomingProforma.match(/(proforma-[a-zA-Z0-9_-]+?-rev\d+\.png)/i);
               if (match && existingUrls.some((u) => typeof u === 'string' && u.includes(match[1]))) {
                 return { updatedJob: freshJob, effectiveChanges: {}, previousJob: freshJob };
@@ -7577,6 +7592,7 @@ export async function getTopUpTransactionsAction(
           balanceAfter: meta.balanceAfter != null ? Number(meta.balanceAfter) : null,
           createdBy: meta.createdBy || 'Staff',
           branchId: resolvedBranchId,
+          customerBranchId: t.Customer?.branchId || t.Customer?.jobs?.[0]?.branchId || null,
           slipImageUrl: meta.slipImageUrl || null,
           rejectReason: rejectInfo?.rejectReason || null,
           rejectedBy: rejectInfo?.approvedByName || null,
@@ -7601,6 +7617,109 @@ export async function getTopUpTransactionsAction(
     console.error("Failed to load top-up transactions:", err?.message || err);
     return [];
   }
+}
+
+export async function getDailySaleStaffMetaAction() {
+  await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+  const users = await prisma.adminUser.findMany({
+    select: { name: true, email: true, role: true, area: true, branchId: true },
+  });
+  return users;
+}
+
+export async function getUnpaidCompletedJobsSinceAction(
+  sinceIso: string = '2026-11-30T17:00:00.000Z'
+) {
+  const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+  const authWhere = buildJobAuthWhereClause(authUser);
+  const parsedSince = new Date(sinceIso);
+  const sinceDate = isNaN(parsedSince.getTime())
+    ? new Date('2026-11-30T17:00:00.000Z')
+    : parsedSince;
+
+  const baseWhere: any = {
+    isShopPaid: false,
+    totalAmount: { gt: 0 },
+    NOT: { id: { startsWith: 'TU-' } },
+    OR: [
+      {
+        status: 'completed',
+        OR: [
+          { completedAt: { gte: sinceDate } },
+          { completedAt: null, updatedAt: { gte: sinceDate } },
+        ],
+      },
+      {
+        status: { notIn: ['completed', 'cancel', 'cancelled', 'return'] },
+        isPaid: true,
+        type: { not: 'in_store' },
+        AND: [
+          {
+            OR: [
+              { source: null },
+              { source: { not: 'pos' } },
+            ],
+          },
+          {
+            OR: [
+              { csoPaidAt: { gte: sinceDate } },
+              { csoPaidAt: null, updatedAt: { gte: sinceDate } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const rows = await prisma.job.findMany({
+    where: authWhere ? { AND: [baseWhere, authWhere] } : baseWhere,
+    include: {
+      customer: {
+        select: { isCorporate: true, tier: true },
+      },
+    },
+    orderBy: [{ completedAt: 'desc' }, { csoPaidAt: 'desc' }, { updatedAt: 'desc' }],
+  });
+
+  return rows
+    .filter((j) => !(j.customer?.isCorporate || j.customer?.tier === 'corporate'))
+    .map((j) => {
+      const { customer: _customer, ...rest } = j;
+      return {
+        ...rest,
+        laundryTypes: j.laundryTypes ? j.laundryTypes.split(',') : [],
+        items: j.itemsJson
+          ? (() => {
+              try {
+                return JSON.parse(j.itemsJson!);
+              } catch {
+                return [];
+              }
+            })()
+          : [],
+        legs: j.legsJson
+          ? (() => {
+              try {
+                return JSON.parse(j.legsJson!);
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined,
+        pickupCoords: { lat: j.pickupLat, lng: j.pickupLng },
+        dropoffCoords: { lat: j.dropoffLat, lng: j.dropoffLng },
+        createdAt: j.createdAt.toISOString(),
+        updatedAt: j.updatedAt.toISOString(),
+        scheduledAt: j.scheduledAt ? j.scheduledAt.toISOString() : undefined,
+        completedAt: j.completedAt ? j.completedAt.toISOString() : undefined,
+        csoPaidAt: j.csoPaidAt ? j.csoPaidAt.toISOString() : undefined,
+        shopPaidAt: j.shopPaidAt ? j.shopPaidAt.toISOString() : undefined,
+        pickupScheduledAt: j.pickupScheduledAt ? j.pickupScheduledAt.toISOString() : undefined,
+        pickupScheduledEndAt: j.pickupScheduledEndAt ? j.pickupScheduledEndAt.toISOString() : undefined,
+        deliveryScheduledAt: j.deliveryScheduledAt ? j.deliveryScheduledAt.toISOString() : undefined,
+        deliveryScheduledEndAt: j.deliveryScheduledEndAt ? j.deliveryScheduledEndAt.toISOString() : undefined,
+      };
+    });
 }
 
 export async function updateTopUpTransactionSlipAction(data: {

@@ -13,6 +13,7 @@ import { checkWiseJobPaymentStatusAction, syncAllPendingWiseJobsAction } from "@
 import { toast } from "sonner";
 import { claimAutoReceiptGenerationAction } from "@/actions/db";
 import { enqueueBackgroundCapture } from "@/lib/background-capture-queue";
+import { isUserSimulationActive } from "@/lib/simulation-guard";
 
 const WORKER_LEADER_KEY = "tls_auto_receipt_leader_v1";
 const WORKER_LEASE_MS = 18000;
@@ -63,6 +64,7 @@ export function AutoReceiptWorker() {
   useEffect(() => {
     // Process queue of jobs that need receipts or proformas
     const processQueue = async () => {
+      if (isUserSimulationActive()) return;
       if (isWorkingRef.current || typeof document === "undefined") return;
       if (document.visibilityState === "hidden") return;
 

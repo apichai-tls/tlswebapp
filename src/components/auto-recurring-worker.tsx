@@ -5,6 +5,7 @@ import { useAuth } from "@/providers/auth-provider";
 import { runRecurringOrdersAutomationAction } from "@/actions/db";
 import { toast } from "sonner";
 import { jobStore } from "@/lib/store";
+import { isUserSimulationActive } from "@/lib/simulation-guard";
 
 /**
  * Silent Background Worker:
@@ -24,6 +25,7 @@ export function AutoRecurringWorker() {
     if (!user || user.role === "rider") return;
 
     const performAutomationCheck = async () => {
+      if (isUserSimulationActive()) return;
       if (isCheckingRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
 

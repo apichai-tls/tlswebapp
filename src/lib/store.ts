@@ -689,8 +689,10 @@ export const jobStore = {
     // Update memory store immediately (marked _saveStatus='saving') while awaiting server confirmation.
     // If the server rejects or detects a 409 Conflict, api.updateJob automatically rolls back to the
     // last confirmed server state and transitions jobSaveStates[id] to 'failed' or 'conflict'.
-    api.optimisticUpdate(id, updates);
-    emitJobChange();
+    if (!(updates as any)?.isAutoReceiptWorker) {
+      api.optimisticUpdate(id, updates);
+      emitJobChange();
+    }
 
     try {
       const confirmed = await api.updateJob(id, { ...updates, ...finalActorDetails });

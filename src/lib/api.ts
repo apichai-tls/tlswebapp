@@ -1,5 +1,6 @@
 import * as dbActions from '@/actions/db';
 import { getServiceSKU, type Customer, type Job, type Rider, type ServiceItem, type PriceList, type PriceListItem, type ShopLocation } from './store';
+import { isUserSimulationActive, assertNotSimulatingWrite } from './simulation-guard';
 
 const DB_KEY = 'that_laundry_shop_db';
 
@@ -1649,6 +1650,7 @@ export const api = {
   },
 
   async addCustomer(customer: Omit<Customer, 'id'> & Record<string, any>): Promise<Customer> {
+    assertNotSimulatingWrite();
     const db = initDb();
     // Let PostgreSQL generate the UUID; do NOT pass a pre-generated id
     const res = await withActionTimeout(dbActions.addCustomerAction(customer), 25000);
@@ -1688,6 +1690,7 @@ export const api = {
   },
 
   async updateCustomer(id: string, updates: Partial<Customer> & Record<string, any>): Promise<Customer> {
+    assertNotSimulatingWrite();
     const db = initDb();
 
     const res = await withActionTimeout(dbActions.updateCustomerAction(id, updates), 25000);
@@ -1785,6 +1788,7 @@ export const api = {
   },
 
   async topUpCustomer(data: Parameters<typeof dbActions.processTopUpAction>[0]) {
+    assertNotSimulatingWrite();
     const result = await dbActions.processTopUpAction(data);
     if (result.updatedCustomer) {
       const db = initDb();
@@ -1808,6 +1812,7 @@ export const api = {
   },
 
   async deleteCustomer(id: string, actor?: { id?: string; name?: string }): Promise<void> {
+    assertNotSimulatingWrite();
     const db = initDb();
     db.customers = db.customers.filter(c => c.id !== id);
     await dbActions.deleteCustomerAction(id, actor?.id, actor?.name);
@@ -1818,6 +1823,7 @@ export const api = {
     duplicateId: string,
     actor?: { id?: string; name?: string; role?: string }
   ) {
+    assertNotSimulatingWrite();
     const res = await dbActions.mergeCustomerAction({
       primaryCustomerId: primaryId,
       duplicateCustomerId: duplicateId,
@@ -1843,6 +1849,7 @@ export const api = {
   },
 
   async batchMergeObviousDuplicates(actor?: { id?: string; name?: string; role?: string }) {
+    assertNotSimulatingWrite();
     const res = await dbActions.batchMergeObviousDuplicatesAction({
       actorId: actor?.id,
       actorName: actor?.name,
@@ -1861,6 +1868,7 @@ export const api = {
   },
 
   async addJob(jobDetails: Partial<Job> & Record<string, unknown>): Promise<Job> {
+    assertNotSimulatingWrite();
      // Simulate network
     const db = initDb();
     
@@ -2050,6 +2058,7 @@ export const api = {
   },
 
   async updateJob(id: string, updates: Partial<Job>): Promise<Job> {
+    assertNotSimulatingWrite();
     const db = initDb();
     const jobIndex = db.jobs.findIndex((j) => j.id === id);
 
@@ -2246,6 +2255,7 @@ export const api = {
       cleanUpdates.status = 'pending';
     }
 
+    const isAutoReceiptWorkerUpdate = Boolean((cleanUpdates as any).isAutoReceiptWorker);
     const isSilentMediaUpdate = Boolean(
       (cleanUpdates as any).__silentBackground ||
       (cleanUpdates as any).isAutoReceiptWorker ||
@@ -2290,9 +2300,11 @@ export const api = {
       (optimisticJob as any)._saveStatus = 'saving';
     }
 
-    const newJobs = [...db.jobs];
-    newJobs[jobIndex] = optimisticJob;
-    db.jobs = newJobs;
+    if (!isAutoReceiptWorkerUpdate) {
+      const newJobs = [...db.jobs];
+      newJobs[jobIndex] = optimisticJob;
+      db.jobs = newJobs;
+    }
 
     if (!isSilentMediaUpdate) {
       pendingJobSaves.set(id, (pendingJobSaves.get(id) || 0) + 1);
@@ -2346,7 +2358,11 @@ export const api = {
       pendingJobSaves.set(id, remainingSaves);
       if (isSilentMediaUpdate) {
         console.warn('[api.updateJob] Silent background media update failed for', id, err);
-        return optimisticJob;
+        if (isAutoReceiptWorkerUpdate) {
+          throw err;
+        }
+        api.fetchAndApplyJob(id).catch(() => {});
+        return existingJob;
       }
 
       const isConflict =
@@ -2387,6 +2403,7 @@ export const api = {
    * and preserving the confirmed snapshot in case the subsequent server save fails.
    */
   optimisticUpdate(id: string, updates: Partial<Job>) {
+    if (isUserSimulationActive()) return;
     const db = initDb();
     const jobIndex = db.jobs.findIndex((j) => j.id === id);
     if (jobIndex === -1) return;
@@ -2537,7 +2554,7 @@ export const api = {
   },
 
   async addService(service: Omit<ServiceItem, 'id'>): Promise<ServiceItem> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     const newService = {
       ...service,
@@ -2549,7 +2566,7 @@ export const api = {
   },
 
   async updateService(id: string, updates: Partial<ServiceItem>): Promise<ServiceItem> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     let updatedService: ServiceItem | null = null;
     db.services = db.services.map(s => {
@@ -2565,7 +2582,7 @@ export const api = {
   },
 
   async deleteService(id: string): Promise<void> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     db.services = db.services.filter(s => s.id !== id);
     await dbActions.deleteServiceAction(id);
@@ -2578,7 +2595,7 @@ export const api = {
   },
 
   async updateRider(id: string, updates: Partial<Rider>): Promise<Rider> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     let updatedRider: Rider | null = null;
     db.riders = db.riders.map(r => {
@@ -2594,7 +2611,7 @@ export const api = {
   },
 
   async addRider(rider: Omit<Rider, 'id'> & { id?: string }): Promise<Rider> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     const newRider = {
       ...rider,
@@ -2606,7 +2623,7 @@ export const api = {
   },
 
   async deleteRider(id: string): Promise<void> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     db.riders = db.riders.filter(r => r.id !== id);
     await dbActions.deleteRiderAction(id);
@@ -2619,7 +2636,7 @@ export const api = {
   },
 
   async addPriceList(list: Omit<PriceList, 'id'>): Promise<PriceList> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     const newList = {
       ...list,
@@ -2638,6 +2655,7 @@ export const api = {
       baseCustomItems?: PriceListItem[];
     }
   ): Promise<PriceList & { isConflict?: boolean; conflictFields?: string[]; latestPriceList?: PriceList }> {
+    assertNotSimulatingWrite();
     const db = initDb();
     const existing = db.priceLists.find((p) => p.id === id);
     if (!existing) throw new Error("Price list not found");
@@ -2691,7 +2709,7 @@ export const api = {
   },
 
   async deletePriceList(id: string): Promise<void> {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     db.priceLists = db.priceLists.filter(p => p.id !== id);
     // Reset customers using this price list to regular
@@ -2738,6 +2756,7 @@ export const api = {
     return initDb().shopLocations;
   },
   async addShopLocation(shop: Omit<ShopLocation, 'id'>) {
+    assertNotSimulatingWrite();
     const db = initDb();
     const newShop = {
       ...shop,
@@ -2748,6 +2767,7 @@ export const api = {
     return newShop;
   },
   async updateShopLocation(id: string, updates: Partial<ShopLocation>) {
+    assertNotSimulatingWrite();
     const db = initDb();
     let updatedShop = null;
     db.shopLocations = db.shopLocations.map(s => {
@@ -2762,7 +2782,7 @@ export const api = {
     return updatedShop;
   },
   async deleteShopLocation(id: string) {
-    
+    assertNotSimulatingWrite();
     const db = initDb();
     db.shopLocations = db.shopLocations.filter(s => s.id !== id);
     await dbActions.deleteShopLocationAction(id);
@@ -2780,6 +2800,7 @@ export const api = {
   },
 
   async updateSetting(key: string, value: string, options?: { baseValue?: string }): Promise<Record<string, string>> {
+    assertNotSimulatingWrite();
     const db = initDb();
     const hadKey = Object.prototype.hasOwnProperty.call(db.settings, key);
     const snapshotVal = db.settings[key];
@@ -2804,6 +2825,7 @@ export const api = {
   },
 
   async updateSettingsBatch(entries: Record<string, string>): Promise<Record<string, string>> {
+    assertNotSimulatingWrite();
     const db = initDb();
     db.settings = { ...db.settings, ...entries };
     await dbActions.updateSettingsBatchAction(entries);
@@ -2816,6 +2838,7 @@ export const api = {
     return initDb().pois;
   },
   async addPOI(poi: Omit<{ id: string; name: string; address: string; coords: { lat: number; lng: number }, placeId?: string }, 'id'>) {
+    assertNotSimulatingWrite();
     const db = initDb();
     const newPoi = { ...poi, id: `POI-${Date.now().toString(36).toUpperCase()}` };
     db.pois = [...db.pois, newPoi];
@@ -2824,6 +2847,7 @@ export const api = {
     return newPoi;
   },
   async updatePOI(id: string, updates: Partial<{ id: string; name: string; address: string; coords: { lat: number; lng: number }, placeId?: string }>) {
+    assertNotSimulatingWrite();
     const db = initDb();
     let updatedPoi = null;
     db.pois = db.pois.map(p => {
@@ -2839,12 +2863,14 @@ export const api = {
     return updatedPoi;
   },
   async deletePOI(id: string) {
+    assertNotSimulatingWrite();
     const db = initDb();
     db.pois = db.pois.filter(p => p.id !== id);
     cachedPoisList = db.pois;
     await dbActions.deletePOIAction(id);
   },
   async deletePOIs(ids: string[]) {
+    assertNotSimulatingWrite();
     const db = initDb();
     const idSet = new Set(ids);
     db.pois = db.pois.filter(p => !idSet.has(p.id));
@@ -2861,6 +2887,7 @@ export const api = {
     return dbActions.getShiftStatusAction(userId, branchId);
   },
   async openCashierShift(userId: string, userName: string, branchId: string, startingCash: number, notes?: string) {
+    assertNotSimulatingWrite();
     const res = await dbActions.openShiftAction({
       userId,
       userName,
@@ -2872,6 +2899,7 @@ export const api = {
     return res.shift;
   },
   async closeCashierShift(id: string, actualCash: number, notes?: string) {
+    assertNotSimulatingWrite();
     const res = await dbActions.closeShiftAction({
       shiftId: id,
       actualCash,
@@ -2889,6 +2917,7 @@ export const api = {
 
   // --- WALLET APPROVALS & TRANSACTIONS ---
   async createWalletTransaction(data: Parameters<typeof dbActions.createWalletTransactionAction>[0]) {
+    assertNotSimulatingWrite();
     return dbActions.createWalletTransactionAction(data);
   },
   async getWalletTransactions(filters?: Parameters<typeof dbActions.getWalletTransactionsAction>[0]) {
