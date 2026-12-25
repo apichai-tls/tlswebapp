@@ -223,7 +223,7 @@ export async function createMyTelegramLinkAction(): Promise<{
   error?: string;
 }> {
   try {
-    const authUser = await assertServerActionAuthorized();
+    const authUser = await assertServerActionAuthorized({ requireWrite: true });
     const cfg = await getTelegramAuthConfig();
     if (!cfg.botToken || !cfg.botUsername) {
       return {
@@ -272,7 +272,7 @@ export async function createUserTelegramLinkAction(targetUserId: string): Promis
   error?: string;
 }> {
   try {
-    await assertServerActionAuthorized({ requireAdmin: true });
+    await assertServerActionAuthorized({ requireAdmin: true, requireWrite: true });
     const cfg = await getTelegramAuthConfig();
     if (!cfg.botToken || !cfg.botUsername) {
       return {

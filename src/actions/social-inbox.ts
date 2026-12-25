@@ -1874,7 +1874,7 @@ export async function updateSocialConversationAction(input: {
   error?: string;
 }> {
   try {
-    const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
     const readerName = authUser.name || authUser.email || 'Staff';
 
     const existing = await findSocialConversationById(input.conversationId);
@@ -2119,7 +2119,7 @@ export async function markAllSocialConversationsAsReadAction(
   error?: string;
 }> {
   try {
-    const authUser = await assertServerActionAuthorized({ forbidRoles: ['rider'] });
+    const authUser = await assertServerActionAuthorized({ requireWrite: true, forbidRoles: ['rider'] });
     const readerName = authUser.name || authUser.email || 'Staff';
 
     const { clearedCount, version } = await markSocialConversationsReadInDb({

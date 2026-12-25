@@ -759,76 +759,6 @@ export function DailySaleDialog({
     return map;
   }, [shopLocations]);
 
-  // Rule 3B: Identify staff working 15SR counter on targetDate (dedicated 15SR managers + cover managers with more 15SR POS than PK POS today)
-  const staff15SrCounterTodaySet = useMemo(() => {
-    const counterSet = new Set<string>();
-    const managerNames = new Set<string>();
-
-    staffMeta.forEach(s => {
-      const role = String(s?.role || "").toLowerCase();
-      if (role !== "manager" || !s?.name) return;
-      const key = s.name.trim().toLowerCase();
-      managerNames.add(key);
-      const assigned = getUserAssignedBranchIds(s, shopLocations);
-      if (assigned.length === 1 && assigned[0] === sr15BranchId) {
-        counterSet.add(key);
-      }
-    });
-
-    const sr15PosCounts = new Map<string, number>();
-    const pkPosCounts = new Map<string, number>();
-
-    jobs.forEach(job => {
-      if (!job.isShopPaid) return;
-      if (["cancel", "cancelled"].includes(String(job.status || "").toLowerCase())) return;
-      const rawPaidDate = (job as any).shopPaidAt || (job as any).csoPaidAt;
-      if (!rawPaidDate) return;
-      const paidDate = new Date(rawPaidDate);
-      if (isNaN(paidDate.getTime()) || !isSameDay(paidDate, targetDate)) return;
-      if (isCorporateCustomer(job.customerId, job.customerName, job.customerPhone)) return;
-      if ((job as any).isCorporate || (job as any).corporatePricing) return;
-      if (job.status === "topup" || String(job.id).toUpperCase().startsWith("TU-")) return;
-
-      const isPos = job.source === "pos" || (job.type as string) === "in_store";
-      if (!isPos) return;
-
-      const rawBranchId = job.branchId ? String(job.branchId).trim() : null;
-      if (rawBranchId !== sr15BranchId && rawBranchId !== pkBranchId) return;
-
-      const payer = getJobShopPaidBy(job);
-      payer
-        .split(",")
-        .map(p => p.trim().toLowerCase())
-        .filter(p => p && (managerNames.size === 0 || managerNames.has(p)))
-        .forEach(p => {
-          if (rawBranchId === sr15BranchId) {
-            sr15PosCounts.set(p, (sr15PosCounts.get(p) || 0) + 1);
-          } else {
-            pkPosCounts.set(p, (pkPosCounts.get(p) || 0) + 1);
-          }
-        });
-    });
-
-    sr15PosCounts.forEach((cnt, nameKey) => {
-      if (cnt > 0 && cnt > (pkPosCounts.get(nameKey) || 0)) {
-        counterSet.add(nameKey);
-      }
-    });
-
-    return counterSet;
-  }, [staffMeta, shopLocations, sr15BranchId, pkBranchId, jobs, targetDate, isCorporateCustomer]);
-
-  const isPaidBy15SrCounterToday = useCallback(
-    (payerStr: string | null | undefined): boolean => {
-      if (!payerStr) return false;
-      return String(payerStr)
-        .split(",")
-        .map(part => part.trim().toLowerCase())
-        .some(part => staff15SrCounterTodaySet.has(part));
-    },
-    [staff15SrCounterTodaySet]
-  );
-
   // Process & Filter Jobs
   const jobItems = useMemo<UnifiedDailySaleItem[]>(() => {
     const list: UnifiedDailySaleItem[] = [];
@@ -889,7 +819,7 @@ export function DailySaleDialog({
 
       // 5. Branch scope check per Closing Profile
       if (closingProfile === "15sr") {
-        if (rawBranchId !== sr15BranchId) return;
+        if (rawBranchId !== sr15BranchId || sourceType !== "POS") return;
       } else if (closingProfile === "pk") {
         if (sourceType === "POS") {
           if (rawBranchId !== pkBranchId) return;
@@ -918,22 +848,14 @@ export function DailySaleDialog({
 
       const shouldIncludePayer = (payer: string): boolean => {
         if (closingProfile === "15sr") {
-          // 15SR counter: all 15SR POS + 15SR Online personally paid by this manager (Rule 3B)
+          // 15SR counter: Walk-In (POS) only, personally paid by this manager
           return matchesCurrentStaff(payer);
         }
         if (closingProfile === "pk") {
           if (sourceType === "POS") {
             return matchesCurrentStaff(payer);
           }
-          // Rule B2: PK Online includes ALL BKK Online jobs (PK + 15SR)
-          // Rule 3B: Exclude 15SR Online paid by 15SR counter staff today (no double counting)
-          if (
-            rawBranchId === sr15BranchId &&
-            !((currentUserName || currentUserEmail) && matchesCurrentStaff(payer)) &&
-            isPaidBy15SrCounterToday(payer)
-          ) {
-            return false;
-          }
+          // Case A: PK Online Hub owns 100% of BKK Online jobs (PK + 15SR + ONLINE non-PTY)
           return true;
         }
         if (closingProfile === "pty") {
@@ -1020,7 +942,6 @@ export function DailySaleDialog({
     currentUserName,
     currentUserEmail,
     matchesCurrentStaff,
-    isPaidBy15SrCounterToday,
   ]);
 
   // Process & Filter Top-Up transactions (Rule #2: CSO/Admin/Beam top-ups classified as Online)

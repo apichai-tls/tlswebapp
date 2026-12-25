@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { generateGcsPath, generateUploadUrl, bucketName } from '@/lib/gcs';
 import { prisma } from '@/lib/prisma';
 import { dbCache } from '@/lib/db-cache';
-import { resolveRequestUser, canUserAccessJob, canAccessCustomerRecords } from '@/lib/server-auth';
+import { resolveRequestUser, canUserAccessJob, canAccessCustomerRecords, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from '@/lib/server-auth';
 import { verifyCustomerToken, verifyServiceApiKey } from '@/lib/external-api-auth';
 
 const ALLOWED_EXTENSIONS = new Set([
@@ -44,6 +44,12 @@ const SAFE_SUBTYPE_REGEX =
 
 export async function POST(request: NextRequest) {
   try {
+    if (isSimulationReadOnlyRequest(request)) {
+      return NextResponse.json(
+        { error: SIMULATION_READONLY_ERROR_MESSAGE },
+        { status: 403 }
+      );
+    }
     // 1. Enforce staff/rider session or external API/customer authentication
     const { user } = await resolveRequestUser(request);
     if (user && !user.isActive) {

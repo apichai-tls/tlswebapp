@@ -183,7 +183,7 @@ export async function changePasswordWithReauthAction(params: {
   newPassword: string;
 }): Promise<{ success: boolean; error?: string }> {
   try {
-    const authUser = await assertServerActionAuthorized();
+    const authUser = await assertServerActionAuthorized({ requireWrite: true });
 
     if (!params.currentPassword || !params.newPassword) {
       return { success: false, error: "Current password and new password are required" };

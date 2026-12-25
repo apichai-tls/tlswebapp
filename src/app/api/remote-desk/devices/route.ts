@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { resolveRequestUser, isAdminOrSuperadmin } from "@/lib/server-auth";
+import { resolveRequestUser, isAdminOrSuperadmin, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from "@/lib/server-auth";
 import {
   listRemoteDevices,
   getRemoteDevice,
@@ -57,6 +57,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (isSimulationReadOnlyRequest(request)) {
+    return NextResponse.json({ error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+  }
   const { user } = await resolveRequestUser(request);
   if (!(await canManageRemoteDesk(user))) {
     return NextResponse.json({ error: "Permission required to register devices" }, { status: 403 });
@@ -119,6 +122,9 @@ export async function POST(request: Request) {
 }
 
 export async function PATCH(request: Request) {
+  if (isSimulationReadOnlyRequest(request)) {
+    return NextResponse.json({ error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+  }
   const { user } = await resolveRequestUser(request);
   if (!(await canManageRemoteDesk(user))) {
     return NextResponse.json({ error: "Permission required to manage devices" }, { status: 403 });
@@ -181,6 +187,9 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if (isSimulationReadOnlyRequest(request)) {
+    return NextResponse.json({ error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+  }
   const { user } = await resolveRequestUser(request);
   if (!(await canManageRemoteDesk(user))) {
     return NextResponse.json({ error: "Permission required to delete devices" }, { status: 403 });

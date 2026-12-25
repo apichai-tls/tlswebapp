@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { prisma } from "@/lib/prisma";
 import { uploadBufferToGcs } from "@/lib/gcs";
-import { resolveRequestUser, canUserAccessJob, canAccessCustomerRecords } from "@/lib/server-auth";
+import { resolveRequestUser, canUserAccessJob, canAccessCustomerRecords, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from "@/lib/server-auth";
 import { verifyCustomerToken, verifyServiceApiKey } from "@/lib/external-api-auth";
 
 const ALLOWED_ENTITY_TYPES = new Set([
@@ -43,6 +43,12 @@ const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
 
 export async function POST(request: NextRequest) {
   try {
+    if (isSimulationReadOnlyRequest(request)) {
+      return NextResponse.json(
+        { error: SIMULATION_READONLY_ERROR_MESSAGE },
+        { status: 403 }
+      );
+    }
     // 1. Enforce staff/rider session or external API/customer authentication
     const { user } = await resolveRequestUser(request);
     if (user && !user.isActive) {

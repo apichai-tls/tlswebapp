@@ -590,7 +590,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const [billingFilterMode, setBillingFilterMode] = useState<BillingFilterMode>("ALL");
   const [selectedBrand, setSelectedBrand] = useState<"ALL" | "that_laundry_shop" | "noname_laundry">("ALL");
   const [paymentChannelFilter, setPaymentChannelFilter] = useState<string>("ALL");
-  const [csoPaidFilter, setCsoPaidFilter] = useState<"ALL" | "PAID" | "UNPAID" | "SHOP_UNPAID" | "CSO_PAID_SHOP_UNPAID" | "RIDER_CASH">("ALL");
+  const [csoPaidFilter, setCsoPaidFilter] = useState<"ALL" | "PAID" | "UNPAID" | "SHOP_UNPAID" | "CSO_PAID_SHOP_UNPAID" | "POS_SHOP_UNPAID" | "RIDER_CASH">("ALL");
   const [expressFilter, setExpressFilter] = useState<"ALL" | "EXP50" | "EXP100">("ALL");
   const [isAfterSixPm, setIsAfterSixPm] = useState<boolean>(() => new Date().getHours() >= 18);
 
@@ -738,7 +738,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
   const prevUserIdRef = useRef<string | undefined>(undefined);
   const [activeKanbanColumn, setActiveKanbanColumn] = useState<KanbanColumnId>("billing");
   
-  const { user, isLoading: isAuthLoading, isSimulating } = useAuth();
+  const { user, isLoading: isAuthLoading, isSimulating, workingBranchId } = useAuth();
   const isCSO = user?.role === 'cso' || Boolean(user?.permissions?.includes('cso'));
   const isAdmin = user?.role === 'admin' || Boolean(user?.permissions?.includes('admin'));
   const isBranchManager = user?.role === 'manager' || Boolean(user?.permissions?.includes('manager') || user?.permissions?.includes('branch_manager'));
@@ -1161,6 +1161,47 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
     return new Set(allowedBranches.map((s) => s.id));
   }, [allowedBranches]);
 
+  const sr15BranchId = useMemo(
+    () =>
+      shopLocations.find(
+        (s) => s.id === "shop-head" || /15\s*sukhumvit/i.test(String(s.name || ""))
+      )?.id || "shop-head",
+    [shopLocations]
+  );
+
+  const activeWorkingBranchId = useMemo(() => {
+    const roleLower = String(user?.role || "").toLowerCase();
+    if (
+      roleLower === "admin" ||
+      roleLower === "superadmin" ||
+      roleLower === "accounting" ||
+      roleLower === "cso"
+    ) {
+      return null;
+    }
+    if (workingBranchId && allowedBranchIdSet.has(workingBranchId)) {
+      return workingBranchId;
+    }
+    if (allowedBranches.length === 1) {
+      return allowedBranches[0].id;
+    }
+    if (user?.branchId && allowedBranchIdSet.has(user.branchId)) {
+      return user.branchId;
+    }
+    return null;
+  }, [user?.role, user?.branchId, workingBranchId, allowedBranches, allowedBranchIdSet]);
+
+  const is15SrWalkInOnlyMode = Boolean(activeWorkingBranchId && activeWorkingBranchId === sr15BranchId);
+  const effectiveJobSourceFilter: "ALL" | "ONLINE" | "POS" = is15SrWalkInOnlyMode ? "POS" : jobSourceFilter;
+
+  useEffect(() => {
+    if (!is15SrWalkInOnlyMode && csoPaidFilter === "POS_SHOP_UNPAID") {
+      setCsoPaidFilter("ALL");
+    } else if (is15SrWalkInOnlyMode && csoPaidFilter === "CSO_PAID_SHOP_UNPAID") {
+      setCsoPaidFilter("ALL");
+    }
+  }, [is15SrWalkInOnlyMode, csoPaidFilter]);
+
   const effectiveSelectedBranchIds = useMemo(() => {
     if (!isAreaRestricted) return selectedBranchIds;
     return selectedBranchIds.filter((id) => allowedBranchIdSet.has(id));
@@ -1511,11 +1552,11 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         if (jobBrand !== selectedBrand) return false;
       }
 
-      // Job Source Filter: ALL | ONLINE | POS
-      if (jobSourceFilter === "ONLINE") {
+      // Job Source Filter: ALL | ONLINE | POS (locked to POS/Walk-In for 15SR login)
+      if (effectiveJobSourceFilter === "ONLINE") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (isPos) return false;
-      } else if (jobSourceFilter === "POS") {
+      } else if (effectiveJobSourceFilter === "POS") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (!isPos) return false;
       }
@@ -1592,7 +1633,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
     });
   }, [
     jobs, isAreaRestricted, allowedBranchIdSet, user?.role, isCSO, selectedBrand,
-    jobSourceFilter, effectiveSelectedBranchIds, selectedBranchIds, allowedBranches,
+    effectiveJobSourceFilter, effectiveSelectedBranchIds, selectedBranchIds, allowedBranches,
     shopLocations, dateFilter, today, yesterday, startDate, endDate, statusFilter,
     showCompleted, showCancelled, billingFilterMode, hasActiveSearch
   ]);
@@ -1625,10 +1666,10 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       }
       if (isAreaRestricted && (!job.branchId || !allowedBranchIdSet.has(job.branchId))) continue;
       if (selectedBrand !== "ALL" && (job.brand || "that_laundry_shop") !== selectedBrand) continue;
-      if (jobSourceFilter === "ONLINE") {
+      if (effectiveJobSourceFilter === "ONLINE") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (isPos) continue;
-      } else if (jobSourceFilter === "POS") {
+      } else if (effectiveJobSourceFilter === "POS") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (!isPos) continue;
       }
@@ -1703,13 +1744,14 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       }
     }
     return { noBillCount, unsentBillCount, stuckCount, csoPaidCount, shopUnpaidCount, csoPaidShopUnpaidCount, riderCashCount, unsentPhotoCount };
-  }, [scopedOverviewJobs, showCompleted, jobs, isAreaRestricted, allowedBranchIdSet, selectedBrand, jobSourceFilter, effectiveSelectedBranchIds, selectedBranchIds, allowedBranches, shopLocations, dateFilter, today, yesterday, startDate, endDate, statusFilter, hasActiveSearch]);
+  }, [scopedOverviewJobs, showCompleted, jobs, isAreaRestricted, allowedBranchIdSet, selectedBrand, effectiveJobSourceFilter, effectiveSelectedBranchIds, selectedBranchIds, allowedBranches, shopLocations, dateFilter, today, yesterday, startDate, endDate, statusFilter, hasActiveSearch]);
 
   // 3. Payment counts across scoped jobs for quick filter pill badges
   const csoOverviewCounts = useMemo(() => {
     let csoPaidTotal = 0;
     let shopUnpaidTotal = 0;
     let csoPaidShopUnpaidTotal = 0;
+    let posShopUnpaidTotal = 0;
     let riderCashTotal = 0;
     let riderCashPendingTotal = 0;
     let riderCashPendingAmount = 0;
@@ -1736,6 +1778,17 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         shopUnpaidTotal++;
       }
 
+      if (j.status !== "return") {
+        const isPosJob = j.source === "pos" || (j.type as string) === "in_store";
+        const isPayableJob =
+          (Number(j.totalAmount) || 0) > 0 &&
+          !isRewashOrNoChargeJob(j) &&
+          !isSplitDeliveryChildJob(j);
+        if (isPosJob && isPayableJob && !isShopPaid) {
+          posShopUnpaidTotal++;
+        }
+      }
+
       if (isRiderCashDeliveryJob(j)) {
         riderCashTotal++;
         if (!isShopPaid && !j.cashPlaced) {
@@ -1749,6 +1802,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       csoPaidTotal, 
       shopUnpaidTotal, 
       csoPaidShopUnpaidTotal,
+      posShopUnpaidTotal,
       riderCashTotal,
       riderCashPendingTotal,
       riderCashPendingAmount,
@@ -1785,6 +1839,15 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
       if (csoPaidFilter === "CSO_PAID_SHOP_UNPAID") {
         const breakdown = getJobPaymentBreakdown(job);
         if (!job.isPaid || breakdown.isFullyPaid || job.isShopPaid) return false;
+      }
+      if (csoPaidFilter === "POS_SHOP_UNPAID") {
+        const isPosJob = job.source === "pos" || (job.type as string) === "in_store";
+        const breakdown = getJobPaymentBreakdown(job);
+        const isPayableJob =
+          (Number(job.totalAmount) || 0) > 0 &&
+          !isRewashOrNoChargeJob(job) &&
+          !isSplitDeliveryChildJob(job);
+        if (job.status === "return" || !isPosJob || !isPayableJob || breakdown.isFullyPaid || job.isShopPaid) return false;
       }
       if (csoPaidFilter === "RIDER_CASH" && !isRiderCashDeliveryJob(job)) return false;
 
@@ -1973,10 +2036,10 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
         const jobBrand = job.brand || "that_laundry_shop";
         if (jobBrand !== selectedBrand) return false;
       }
-      if (jobSourceFilter === "ONLINE") {
+      if (effectiveJobSourceFilter === "ONLINE") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (isPos) return false;
-      } else if (jobSourceFilter === "POS") {
+      } else if (effectiveJobSourceFilter === "POS") {
         const isPos = job.source === 'pos' || (job.type as string) === 'in_store';
         if (!isPos) return false;
       }
@@ -2073,7 +2136,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
     user?.role,
     isCSO,
     selectedBrand,
-    jobSourceFilter,
+    effectiveJobSourceFilter,
     dateFilter,
     today,
     yesterday,
@@ -2934,42 +2997,53 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 </div>
               )}
 
-              {/* Job Source Filter: ALL | ONLINE | POS */}
-              <div className="inline-flex rounded-xl border border-slate-200/80 bg-slate-100/80 p-0.5 h-9 items-center text-xs font-bold shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setJobSourceFilter("ALL")}
-                  className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
-                    jobSourceFilter === "ALL"
-                      ? "bg-white text-slate-900 shadow-2xs font-bold"
-                      : "text-slate-500 hover:text-slate-800"
-                  }`}
+              {/* Job Source Filter: ALL | ONLINE | POS (locked to Walk-In Only when logged in at 15SR) */}
+              {is15SrWalkInOnlyMode ? (
+                <div
+                  className="inline-flex items-center gap-1.5 px-3 h-9 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-bold shrink-0"
+                  title="สาขา 15 Sukhumvit Residences แสดงเฉพาะงาน Walk-In (POS) เท่านั้น"
                 >
-                  ALL
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setJobSourceFilter("ONLINE")}
-                  className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
-                    jobSourceFilter === "ONLINE"
-                      ? "bg-white text-indigo-600 shadow-2xs font-bold"
-                      : "text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  ONLINE
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setJobSourceFilter("POS")}
-                  className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
-                    jobSourceFilter === "POS"
-                      ? "bg-white text-amber-600 shadow-2xs font-bold"
-                      : "text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  POS
-                </button>
-              </div>
+                  <Monitor size={12} className="text-emerald-600 shrink-0" />
+                  <span>Walk-In Only</span>
+                  <Lock size={11} className="text-emerald-500 shrink-0" />
+                </div>
+              ) : (
+                <div className="inline-flex rounded-xl border border-slate-200/80 bg-slate-100/80 p-0.5 h-9 items-center text-xs font-bold shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setJobSourceFilter("ALL")}
+                    className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
+                      jobSourceFilter === "ALL"
+                        ? "bg-white text-slate-900 shadow-2xs font-bold"
+                        : "text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    ALL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setJobSourceFilter("ONLINE")}
+                    className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
+                      jobSourceFilter === "ONLINE"
+                        ? "bg-white text-indigo-600 shadow-2xs font-bold"
+                        : "text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    ONLINE
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setJobSourceFilter("POS")}
+                    className={`h-full px-2.5 rounded-lg transition-all cursor-pointer font-semibold flex items-center justify-center ${
+                      jobSourceFilter === "POS"
+                        ? "bg-white text-amber-600 shadow-2xs font-bold"
+                        : "text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    POS
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Quick Action Filter Pills: No Bill Issued | Bill Not Sent | Stuck */}
@@ -3014,18 +3088,24 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 </span>
               </button>
 
-              {/* 3. CSO Paid • Shop Unpaid (3-state Siren/Alert ONLY for Branch Managers; standard Teal pill for other roles) */}
+              {/* 3. CSO Paid • Shop Unpaid (or POS Shop Unpaid for 15SR Walk-In Only mode) with 3-state Siren/Alert for Branch Managers */}
               {(() => {
-                const hasPendingShopPay = csoOverviewCounts.csoPaidShopUnpaidTotal > 0;
-                const isSelected = csoPaidFilter === "CSO_PAID_SHOP_UNPAID";
-                const showManagerAlertStyle = isBranchManager && !isAdmin;
+                const isPosAlertMode = is15SrWalkInOnlyMode;
+                const filterKey = isPosAlertMode ? "POS_SHOP_UNPAID" : "CSO_PAID_SHOP_UNPAID";
+                const label = isPosAlertMode ? "POS Shop Unpaid" : "CSO Paid • Shop Unpaid";
+                const pendingCount = isPosAlertMode
+                  ? csoOverviewCounts.posShopUnpaidTotal
+                  : csoOverviewCounts.csoPaidShopUnpaidTotal;
+                const hasPendingShopPay = pendingCount > 0;
+                const isSelected = csoPaidFilter === filterKey;
+                const showManagerAlertStyle = isPosAlertMode || (isBranchManager && !isAdmin);
                 const isSirenMode = showManagerAlertStyle && hasPendingShopPay && isAfterSixPm;
 
                 if (!showManagerAlertStyle) {
                   return (
                     <button
                       type="button"
-                      onClick={() => setCsoPaidFilter(prev => prev === "CSO_PAID_SHOP_UNPAID" ? "ALL" : "CSO_PAID_SHOP_UNPAID")}
+                      onClick={() => setCsoPaidFilter(prev => prev === filterKey ? "ALL" : filterKey)}
                       className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
                         isSelected
                           ? "bg-teal-600 text-white border-teal-600 shadow-xs"
@@ -3034,11 +3114,11 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                       title="Customer has paid CSO, waiting for Shop settlement (CSO รับเงินแล้ว • หน้าร้านรอเคลียร์เงิน)"
                     >
                       <Wallet size={12} className={isSelected ? "text-white" : "text-teal-600"} />
-                      <span>CSO Paid • Shop Unpaid</span>
+                      <span>{label}</span>
                       <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
                         isSelected ? "bg-white/20 text-white" : "bg-teal-200/90 text-teal-950"
                       }`}>
-                        {csoOverviewCounts.csoPaidShopUnpaidTotal}
+                        {pendingCount}
                       </span>
                     </button>
                   );
@@ -3071,7 +3151,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                     )}
                     <button
                       type="button"
-                      onClick={() => setCsoPaidFilter(prev => prev === "CSO_PAID_SHOP_UNPAID" ? "ALL" : "CSO_PAID_SHOP_UNPAID")}
+                      onClick={() => setCsoPaidFilter(prev => prev === filterKey ? "ALL" : filterKey)}
                       className={`relative inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-[11px] border transition-all cursor-pointer ${
                         !hasPendingShopPay
                           ? isSelected
@@ -3084,11 +3164,17 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                               : "font-bold bg-rose-50/95 hover:bg-rose-100/90 text-rose-700 border-rose-200/90"
                       }`}
                       title={
-                        !hasPendingShopPay
-                          ? "เคลียร์ครบแล้ว: ไม่มีบิล CSO Paid ที่ค้างกด Pay หน้าร้าน"
-                          : isSirenMode
-                            ? `🚨 หลัง 18:00 น.! ยังมี ${csoOverviewCounts.csoPaidShopUnpaidTotal} บิลที่ CSO รับเงินแล้ว แต่หน้าร้านยังไม่ได้กด Pay!`
-                            : `มี ${csoOverviewCounts.csoPaidShopUnpaidTotal} บิลที่ CSO รับเงินแล้ว รอหน้าร้านกด Pay`
+                        isPosAlertMode
+                          ? !hasPendingShopPay
+                            ? "เคลียร์ครบแล้ว: ไม่มีบิล POS (Walk-In) ที่ค้างกด Pay หน้าร้าน"
+                            : isSirenMode
+                              ? `🚨 หลัง 18:00 น.! ยังมี ${pendingCount} บิล POS (Walk-In) ที่หน้าร้านยังไม่ได้กด Pay!`
+                              : `มี ${pendingCount} บิล POS (Walk-In) รอหน้าร้านกด Pay`
+                          : !hasPendingShopPay
+                            ? "เคลียร์ครบแล้ว: ไม่มีบิล CSO Paid ที่ค้างกด Pay หน้าร้าน"
+                            : isSirenMode
+                              ? `🚨 หลัง 18:00 น.! ยังมี ${pendingCount} บิลที่ CSO รับเงินแล้ว แต่หน้าร้านยังไม่ได้กด Pay!`
+                              : `มี ${pendingCount} บิลที่ CSO รับเงินแล้ว รอหน้าร้านกด Pay`
                       }
                     >
                       {isSirenMode && (
@@ -3101,7 +3187,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                       ) : (
                         <Wallet size={12} className={isSelected ? "text-white" : "text-rose-500"} />
                       )}
-                      <span>CSO Paid • Shop Unpaid</span>
+                      <span>{label}</span>
                       <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
                         !hasPendingShopPay
                           ? "bg-emerald-950/60 text-emerald-100"
@@ -3111,7 +3197,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                               ? "bg-white/20 text-white"
                               : "bg-rose-200/80 text-rose-900"
                       }`}>
-                        {csoOverviewCounts.csoPaidShopUnpaidTotal}
+                        {pendingCount}
                       </span>
                     </button>
                   </>
@@ -3350,7 +3436,7 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                 </optgroup>
               </select>
 
-              {(searchTerm || statusFilter !== "all" || paymentChannelFilter !== "ALL" || billingFilterMode !== "ALL" || stuckOnly || csoPaidFilter !== "ALL" || expressFilter !== "ALL" || jobSourceFilter !== "ALL" || selectedRiderId !== "ALL") && (
+              {(searchTerm || statusFilter !== "all" || paymentChannelFilter !== "ALL" || billingFilterMode !== "ALL" || stuckOnly || csoPaidFilter !== "ALL" || expressFilter !== "ALL" || (!is15SrWalkInOnlyMode && jobSourceFilter !== "ALL") || selectedRiderId !== "ALL") && (
                 <button
                   type="button"
                   onClick={() => {
@@ -4581,6 +4667,9 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                         } else if (csoPaidFilter === "RIDER_CASH") {
                           cardBgClass = "bg-emerald-50/45 border-emerald-300/90 hover:border-emerald-400";
                           csoBorderAccent = "border-l-[4px] border-l-emerald-500 shadow-emerald-500/10";
+                        } else if (csoPaidFilter === "POS_SHOP_UNPAID") {
+                          cardBgClass = "bg-rose-50/45 border-rose-300/90 hover:border-rose-400";
+                          csoBorderAccent = "border-l-[4px] border-l-rose-500 shadow-rose-500/10";
                         } else if (csoPaidFilter === "CSO_PAID_SHOP_UNPAID") {
                           cardBgClass = "bg-teal-50/45 border-teal-300/90 hover:border-teal-400";
                           csoBorderAccent = "border-l-[4px] border-l-teal-500 shadow-teal-500/10";

@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { resolveRequestUser, isAdminOrSuperadmin } from "@/lib/server-auth";
+import { resolveRequestUser, isAdminOrSuperadmin, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from "@/lib/server-auth";
 import {
   getRemoteDevice,
   saveRemoteDevice,
@@ -81,6 +81,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (isSimulationReadOnlyRequest(request)) {
+    return NextResponse.json({ error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+  }
   const { user } = await resolveRequestUser(request);
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

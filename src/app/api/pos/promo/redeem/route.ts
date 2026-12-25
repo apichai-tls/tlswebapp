@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveRequestUser } from "@/lib/server-auth";
+import { resolveRequestUser, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from "@/lib/server-auth";
 import { verifyServiceApiKey } from "@/lib/external-api-auth";
 
 const PROMO_BASE = process.env.TLS_PROMO_API_BASE || "https://thatlaundryshop.com";
@@ -8,6 +8,9 @@ const PROMO_KEY  = process.env.TLS_PROMO_API_KEY || "";
 
 export async function POST(req: NextRequest) {
   try {
+    if (isSimulationReadOnlyRequest(req)) {
+      return NextResponse.json({ success: false, error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+    }
     const { user } = await resolveRequestUser(req);
     if (user && !user.isActive) {
       return NextResponse.json({ success: false, error: "Forbidden: Account is deactivated" }, { status: 403 });

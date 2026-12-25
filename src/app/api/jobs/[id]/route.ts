@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getOrFetchJobById } from '@/lib/db-cache';
-import { resolveRequestUser, canUserAccessJob, runWithSessionToken } from '@/lib/server-auth';
+import { resolveRequestUser, canUserAccessJob, runWithSessionToken, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from '@/lib/server-auth';
 import { updateJobAction } from '@/actions/db';
 
 export const dynamic = 'force-dynamic';
@@ -79,6 +79,12 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    if (isSimulationReadOnlyRequest(request)) {
+      return NextResponse.json(
+        { error: SIMULATION_READONLY_ERROR_MESSAGE },
+        { status: 403 }
+      );
+    }
     const { id } = await params;
     if (!id) {
       return NextResponse.json({ error: 'Job ID is required' }, { status: 400 });

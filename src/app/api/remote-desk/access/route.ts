@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveRequestUser, isAdminOrSuperadmin } from "@/lib/server-auth";
+import { resolveRequestUser, isAdminOrSuperadmin, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from "@/lib/server-auth";
 import {
   getRemoteDeskAccessPolicy,
   saveRemoteDeskAccessPolicy,
@@ -21,11 +21,55 @@ export async function GET(request: Request) {
   }
 
   const policy = await getRemoteDeskAccessPolicy();
-  const allowed = isUserAllowedRemoteDesk(user, policy);
-  const canManagePolicy = canManageAccessPolicy(user);
+  const { searchParams } = new URL(request.url);
+  const targetUserId = searchParams.get("targetUserId")?.trim();
+
+  let effectiveUser: {
+    id?: string | null;
+    role?: string | null;
+    permissions?: string[];
+  } = user;
+
+  if (targetUserId && isAdminOrSuperadmin(user)) {
+    const targetDbUser = await prisma.adminUser.findUnique({
+      where: { id: targetUserId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        department: true,
+        area: true,
+        branchId: true,
+        permissions: true,
+      },
+    });
+    if (targetDbUser) {
+      let parsedPermissions: string[] = [];
+      if (Array.isArray(targetDbUser.permissions)) {
+        parsedPermissions = targetDbUser.permissions.map(String);
+      } else if (typeof targetDbUser.permissions === "string" && targetDbUser.permissions.trim()) {
+        try {
+          const parsed = JSON.parse(targetDbUser.permissions);
+          parsedPermissions = Array.isArray(parsed)
+            ? parsed.map(String)
+            : targetDbUser.permissions.split(",").map((p) => p.trim()).filter(Boolean);
+        } catch {
+          parsedPermissions = targetDbUser.permissions.split(",").map((p) => p.trim()).filter(Boolean);
+        }
+      }
+      effectiveUser = {
+        id: targetDbUser.id,
+        role: targetDbUser.role,
+        permissions: parsedPermissions,
+      };
+    }
+  }
+
+  const allowed = isUserAllowedRemoteDesk(effectiveUser, policy);
+  const canManagePolicy = canManageAccessPolicy(effectiveUser);
   const canManageDevices = canManagePolicy || (allowed && policy.allowAllManageDevices);
 
-  const { searchParams } = new URL(request.url);
   const includeUsers = searchParams.get("includeUsers") === "1" && canManagePolicy;
 
   let users: Array<{
@@ -80,6 +124,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (isSimulationReadOnlyRequest(request)) {
+    return NextResponse.json({ error: SIMULATION_READONLY_ERROR_MESSAGE }, { status: 403 });
+  }
   const { user } = await resolveRequestUser(request);
   if (!canManageAccessPolicy(user)) {
     return NextResponse.json({ error: "Admin or Settings permission required" }, { status: 403 });

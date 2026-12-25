@@ -1,12 +1,15 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { resolveRequestUser } from '@/lib/server-auth';
+import { resolveRequestUser, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
 const SETTING_KEY = 'marketing_calendar_events';
 
 async function authorizeMarketingEventsRequest(req: Request, requireWrite = false) {
+  if (requireWrite && isSimulationReadOnlyRequest(req)) {
+    return { error: SIMULATION_READONLY_ERROR_MESSAGE, status: 403 };
+  }
   const { user } = await resolveRequestUser(req);
   if (!user) {
     return { error: 'Unauthorized: Valid staff session required', status: 401 };

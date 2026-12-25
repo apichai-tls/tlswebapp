@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { addJobAction } from '@/actions/db';
-import { resolveRequestUser, runWithSessionToken } from '@/lib/server-auth';
+import { resolveRequestUser, runWithSessionToken, isSimulationReadOnlyRequest, SIMULATION_READONLY_ERROR_MESSAGE } from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: NextRequest) {
   try {
+    if (isSimulationReadOnlyRequest(request)) {
+      return NextResponse.json(
+        { error: SIMULATION_READONLY_ERROR_MESSAGE },
+        { status: 403 }
+      );
+    }
     const { user, explicitCredentialsProvided } = await resolveRequestUser(request);
     if (!user) {
       return NextResponse.json(
