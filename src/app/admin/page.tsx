@@ -1,13 +1,13 @@
 "use client";
 
-import { useState, useRef, useEffect, useMemo, useCallback } from "react";
+import { useState, useRef, useEffect, useMemo, useCallback, useDeferredValue } from "react";
 import { format } from "date-fns";
 import { motion, AnimatePresence } from "framer-motion";
 import { Logo } from "@/components/logo";
 import { ProtectedRoute } from "@/components/protected-route";
 import { useJobs } from "@/lib/use-jobs";
 import { useCustomers } from "@/lib/use-customers";
-import { jobStore, customerStore, calculateFee, shopStore, serviceStore, priceListStore, poiStore, settingsStore, walletApprovalStore, realtimeStore, getClosestShopIndex, type Job, type JobStatus, type LatLng, type ServiceType, type ServiceItem, type AdminNoteLog, type Customer, type CustomerCoupon, type WalletTransactionItem, shiftStore } from "@/lib/store";
+import { jobStore, customerStore, calculateFee, shopStore, serviceStore, priceListStore, poiStore, settingsStore, walletApprovalStore, realtimeStore, getClosestShopIndex, type Job, type JobStatus, type LatLng, type ServiceType, type ServiceItem, type AdminNoteLog, type Customer, type CustomerCoupon, type WalletTransactionItem, shiftStore, computeLiveShiftStats } from "@/lib/store";
 import { refreshDb, ensureDbLoaded, startRealtimeConnection, api } from "@/lib/api";
 import { getClosestShopByRoute } from "@/lib/map-api";
 import { useSyncExternalStore } from "react";
@@ -24,11 +24,24 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions } from "@/lib/utils";
+import { cleanProformaNumber, formatProformaNumber, generateProformaBaseNumber, generateReceiptNumber, safeCeil, roundGrandTotal, isWalletExpired, getWalletStatus, isJobFullyPaid, getJobPaymentBreakdown, isValidPhoneNumber, findMatchingCustomer, formatJobDisplayId, computeCartHash, resolveCustomerPhones, isThaiPhoneNumber, isPaidTodayOrYesterday, getJobPaymentDate, matchCustomerSearch, formatBaht, calculateRiderCommission, isRewashOrNoChargeJob, getRewashFromJobId, isNoRiderCommissionJob, isSplitDeliveryJob, isSplitDeliveryChildJob, getSplitDeliveryFromJobId, getJobPackingCounts, getJobProcessingBranchId, formatReceiptCustomerPhone, getCashSuggestions, isExpressIncludedInItemPrice, resolveFirstProformaIssuedAt } from "@/lib/utils";
+import {
+  THIRD_PARTY_VENDOR_OPTIONS,
+  isThirdPartyRiderId,
+  getThirdPartyVendorMeta,
+  getThirdPartyDisplayName,
+  parseJobThirdPartyInfo,
+  normalizeThirdPartyLegInfo,
+  isHttpUrl,
+  type ThirdPartyLegInfo,
+} from "@/lib/third-party-vendor";
+import dynamic from "next/dynamic";
 import { getActivePaymentChannels, getPaymentChannels, mapChannelNameToMethod } from "@/lib/payment-channels";
-import { OnlinePaymentDialog } from "@/components/online-payment-dialog";
-import { WisePaymentDialog } from "@/components/wise-payment-dialog";
+import { checkWiseJobPaymentStatusAction } from "@/actions/wise";
 import { AutoReceiptWorker } from "@/components/auto-receipt-worker";
+import { AutoRecurringWorker } from "@/components/auto-recurring-worker";
+import { enqueueBackgroundCapture } from "@/lib/background-capture-queue";
+import { extractTaskHandoverMode } from "@/lib/route-optimizer";
 import {
   isItemMatchingCategory,
   getCategoryLabel,
@@ -36,47 +49,77 @@ import {
   resolveEffectiveCategory,
   DEFAULT_PROMOTION_CAMPAIGNS,
   calculateInstantCampaignDiscount,
+  WINTER_BEDDING_PROMO_SERVICE_ID,
+  WINTER_BEDDING_PROMO_PRICE,
+  WINTER_BEDDING_CAMPAIGN_ID,
+  isWinterBeddingPromoItem,
+  cartHasWinterBeddingPromo,
+  hasCustomerUsedWinterBeddingPromo,
   type PromotionCampaign,
   type InstantRuleConfig,
 } from "@/lib/promotions";
-
 
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PhoneInput } from "@/components/ui/phone-input";
 import { LocationInput } from "@/components/location-input";
 import { AdminDashboard } from "@/components/admin-dashboard";
-import { AdminAllJobs } from "@/components/admin-all-jobs";
-import { AdminRiders } from "@/components/admin-riders";
 import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { AdminLiveMap } from "@/components/map-loader";
-import { AdminPOS } from "@/components/admin-pos";
-import { AdminServiceMenu } from "@/components/admin-service-menu";
-import { AdminCRM } from "@/components/admin-crm";
-import { AdminCustomerDialog } from "@/components/admin-customer-dialog";
-import { AdminCustomerProfileModal } from "@/components/admin-customer-profile-modal";
-import { AdminCustomerVouchersDialog } from "@/components/admin-customer-vouchers-dialog";
-import { AdminSettings } from "@/components/admin-settings";
-import { AdminUsers } from "@/components/admin-users";
-import { AdminDispatch } from "@/components/admin-dispatch";
-import { AdminVerify } from "@/components/admin-verify";
-import { AdminLogs } from "@/components/admin-logs";
-import { AdminReports } from "@/components/admin-reports";
-import { AdminPettyCash } from "@/components/admin-petty-cash";
-import { AdminBuildingReport } from "@/components/admin-building-report";
-import { AdminMarketing } from "@/components/admin-marketing";
-import { AdminTopSpenders } from "@/components/admin-top-spenders";
-import { AdminTasks, prefetchTasksData } from "@/components/admin-tasks";
+import { FitScreenToggle } from "@/components/fit-screen-toggle";
 import { NotificationBell } from "@/components/notification-bell";
-import { TopUpDialog } from "@/components/top-up-dialog";
-import { RefundCorrectDialog } from "@/components/refund-correct-dialog";
-import { SplitPaymentDialog, type SplitPaymentLine } from "@/components/split-payment-dialog";
-import AdminFeeCalculator from "@/components/admin-fee-calculator";
-import AdminPoiManager from "@/components/admin-poi-manager";
+import { JobCustomerChatPanel } from "@/components/job-customer-chat-panel";
+import type { SplitPaymentLine } from "@/components/split-payment-dialog";
+import type { CalculatorOrderPayload } from "@/components/admin-fee-calculator";
+
+const TabLoadingFallback = () => (
+  <div className="flex items-center justify-center py-24 text-slate-400 text-sm font-medium gap-2">
+    <span className="h-4 w-4 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
+    <span>กำลังโหลดข้อมูล...</span>
+  </div>
+);
+
+const AdminAllJobs = dynamic(() => import("@/components/admin-all-jobs").then((m) => m.AdminAllJobs), { ssr: false, loading: TabLoadingFallback });
+const AdminRiders = dynamic(() => import("@/components/admin-riders").then((m) => m.AdminRiders), { ssr: false, loading: TabLoadingFallback });
+const AdminPOS = dynamic(() => import("@/components/admin-pos").then((m) => m.AdminPOS), { ssr: false, loading: TabLoadingFallback });
+const AdminServiceMenu = dynamic(() => import("@/components/admin-service-menu").then((m) => m.AdminServiceMenu), { ssr: false, loading: TabLoadingFallback });
+const AdminPriceLists = dynamic(() => import("@/components/admin-price-lists").then((m) => m.AdminPriceLists), { ssr: false, loading: TabLoadingFallback });
+const AdminCRM = dynamic(() => import("@/components/admin-crm").then((m) => m.AdminCRM), { ssr: false, loading: TabLoadingFallback });
+const AdminSettings = dynamic(() => import("@/components/admin-settings").then((m) => m.AdminSettings), { ssr: false, loading: TabLoadingFallback });
+const AdminRemoteDesk = dynamic(() => import("@/components/admin-remote-desk").then((m) => m.AdminRemoteDesk), { ssr: false, loading: TabLoadingFallback });
+const RemoteDeskHeaderWidget = dynamic(() => import("@/components/remote-desk-header-widget").then((m) => m.RemoteDeskHeaderWidget), { ssr: false });
+const AdminUsers = dynamic(() => import("@/components/admin-users").then((m) => m.AdminUsers), { ssr: false, loading: TabLoadingFallback });
+const AdminDispatch = dynamic(() => import("@/components/admin-dispatch").then((m) => m.AdminDispatch), { ssr: false, loading: TabLoadingFallback });
+const AdminVerify = dynamic(() => import("@/components/admin-verify").then((m) => m.AdminVerify), { ssr: false, loading: TabLoadingFallback });
+const AdminLogs = dynamic(() => import("@/components/admin-logs").then((m) => m.AdminLogs), { ssr: false, loading: TabLoadingFallback });
+const AdminReports = dynamic(() => import("@/components/admin-reports").then((m) => m.AdminReports), { ssr: false, loading: TabLoadingFallback });
+const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false, loading: TabLoadingFallback });
+const AdminReconciliation = dynamic(() => import("@/components/admin-reconciliation").then((m) => m.AdminReconciliation), { ssr: false, loading: TabLoadingFallback });
+const AdminBuildingReport = dynamic(() => import("@/components/admin-building-report").then((m) => m.AdminBuildingReport), { ssr: false, loading: TabLoadingFallback });
+const AdminHotels = dynamic(() => import("@/components/admin-hotels").then((m) => m.AdminHotels), { ssr: false, loading: TabLoadingFallback });
+const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then((m) => m.AdminMarketing), { ssr: false, loading: TabLoadingFallback });
+const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
+const AdminTasks = dynamic(() => import("@/components/admin-tasks").then((m) => m.AdminTasks), { ssr: false, loading: TabLoadingFallback });
+const AdminAiBrain = dynamic(() => import("@/components/admin-ai-brain").then((m) => m.AdminAiBrain), { ssr: false, loading: TabLoadingFallback });
+const AdminAiCopilot = dynamic(() => import("@/components/admin-ai-copilot").then((m) => m.AdminAiCopilot), { ssr: false });
+const AdminSuppliesOrders = dynamic(() => import("@/components/admin-supplies-orders").then((m) => m.AdminSuppliesOrders), { ssr: false, loading: TabLoadingFallback });
+const AdminSocialInbox = dynamic(() => import("@/components/admin-social-inbox").then((m) => m.AdminSocialInbox), { ssr: false, loading: TabLoadingFallback });
+const AdminFeeCalculator = dynamic(() => import("@/components/admin-fee-calculator"), { ssr: false, loading: TabLoadingFallback });
+const AdminPoiManager = dynamic(() => import("@/components/admin-poi-manager"), { ssr: false, loading: TabLoadingFallback });
+
+const AdminCustomerDialog = dynamic(() => import("@/components/admin-customer-dialog").then((m) => m.AdminCustomerDialog), { ssr: false });
+const AdminCustomerProfileModal = dynamic(() => import("@/components/admin-customer-profile-modal").then((m) => m.AdminCustomerProfileModal), { ssr: false });
+const AdminCustomerVouchersDialog = dynamic(() => import("@/components/admin-customer-vouchers-dialog").then((m) => m.AdminCustomerVouchersDialog), { ssr: false });
+const TopUpDialog = dynamic(() => import("@/components/top-up-dialog").then((m) => m.TopUpDialog), { ssr: false });
+const RefundCorrectDialog = dynamic(() => import("@/components/refund-correct-dialog").then((m) => m.RefundCorrectDialog), { ssr: false });
+const SplitPaymentDialog = dynamic(() => import("@/components/split-payment-dialog").then((m) => m.SplitPaymentDialog), { ssr: false });
+const WisePaymentDialog = dynamic(() => import("@/components/wise-payment-dialog").then((m) => m.WisePaymentDialog), { ssr: false });
+const OnlinePaymentDialog = dynamic(() => import("@/components/online-payment-dialog").then((m) => m.OnlinePaymentDialog), { ssr: false });
 
 import { MultiImageUploader, type MultiImageUploaderRef } from "@/components/ui/multi-image-uploader";
-import { addJobLogAction, unlockPaidJobAction, getCustomerCouponsAction, getCustomerJobsAction, splitJobDeliveryAction, getPromotionCampaignsAction } from "@/actions/db";
+import { addJobLogAction, unlockPaidJobAction, getCustomerCouponsAction, getCustomerJobsAction, splitJobDeliveryAction, getPromotionCampaignsAction, getPettyCashPendingApprovalCountAction } from "@/actions/db";
 import { createTaxInvoiceTaskForJobAction } from "@/actions/tasks";
+import { checkJobOnlinePaymentStatusAction } from "@/actions/online-payment";
 import { useRiders } from "@/lib/use-riders";
 import {
   Plus,
@@ -103,11 +146,13 @@ import {
   X,
   CreditCard,
   Tag,
+  SlidersHorizontal,
   Search, UserPlus,
   ShoppingCart,
   Zap,
   LogOut,
   Settings,
+  Monitor,
   CalendarClock,
   Calculator,
   BarChart3,
@@ -134,6 +179,7 @@ import {
   Menu,
   Printer,
   Banknote,
+  Scale,
   PackageOpen,
   ExternalLink,
   Wallet,
@@ -153,17 +199,20 @@ import {
   ChevronUp,
   ChevronDown,
   Columns,
+  Image as ImageIcon,
+  Brain,
 } from "lucide-react";
 
 import Link from "next/link";
 import { toast } from "sonner";
 import { useAuth } from "@/providers/auth-provider";
-
-const getCommissionRate = (settings: Record<string, string> | undefined | null) => {
-  if (!settings) return 2;
-  const val = parseFloat(settings.riderCommissionPerKm);
-  return isNaN(val) ? 2 : val;
-};
+import { ServiceItemVisual } from "@/components/service-item-visual";
+import {
+  LaundryChecklistDialog,
+  AdminLaundryChecklistBoard,
+  parseJobChecklist,
+  getStageMeta,
+} from "@/components/admin-laundry-checklist";
 
 const statusConfig: Record<string, { label: string; className: string }> = {
   pending: {
@@ -229,8 +278,9 @@ const rowVariant = {
   animate: { opacity: 1, x: 0, transition: { duration: 0.3, ease: [0, 0, 0.2, 1] as const } },
 };
 
-import { ThermalReceiptDialog, formatJobToReceiptData } from "@/components/thermal-receipt-dialog";
-import { A5ReceiptDialog } from "@/components/a5-receipt-dialog";
+import { formatJobToReceiptData } from "@/components/thermal-receipt-dialog";
+const ThermalReceiptDialog = dynamic(() => import("@/components/thermal-receipt-dialog").then((m) => m.ThermalReceiptDialog), { ssr: false });
+const A5ReceiptDialog = dynamic(() => import("@/components/a5-receipt-dialog").then((m) => m.A5ReceiptDialog), { ssr: false });
 export default function AdminPage() {
   return (
     <ProtectedRoute allowedRole="non-rider">
@@ -296,7 +346,19 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "hotels" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
+  useEffect(() => {
+    if (activeTab === "inbox" && !hasOpenedInbox) {
+      setHasOpenedInbox(true);
+    }
+  }, [activeTab, hasOpenedInbox]);
+  const canAccessAiBrain = Boolean(
+    user?.role === "admin" ||
+    user?.role === "superadmin" ||
+    user?.department === "management"
+  );
+  const [showChecklistModal, setShowChecklistModal] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showTopUpDialog, setShowTopUpDialog] = useState(false);
@@ -304,33 +366,59 @@ function AdminPageContent() {
   const [refundJob, setRefundJob] = useState<Job | null>(null);
   const pendingWalletMap = useSyncExternalStore(walletApprovalStore.subscribe, walletApprovalStore.getSnapshot, walletApprovalStore.getSnapshot);
   const canApproveWallet = Boolean(user?.permissions?.includes('approve-wallet') || user?.role === 'admin');
+  const canApprovePettyCash = Boolean(
+    user?.role === 'admin' ||
+    user?.role === 'superadmin' ||
+    user?.role === 'accounting' ||
+    user?.permissions?.includes('approve-petty-cash')
+  );
+  const [pettyCashPendingCount, setPettyCashPendingCount] = useState(0);
   const canRefund = Boolean(user?.permissions?.includes('refund-job') || user?.role === 'admin');
 
   useEffect(() => {
     walletApprovalStore.refreshPendingMap().catch(() => {});
   }, []);
 
-  // Pre-warm tasks data in background after login/hydration to ensure 0ms instant tab opening
   useEffect(() => {
-    if (user) {
-      const timer = setTimeout(() => {
-        prefetchTasksData({
-          id: user.id,
-          role: user.role,
-          isDepartmentHead: user.isDepartmentHead,
-          department: user.department,
-        }).catch(() => {});
-      }, 1500);
-      return () => clearTimeout(timer);
+    if (!canApprovePettyCash) {
+      setPettyCashPendingCount(0);
+      return;
     }
-  }, [user?.id, user?.role, user?.department, user?.isDepartmentHead]);
+    let cancelled = false;
+    const fetchCount = () => {
+      getPettyCashPendingApprovalCountAction()
+        .then((res) => {
+          if (!cancelled && res?.success) {
+            setPettyCashPendingCount(res.total || 0);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchCount();
+    const timer = setInterval(fetchCount, 60000);
+    const onUpdated = () => fetchCount();
+    window.addEventListener("petty-cash-updated", onUpdated);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("petty-cash-updated", onUpdated);
+    };
+  }, [canApprovePettyCash]);
 
   // Restore tab from URL hash/query param, or auto-navigate to first accessible tab for this user
   useEffect(() => {
+    if (user?.role === 'rider') {
+      const canLiveDispatch = Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+      if (canLiveDispatch) {
+        setActiveTab('dispatch');
+      }
+      return;
+    }
+
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "customers", "settings", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "building-report", "marketing", "top-spenders", "tasks"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "remote-desk", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "hotels", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -354,12 +442,16 @@ function AdminPageContent() {
     }
 
     // For all other roles: jump to the first tab they have access to (default is dashboard)
-    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks"> = [
-      "dashboard", "jobs", "dispatch", "pos", "customers", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "users", "activity-logs"
+    const tabOrder: Array<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check"> = [
+      "dashboard", "jobs", "item-check", "dispatch", "pos", "customers", "inbox", "services", "map", "riders", "calculator", "tasks", "reports", "petty-cash", "marketing", "settings", "remote-desk", "users", "activity-logs", "supplies"
     ];
     const hasPermission = (key: string) => {
+      if (user.role === 'rider') {
+        return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+      }
       if (user.role === 'admin') return true;
-      if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois') return true;
+      if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'item-check') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
       return user.permissions?.includes(key) ?? false;
     };
@@ -367,34 +459,14 @@ function AdminPageContent() {
     if (firstTab) setActiveTab(firstTab);
   }, [user]);
 
-  // Real-time SSE handles live order updates in <1s.
-  // Only poll /api/db when viewing Live Rider GPS Map (15s), and run a lightweight delta + version check every 30s.
+  // Real-time SSE handles live order updates in <1s; AuthProvider already polls /api/version.
+  // Only run a lightweight delta check when SSE is disconnected or on periodic fallback.
   useEffect(() => {
-    let tickCount = 0;
-    const intervalMs = activeTab === "map" ? 15000 : 30000;
+    const intervalMs = activeTab === "map" ? 20000 : 45000;
 
     const interval = setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      tickCount++;
-
-      // Check server build version every ~60s
-      if (tickCount % 2 === 0) {
-        fetch('/api/version', { cache: 'no-store' })
-          .then(res => res.ok ? res.json() : null)
-          .then(data => {
-            if (data?.buildTime && clientBuildTime && data.buildTime !== clientBuildTime) {
-              setIsVersionOutdated(true);
-              if (!dialogOpenRef.current && !isSubmittingRef.current) {
-                Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); });
-              }
-            }
-          })
-          .catch(() => {});
-      }
-
-      if (activeTab === "map") {
-        refreshDb();
-      } else if (tickCount % 2 === 0 || realtimeStore.getSnapshot().connectionStatus !== "connected") {
+      if (activeTab === "map" || realtimeStore.getSnapshot().connectionStatus !== "connected") {
         api.reconcileDelta().catch(() => {});
       }
     }, intervalMs);
@@ -402,7 +474,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "customers" | "settings" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "building-report" | "marketing" | "top-spenders" | "tasks") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "hotels" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -424,16 +496,46 @@ function AdminPageContent() {
   const [onlinePaymentJob, setOnlinePaymentJob] = useState<Job | null>(null);
   const [wisePaymentJob, setWisePaymentJob] = useState<Job | any | null>(null);
   const [isStartingBeamPayment, setIsStartingBeamPayment] = useState(false);
+  const [proformaConfirmModal, setProformaConfirmModal] = useState<{
+    open: boolean;
+    source: "button" | "save_changes";
+    isNewRevision: boolean;
+    proformaNumber: string;
+    targetRevision: number;
+    totalAmount: number;
+    itemCount: number;
+  } | null>(null);
   const [isVersionOutdated, setIsVersionOutdated] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if ((window as any).__tlsVersionOutdated) {
+      setIsVersionOutdated(true);
+    }
+    const onVersionOutdated = () => setIsVersionOutdated(true);
+    window.addEventListener("tls:version-outdated", onVersionOutdated);
+    return () => window.removeEventListener("tls:version-outdated", onVersionOutdated);
+  }, []);
   const [saveError, setSaveError] = useState<string | null>(null);
   const clientBuildTime = process.env.NEXT_PUBLIC_BUILD_TIME;
   const dialogOpenRef = useRef(dialogOpen);
   dialogOpenRef.current = dialogOpen;
   const editingJobIdRef = useRef(editingJobId);
   editingJobIdRef.current = editingJobId;
-  const activeJob = editingJobId ? jobs.find(j => j.id === editingJobId) : null;
+  const originalJobRef = useRef<Job | null>(null);
+  const activeJob = editingJobId
+    ? (jobs.find(j => j.id === editingJobId) ||
+       jobStore.getSnapshot().find(j => j.id === editingJobId) ||
+       (originalJobRef.current?.id === editingJobId ? originalJobRef.current : null))
+    : null;
   const [showJobLogs, setShowJobLogs] = useState(false);
-  const [modalLayoutCols, setModalLayoutCols] = useState<"4" | "2">("4");
+  const [modalLayoutCols, setModalLayoutCols] = useState<"5" | "4" | "2">("5");
+  const [mobileEditSection, setMobileEditSection] = useState<"info" | "map" | "items" | "pay" | "chat">("info");
+  const editJobScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (dialogOpen) {
+      setMobileEditSection("info");
+    }
+  }, [dialogOpen]);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [editingSubStatus, setEditingSubStatus] = useState<"billing" | "wash" | "dry" | "iron" | "ready" | null>(null);
   const [laundryTypes, setLaundryTypes] = useState<string[]>([]);
@@ -446,10 +548,22 @@ function AdminPageContent() {
   const [selectedMemberId, setSelectedMemberId] = useState("");
   const [customerPriceListId, setCustomerPriceListId] = useState<string | null>(null);
 
+  const deferredCustomerSearchQuery = useDeferredValue(customerSearchQuery);
+  const deferredCustomerName = useDeferredValue(customerName);
+  const deferredCustomerPhone = useDeferredValue(customerPhone);
+
   const filteredCustomers = useMemo(() => {
-    if (!customerSearchQuery.trim()) return [];
-    return customers.filter(c => matchCustomerSearch(c, customerSearchQuery));
-  }, [customerSearchQuery, customers]);
+    const q = deferredCustomerSearchQuery.trim();
+    if (!q) return [];
+    const results: Customer[] = [];
+    for (let i = 0; i < customers.length; i++) {
+      if (matchCustomerSearch(customers[i], q)) {
+        results.push(customers[i]);
+        if (results.length >= 50) break;
+      }
+    }
+    return results;
+  }, [deferredCustomerSearchQuery, customers]);
   
   const [pickupLoc, setPickupLoc] = useState("");
   const [pickupCoords, setPickupCoords] = useState<LatLng | null>(null);
@@ -596,8 +710,16 @@ function AdminPageContent() {
     return true;
   };
 
-  const updateClosestStoreAsync = async (coords: LatLng | null | undefined, address?: string) => {
-    if (!isRealCustomerCoords(coords, address) || !coords) return;
+  const updateClosestStoreAsync = async (coords: LatLng | null | undefined, address?: string, fallbackBranchId?: string | null) => {
+    if (!isRealCustomerCoords(coords, address) || !coords) {
+      if (fallbackBranchId && String(fallbackBranchId).trim().toUpperCase() !== "ONLINE") {
+        const fbIdx = shopLocations.findIndex(s => s.id === fallbackBranchId);
+        if (fbIdx >= 0) {
+          setSelectedStoreIndex(fbIdx);
+        }
+      }
+      return;
+    }
     try {
       const closestId = await getClosestShopByRoute(coords, shopLocations, address);
       if (closestId) {
@@ -629,6 +751,9 @@ function AdminPageContent() {
   const [deliveryScheduledTime, setDeliveryScheduledTime] = useState(format(roundToNearest30(new Date(Date.now() + 86400000)), "yyyy-MM-dd'T'HH:mm"));
   const [pickupRiderId, setPickupRiderId] = useState("");
   const [deliveryRiderId, setDeliveryRiderId] = useState("");
+  const emptyThirdPartyLeg = { vendorName: "", trackingUrl: "", cost: "" };
+  const [pickupThirdParty, setPickupThirdParty] = useState(emptyThirdPartyLeg);
+  const [deliveryThirdParty, setDeliveryThirdParty] = useState(emptyThirdPartyLeg);
   const [bagImageUrls, setBagImageUrls] = useState<string[]>([]);
   const [billImageUrls, setBillImageUrls] = useState<string[]>([]);
   const [pickupProofImageUrls, setPickupProofImageUrls] = useState<string[]>([]);
@@ -781,10 +906,7 @@ function AdminPageContent() {
             (originalJobRef.current as any).adminNotesJson = updated.adminNotesJson;
             (originalJobRef.current as any).updatedAt = updated.updatedAt;
           }
-          api.optimisticUpdate(editingJobId, {
-            adminNotesJson: updated.adminNotesJson,
-            updatedAt: updated.updatedAt,
-          } as any);
+          api.applyServerJob(updated, undefined, { clearSaveState: true });
           jobStore.notify();
         }
       } catch (err) {
@@ -837,6 +959,27 @@ function AdminPageContent() {
   };
 
 
+  const handlePasteAdminNoteImage = (e: React.ClipboardEvent) => {
+    if (isUploadingNote) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.indexOf("image") !== -1) {
+        const file = items[i].getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      setShowNoteUploader(true);
+      setTimeout(() => {
+        noteUploaderRef.current?.addFiles?.(imageFiles);
+      }, 20);
+    }
+  };
+
   const handleSendAdminLog = async () => {
     if (isSendingNoteRef.current) return;
     const hasPendingImages = noteUploaderRef.current && noteUploaderRef.current.getPendingFilesCount() > 0;
@@ -863,9 +1006,9 @@ function AdminPageContent() {
       setIsUploadingNote(false);
     }
   };
-  const [isPickupLobby, setIsPickupLobby] = useState(false);
+  const [isPickupLobby, setIsPickupLobby] = useState(true);
   const [isPickupMeet, setIsPickupMeet] = useState(false);
-  const [isDeliveryLobby, setIsDeliveryLobby] = useState(false);
+  const [isDeliveryLobby, setIsDeliveryLobby] = useState(true);
   const [isDeliveryMeet, setIsDeliveryMeet] = useState(false);
   const [hasHanger, setHasHanger] = useState(false);
   const [hangerCount, setHangerCount] = useState<number>(0);
@@ -993,7 +1136,7 @@ function AdminPageContent() {
   const draftJobRequestIdRef = useRef<string>("");
 
   const stripRoomSuffix = useCallback((loc: string) => {
-    return (loc || "").replace(/(?:\s*\(Room\s*[^)]*\))+$/i, "").trim();
+    return (loc || "").replace(/(?:\s*\(Room\s*(?:[^()]|\([^)]*\))*\))+$/i, "").trim();
   }, []);
 
   // Persist in-flight job updates to sessionStorage so clicking Refresh during a slow save never loses edits
@@ -1062,6 +1205,9 @@ function AdminPageContent() {
   const [serviceWeight, setServiceWeight] = useState(2);
   
   const getServicePrice = useCallback((service: ServiceItem, customer: Customer | null = selectedProfileCustomer, plId: string | null = customerPriceListId) => {
+    if (isWinterBeddingPromoItem(service)) {
+      return WINTER_BEDDING_PROMO_PRICE;
+    }
     const targetPlId = plId || customer?.priceListId;
     if (targetPlId && targetPlId !== "regular") {
       const customPl = priceLists.find(pl => pl.id === targetPlId);
@@ -1122,16 +1268,40 @@ function AdminPageContent() {
   const billUploaderRef = useRef<MultiImageUploaderRef>(null);
   const pickupUploaderRef = useRef<MultiImageUploaderRef>(null);
   const deliveryUploaderRef = useRef<MultiImageUploaderRef>(null);
-  const originalJobRef = useRef<Job | null>(null);
 
   const handleLogout = async () => {
     await logout();
     window.location.href = "/login";
   };
 
+  const [remoteDeskAllowed, setRemoteDeskAllowed] = useState<boolean>(true);
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    fetch("/api/remote-desk/access", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.allowed === "boolean") {
+          setRemoteDeskAllowed(data.allowed);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, activeTab]);
+
   const hasAccess = (key: string) => {
+    if (key === 'remote-desk') {
+      if (user?.role === 'admin' || (user?.role as string) === 'superadmin') return true;
+      return remoteDeskAllowed;
+    }
+    if (user?.role === 'rider') {
+      return key === 'dispatch' && Boolean(user?.permissions?.includes('auto-assign-live') || user?.permissions?.includes('auto-assign-manage'));
+    }
     if (user?.role === 'admin') return true;
-    if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois') return true;
+    if (key === 'dashboard' || key === 'tasks' || key === 'calculator' || key === 'pois' || key === 'supplies' || key === 'inbox') return true;
+    if (key === 'reconciliation') return Boolean(user?.role === 'accounting' || user?.department === 'accounting' || user?.department === 'management' || user?.permissions?.includes('reports') || user?.permissions?.includes('petty-cash') || user?.permissions?.includes('reconciliation'));
     if (key === 'building-report' || key === 'top-spenders') return Boolean(user?.permissions?.includes('reports') || user?.permissions?.includes('marketing') || user?.permissions?.includes('customers') || user?.permissions?.includes('building-report') || user?.permissions?.includes('top-spenders'));
     return user?.permissions?.includes(key) ?? false;
   };
@@ -1163,30 +1333,39 @@ function AdminPageContent() {
 
 
 
-  const pendingCount = jobs.filter((j) => j.status === "pending").length;
-  const completedCount = jobs.filter((j) => j.status === "completed").length;
+  const pendingCount = useMemo(
+    () => jobs.reduce((acc, j) => (j.status === "pending" ? acc + 1 : acc), 0),
+    [jobs]
+  );
+  const completedCount = useMemo(
+    () => jobs.reduce((acc, j) => (j.status === "completed" ? acc + 1 : acc), 0),
+    [jobs]
+  );
 
-  // Map markers from active jobs (non-completed)
-  const mapMarkers: MapMarker[] = jobs
-    .filter((j) => j.status !== "completed")
-    .map((j) => ({
-      id: j.id,
-      label: j.id,
-      pickup: j.pickupCoords,
-      dropoff: j.dropoffCoords,
-      pickupLabel: j.pickupLocation,
-      dropoffLabel: j.dropoffLocation,
-      status: j.status,
-    }));
+  // Map markers from active jobs (computed ONLY when map tab is open to avoid keystroke re-allocations)
+  const mapMarkers: MapMarker[] = useMemo(() => {
+    if (activeTab !== "map") return [];
+    return jobs
+      .filter((j) => j.status !== "completed")
+      .map((j) => ({
+        id: j.id,
+        label: j.id,
+        pickup: j.pickupCoords,
+        dropoff: j.dropoffCoords,
+        pickupLabel: j.pickupLocation,
+        dropoffLabel: j.dropoffLocation,
+        status: j.status,
+      }));
+  }, [jobs, activeTab]);
 
 
   const isPaidJob = editingJobId ? (() => {
-    const j = jobs.find(job => job.id === editingJobId) || jobStore.getSnapshot().find(job => job.id === editingJobId);
+    const j = activeJob;
     if (isRewashJob || isRewashOrNoChargeJob(j)) return false;
     return isJobFullyPaid(j);
   })() : false;
   const isCancelledJob = Boolean(editingJobId && (() => {
-    const j = jobs.find(job => job.id === editingJobId) || jobStore.getSnapshot().find(job => job.id === editingJobId);
+    const j = activeJob;
     return j?.status === "cancel" || (j?.status as string) === "cancelled";
   })());
   const isPricingLocked = isPaidJob;
@@ -1293,7 +1472,62 @@ function AdminPageContent() {
           if (JSON.stringify(currentCartSimple) !== JSON.stringify(origCartSimple)) {
             conflicts.push("Order Items");
           } else {
+            const freshList = Array.isArray(freshJob.items) ? freshJob.items : [];
+            const mappedFreshCart = freshList.map((item: any) => ({
+              id: item.serviceId || item.id || Math.random().toString(),
+              name: item.name,
+              nameEn: item.nameEn || item.name,
+              quantity: item.quantity || 1,
+              price: item.price || 0,
+              basePrice: item.basePrice !== undefined ? item.basePrice : (item.price || 0),
+              category: item.category || "",
+              unit: item.unit || "pcs",
+            }));
+            setDialogCart(mappedFreshCart);
             orig.items = freshJob.items;
+            orig.itemsJson = (freshJob as any).itemsJson;
+            orig.totalAmount = freshJob.totalAmount;
+            orig.serviceType = freshJob.serviceType;
+            orig.laundryTypes = freshJob.laundryTypes;
+          }
+        }
+
+        // 7b. Location & Delivery Fee
+        if (
+          (freshJob.pickupLocation || "") !== (orig.pickupLocation || "") ||
+          (freshJob.dropoffLocation || "") !== (orig.dropoffLocation || "") ||
+          Number(freshJob.fee || 0) !== Number(orig.fee || 0)
+        ) {
+          const parseSyncRoom = (loc: string) => {
+            const match = (loc || "").match(/^(.*?)(?:\s*\(Room\s*((?:[^()]|\([^)]*\))*)\))+$/i);
+            if (match) return { base: match[1].trim(), room: (match[2] || "").trim() };
+            return { base: loc || "", room: "" };
+          };
+          const origP = parseSyncRoom(orig.pickupLocation || "");
+          const isLocalAddressUnmodified =
+            pickupLoc.trim() === origP.base.trim() &&
+            (!origP.room || pickupRoom.trim() === origP.room.trim());
+          if (isLocalAddressUnmodified) {
+            const freshP = parseSyncRoom(freshJob.pickupLocation || "");
+            const freshD = parseSyncRoom(freshJob.dropoffLocation || "");
+            setPickupLoc(freshP.base);
+            if (freshP.room) setPickupRoom(freshP.room);
+            if (freshJob.pickupCoords) setPickupCoords(freshJob.pickupCoords);
+            setDeliveryLoc(freshD.base);
+            if (freshD.room) setDeliveryRoom(freshD.room);
+            if (freshJob.dropoffCoords) setDeliveryCoords(freshJob.dropoffCoords);
+            if (freshJob.pickupDistance !== undefined) setPickupDist(freshJob.pickupDistance);
+            if (freshJob.deliveryDistance !== undefined) setDeliveryDist(freshJob.deliveryDistance);
+            setEditingFeeLock(freshJob.fee ?? null);
+            orig.pickupLocation = freshJob.pickupLocation;
+            orig.dropoffLocation = freshJob.dropoffLocation;
+            orig.pickupCoords = freshJob.pickupCoords;
+            orig.dropoffCoords = freshJob.dropoffCoords;
+            orig.pickupDistance = freshJob.pickupDistance;
+            orig.deliveryDistance = freshJob.deliveryDistance;
+            orig.pickupCommission = freshJob.pickupCommission;
+            orig.deliveryCommission = freshJob.deliveryCommission;
+            orig.fee = freshJob.fee;
             orig.totalAmount = freshJob.totalAmount;
           }
         }
@@ -1306,10 +1540,11 @@ function AdminPageContent() {
           return format(roundToNearest30(d), "yyyy-MM-dd'T'HH:mm");
         };
         const freshPickupStr = toSchedStr(freshJob.pickupScheduledAt || freshJob.scheduledAt);
-        const origPickupStr = toSchedStr(orig.pickupScheduledAt || orig.scheduledAt);
+        const origPickupStr = orig._initialPickupTimeStr || toSchedStr(orig.pickupScheduledAt || orig.scheduledAt);
         if (freshPickupStr && freshPickupStr !== origPickupStr) {
           if (!pickupScheduledTime || pickupScheduledTime === origPickupStr) {
             setPickupScheduledTime(freshPickupStr);
+            orig._initialPickupTimeStr = freshPickupStr;
             orig.pickupScheduledAt = freshJob.pickupScheduledAt;
             orig.pickupScheduledEndAt = freshJob.pickupScheduledEndAt;
             orig.scheduledAt = freshJob.scheduledAt;
@@ -1319,10 +1554,11 @@ function AdminPageContent() {
         }
 
         const freshDeliveryStr = toSchedStr(freshJob.deliveryScheduledAt);
-        const origDeliveryStr = toSchedStr(orig.deliveryScheduledAt);
+        const origDeliveryStr = orig._initialDeliveryTimeStr || toSchedStr(orig.deliveryScheduledAt);
         if (freshDeliveryStr && freshDeliveryStr !== origDeliveryStr) {
           if (!deliveryScheduledTime || deliveryScheduledTime === origDeliveryStr) {
             setDeliveryScheduledTime(freshDeliveryStr);
+            orig._initialDeliveryTimeStr = freshDeliveryStr;
             orig.deliveryScheduledAt = freshJob.deliveryScheduledAt;
             orig.deliveryScheduledEndAt = freshJob.deliveryScheduledEndAt;
           } else if (deliveryScheduledTime !== freshDeliveryStr) {
@@ -1428,6 +1664,7 @@ function AdminPageContent() {
   useEffect(() => {
     if (user) {
       shiftStore.fetchActiveShift(user.id, activeShopConfig?.id);
+      shiftStore.getOpenShifts();
     }
   }, [user, activeShopConfig?.id]);
 
@@ -1440,13 +1677,9 @@ function AdminPageContent() {
 
   const isShiftDateFromPreviousDay = useCallback((shift?: { openedAt?: Date | string | null } | null) => {
     if (!shift?.openedAt) return false;
-    const openedDate = new Date(shift.openedAt);
-    const today = new Date();
-    return (
-      openedDate.getFullYear() !== today.getFullYear() ||
-      openedDate.getMonth() !== today.getMonth() ||
-      openedDate.getDate() !== today.getDate()
-    );
+    const openedDateStr = new Date(shift.openedAt).toLocaleDateString("en-CA", { timeZone: "Asia/Bangkok" });
+    const todayDateStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Bangkok" });
+    return openedDateStr !== todayDateStr;
   }, []);
 
   const currentDialogBranchShift = useMemo(
@@ -1455,27 +1688,74 @@ function AdminPageContent() {
   );
 
   const isShiftFromPreviousDay = useMemo(
-    () => isShiftDateFromPreviousDay(currentDialogBranchShift || activeShift),
-    [isShiftDateFromPreviousDay, currentDialogBranchShift, activeShift]
+    () => isShiftDateFromPreviousDay(currentDialogBranchShift),
+    [isShiftDateFromPreviousDay, currentDialogBranchShift]
   );
 
   const hasValidActiveShift = !!currentDialogBranchShift && !isShiftFromPreviousDay;
 
+  // Fallback Open / Close Shift Modal state when activeTab !== "jobs" (e.g. Kanban / Dashboard)
+  const [globalShiftModalBranchId, setGlobalShiftModalBranchId] = useState<string | null>(null);
+  const [isGlobalOpenShiftOpen, setIsGlobalOpenShiftOpen] = useState(false);
+  const [isGlobalCloseShiftOpen, setIsGlobalCloseShiftOpen] = useState(false);
+  const [globalStartingCash, setGlobalStartingCash] = useState("");
+  const [globalOpenShiftNotes, setGlobalOpenShiftNotes] = useState("");
+  const [globalActualCash, setGlobalActualCash] = useState("");
+  const [globalCloseShiftNotes, setGlobalCloseShiftNotes] = useState("");
+  const [isGlobalShiftSubmitting, setIsGlobalShiftSubmitting] = useState(false);
+
+  const globalTargetBranch = useMemo(() => {
+    if (globalShiftModalBranchId) {
+      return shopLocations.find(s => s.id === globalShiftModalBranchId) || activeShopConfig;
+    }
+    return activeShopConfig;
+  }, [globalShiftModalBranchId, shopLocations, activeShopConfig]);
+
+  const globalTargetShift = useMemo(
+    () => getBranchOpenShift(globalTargetBranch?.id) || currentDialogBranchShift,
+    [getBranchOpenShift, globalTargetBranch?.id, currentDialogBranchShift]
+  );
+
+  const globalShiftStats = useMemo(
+    () => (isGlobalCloseShiftOpen ? computeLiveShiftStats(globalTargetShift, jobs) : computeLiveShiftStats(null, [])),
+    [isGlobalCloseShiftOpen, globalTargetShift, jobs]
+  );
+
+  useEffect(() => {
+    if (activeTab === "jobs") return;
+    const handleGlobalShiftEvent = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (!detail) return;
+      if (detail.branchId) {
+        setGlobalShiftModalBranchId(detail.branchId);
+      }
+      if (detail.action === "open") {
+        setGlobalStartingCash("");
+        setGlobalOpenShiftNotes("");
+        setIsGlobalOpenShiftOpen(true);
+      } else if (detail.action === "close") {
+        setGlobalActualCash("");
+        setGlobalCloseShiftNotes("");
+        setIsGlobalCloseShiftOpen(true);
+      }
+    };
+    window.addEventListener("alljobs-shift-action", handleGlobalShiftEvent);
+    return () => window.removeEventListener("alljobs-shift-action", handleGlobalShiftEvent);
+  }, [activeTab]);
+
   const isNewCustomer = useMemo(() => {
+    if (!dialogOpen) return false;
     // If no customer selected or typed, not a new customer
-    if (!selectedProfileCustomer && !customerPhone && !customerName) return false;
+    if (!selectedProfileCustomer && !deferredCustomerPhone && !deferredCustomerName) return false;
 
     if (selectedProfileCustomer) {
       return selectedProfileCustomer.isNew === true;
     }
 
-    const targetPhone = customerPhone?.trim();
-    const targetName = customerName?.trim().toUpperCase();
-
-    const matched = customers.find(c =>
-      (targetPhone && c.phone === targetPhone) ||
-      (targetName && c.name?.trim().toUpperCase() === targetName)
-    );
+    const matched = findMatchingCustomer(customers, {
+      customerName: deferredCustomerName,
+      customerPhone: deferredCustomerPhone,
+    });
 
     if (matched) {
       return matched.isNew === true;
@@ -1483,7 +1763,7 @@ function AdminPageContent() {
 
     // Completely new customer typed manually
     return true;
-  }, [selectedProfileCustomer, customerPhone, customerName, customers]);
+  }, [dialogOpen, selectedProfileCustomer, deferredCustomerPhone, deferredCustomerName, customers]);
 
   // Resolves primary / secondary / international phones for the active customer
   const phoneResolution = useMemo(() => {
@@ -1511,7 +1791,7 @@ function AdminPageContent() {
   const isCurrentJobBillSent = useMemo(() => {
     if (isRewashJob) return true;
     if (!editingJobId) return false;
-    const currentJob = jobs.find(j => j.id === editingJobId);
+    const currentJob = activeJob;
     if (isRewashOrNoChargeJob(currentJob)) return true;
     if (!currentJob?.adminNotesJson) return false;
     try {
@@ -1520,7 +1800,7 @@ function AdminPageContent() {
     } catch {
       return false;
     }
-  }, [jobs, editingJobId, isRewashJob]);
+  }, [activeJob, editingJobId, isRewashJob]);
 
   // CSO can only unlock jobs whose payment was recorded today or yesterday (Thailand time UTC+7)
   // Admin / Superadmin / Accounting can unlock any paid job without time limit
@@ -1619,6 +1899,7 @@ function AdminPageContent() {
   } | null>(null);
   const [promoLoading, setPromoLoading] = useState<boolean>(false);
   const [promoError, setPromoError] = useState<string | null>(null);
+  const [userDismissedPromo, setUserDismissedPromo] = useState<boolean>(false);
 
   useEffect(() => {
     if (dialogOpen) {
@@ -1632,16 +1913,85 @@ function AdminPageContent() {
     }
   }, [dialogOpen]);
 
+  const hasWinterBeddingPromoInCart = useMemo(() => cartHasWinterBeddingPromo(dialogCart), [dialogCart]);
+
   const isMemberWalletDisallowedByPromo = useMemo(() => {
+    if (hasWinterBeddingPromoInCart) return true;
     if (!appliedPromo) return false;
     if (appliedPromo.disallowMemberWallet) return true;
     const matched = promoCampaigns.find(
       (c) => (c.instantRule?.promoCode || c.reward?.codePrefix || "").toUpperCase() === appliedPromo.code.toUpperCase()
     );
     return Boolean(matched?.conditions?.disallowMemberWallet || matched?.instantRule?.disallowMemberWallet);
-  }, [appliedPromo, promoCampaigns]);
+  }, [hasWinterBeddingPromoInCart, appliedPromo, promoCampaigns]);
+
+  useEffect(() => {
+    if (hasWinterBeddingPromoInCart && !isPaidJob) {
+      if (serviceSpeed !== "standard") {
+        setServiceSpeed("standard");
+      }
+      if (showDialogDiscount || dialogDiscountPercent > 0) {
+        setShowDialogDiscount(false);
+        setDialogDiscountPercent(0);
+      }
+      if (appliedPromo || promoCodeInput) {
+        setAppliedPromo(null);
+        setPromoCodeInput("");
+        setPromoError(null);
+      }
+    }
+  }, [hasWinterBeddingPromoInCart, isPaidJob, serviceSpeed, showDialogDiscount, dialogDiscountPercent, appliedPromo, promoCodeInput]);
+
+  const hasDialogNonPackageItems = useMemo(() => {
+    if (isRewashJob) return false;
+    if (!selectedProfileCustomer?.isMember) return false;
+    return dialogCart.some(item =>
+      item.category !== "PACKAGE" &&
+      item.id !== "topup-member-item" &&
+      item.id !== "delivery-pickup-service-item" &&
+      item.id !== "delivery-only-service-item"
+    );
+  }, [selectedProfileCustomer, dialogCart, isRewashJob]);
+
+  const isJobAutoPromoDismissed = useMemo(() => {
+    if (userDismissedPromo) return true;
+    if (!editingJobId) return false;
+    const rawNotes = activeJob?.adminNotesJson || (originalJobRef.current as any)?.adminNotesJson;
+    if (!rawNotes) return false;
+    try {
+      const parsed = typeof rawNotes === "string" ? JSON.parse(rawNotes) : rawNotes;
+      return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.dismissedAutoPromo);
+    } catch {
+      return false;
+    }
+  }, [userDismissedPromo, editingJobId, activeJob?.adminNotesJson]);
+
+  const hasEligibleMemberInstantPromo = useMemo(() => {
+    if (isRewashJob || isPaidJob || isJobAutoPromoDismissed) return false;
+    if (!selectedProfileCustomer?.isMember) return false;
+    if (dialogCart.length === 0) return false;
+    const nowBkkStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Bangkok" });
+    const pickupDateStr = pickupScheduledTime ? pickupScheduledTime.slice(0, 10) : nowBkkStr;
+    for (const c of promoCampaigns) {
+      if (!c.enabled) continue;
+      if (c.campaignMode !== "INSTANT_DISCOUNT" && !c.instantRule) continue;
+      const rule = c.instantRule;
+      if (!rule || !rule.promoCode) continue;
+      const startStr = (c.startDate || "").slice(0, 10);
+      const endStr = (c.endDate || "").slice(0, 10);
+      const isDateActive =
+        (startStr && endStr && nowBkkStr >= startStr && nowBkkStr <= endStr) ||
+        (startStr && endStr && pickupDateStr >= startStr && pickupDateStr <= endStr);
+      if (!isDateActive) continue;
+      if (c.conditions?.excludeMember || c.conditions?.allowMember === false) continue;
+      const calc = calculateInstantCampaignDiscount(dialogCart, c);
+      if (calc.meetsMinQuantity && calc.discountAmount > 0) return true;
+    }
+    return false;
+  }, [isRewashJob, isPaidJob, isJobAutoPromoDismissed, selectedProfileCustomer?.isMember, dialogCart, pickupScheduledTime, promoCampaigns]);
 
   const forceMemberPaymentDialog = useMemo(() => {
+    if (hasEligibleMemberInstantPromo) return false;
     if (isRewashJob) return false;
     if (isMemberWalletDisallowedByPromo) return false;
     if (!selectedProfileCustomer?.isMember) return false;
@@ -1651,7 +2001,7 @@ function AdminPageContent() {
       item.id !== "delivery-pickup-service-item" && 
       item.id !== "delivery-only-service-item"
     );
-  }, [selectedProfileCustomer, dialogCart, isRewashJob, isMemberWalletDisallowedByPromo]);
+  }, [selectedProfileCustomer, dialogCart, isRewashJob, isMemberWalletDisallowedByPromo, hasEligibleMemberInstantPromo]);
 
   useEffect(() => {
     if (isMemberWalletDisallowedByPromo && !isPaidJob) {
@@ -1662,7 +2012,7 @@ function AdminPageContent() {
         setSplitPayments((prev) => prev.filter((sp) => sp.channel !== "Deduct Member"));
       }
     }
-  }, [isMemberWalletDisallowedByPromo, isPaidJob, paymentChannel, splitPayments]);
+  }, [isMemberWalletDisallowedByPromo, isPaidJob]);
 
   const currentLaundryPrice = useMemo(() => {
     if (isRewashJob) return 0;
@@ -1673,12 +2023,34 @@ function AdminPageContent() {
   }, [dialogCart, laundryPrice, isPosEnabled, isRewashJob]);
 
 
+  const isExpressPriceIncludedForDialog = useCallback(
+    (overrideItems?: any[], overrideJob?: any) => {
+      const targetJob = overrideJob ?? activeJob;
+      return isExpressIncludedInItemPrice({
+        brand:
+          (targetJob as any)?.brand ||
+          (!editingJobId ? (selectedProfileCustomer as any)?.brand : null),
+        items: overrideItems ?? dialogCart,
+        adminNotesJson: targetJob?.adminNotesJson,
+      });
+    },
+    [activeJob, editingJobId, selectedProfileCustomer, dialogCart]
+  );
+
+  const resolveDialogExpressRate = useCallback(
+    (speedVal: string = serviceSpeed, overrideItems?: any[], overrideJob?: any) => {
+      if (isExpressPriceIncludedForDialog(overrideItems, overrideJob)) return 0;
+      return speedVal === "express_50" ? 0.5 : speedVal === "express_100" ? 1 : 0;
+    },
+    [isExpressPriceIncludedForDialog, serviceSpeed]
+  );
+
   const dialogDiscountAmount = useMemo(() => {
     // Discount applies after express surcharge is added
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     return (currentLaundryPrice + surcharge) * (dialogDiscountPercent / 100);
-  }, [currentLaundryPrice, dialogDiscountPercent, serviceSpeed]);
+  }, [currentLaundryPrice, dialogDiscountPercent, resolveDialogExpressRate]);
 
   // Dynamic promo discount calculation: supports Instant Service Campaigns, DELIVERY, category-specific (SHOES, LINENS, etc.), and ALL
   const promoDiscountAmount = useMemo(() => {
@@ -1722,7 +2094,7 @@ function AdminPageContent() {
       }
       return Math.max(0, Math.min(appliedPromo.discountValue, catSubtotal));
     }
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const base = Math.max(0, currentLaundryPrice + surcharge);
     if (appliedPromo.discountType === "PERCENTAGE") {
@@ -1731,11 +2103,11 @@ function AdminPageContent() {
       return Math.max(0, Math.min(val, base));
     }
     return Math.max(0, Math.min(appliedPromo.discountValue, base));
-  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, serviceSpeed, promoCampaigns, isPaidJob]);
+  }, [appliedPromo, fee, dialogCart, currentLaundryPrice, promoCampaigns, isPaidJob, resolveDialogExpressRate]);
 
   const dialogVatAmount = useMemo(() => {
     if (dialogVatType === "none" || dialogVatRate <= 0) return 0;
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // VAT base = (subtotal + surcharge) - % discount - promo discount + fee
@@ -1745,22 +2117,22 @@ function AdminPageContent() {
     } else {
       return baseForVat * (dialogVatRate / 100);
     }
-  }, [dialogVatType, dialogVatRate, currentLaundryPrice, dialogDiscountAmount, serviceSpeed, fee, promoDiscountAmount]);
+  }, [dialogVatType, dialogVatRate, currentLaundryPrice, dialogDiscountAmount, fee, promoDiscountAmount, resolveDialogExpressRate]);
 
   const dialogTotal = useMemo(() => {
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const promoDisc = promoDiscountAmount;
     // Formula: (subtotal + surcharge) - % discount - promo discount + fee + VAT
     const baseTotal = currentLaundryPrice + surcharge - dialogDiscountAmount - promoDisc + fee;
     const vat = dialogVatType === "exclusive" ? (baseTotal * (dialogVatRate / 100)) : 0;
     return roundGrandTotal(Math.max(0, baseTotal + vat), dialogVatType);
-  }, [currentLaundryPrice, dialogDiscountAmount, serviceSpeed, fee, dialogVatType, dialogVatRate, promoDiscountAmount]);
+  }, [currentLaundryPrice, dialogDiscountAmount, fee, dialogVatType, dialogVatRate, promoDiscountAmount, resolveDialogExpressRate]);
 
 
   const activePaymentChannels = useMemo(() => {
     const channels = getActivePaymentChannels(systemSettings, !!selectedProfileCustomer?.isMember);
-    if (isMemberWalletDisallowedByPromo) {
+    if (false && isMemberWalletDisallowedByPromo) {
       return channels.filter((c) => c.name !== "Deduct Member");
     }
     return channels;
@@ -1807,10 +2179,10 @@ function AdminPageContent() {
           .reduce((s, sp) => s + (Number(sp.amount) || 0), 0) * 100
       ) / 100;
     }
-    const existingJobObj = editingJobId ? jobs.find((j) => j.id === editingJobId) : null;
+    const existingJobObj = editingJobId ? activeJob : null;
     const existingPaid = existingJobObj ? getJobPaymentBreakdown(existingJobObj).totalPaid : 0;
     return Math.max(0, Math.round((dialogTotal - existingPaid) * 100) / 100);
-  }, [isDialogCashChannel, paymentChannel, splitPayments, dialogTotal, editingJobId, jobs]);
+  }, [isDialogCashChannel, paymentChannel, splitPayments, dialogTotal, editingJobId, activeJob]);
 
   const parsedDialogCashReceived = useMemo(() => {
     if (!dialogReceivedCash || !dialogReceivedCash.trim()) return NaN;
@@ -1826,7 +2198,7 @@ function AdminPageContent() {
 
   const paidJobCashInfo = useMemo(() => {
     if (!editingJobId) return null;
-    const j = jobs.find((item) => item.id === editingJobId);
+    const j = activeJob;
     if (!j?.adminNotesJson) return null;
     try {
       const parsed = JSON.parse(j.adminNotesJson);
@@ -1863,8 +2235,10 @@ function AdminPageContent() {
       // Auto-select "Deduct Member" as payment channel for Member customers
       // But do NOT auto-set isPaid=true — user must confirm by pressing Paid themselves
       setPaymentChannel("Deduct Member");
+    } else if (hasDialogNonPackageItems && !appliedPromo && !isMemberWalletDisallowedByPromo && !paymentChannel) {
+      setPaymentChannel("Deduct Member");
     }
-  }, [forceMemberPaymentDialog, dialogTotal, selectedProfileCustomer?.creditBalance]);
+  }, [forceMemberPaymentDialog, hasDialogNonPackageItems, appliedPromo, isMemberWalletDisallowedByPromo]);
 
 
   useEffect(() => {
@@ -1888,7 +2262,16 @@ function AdminPageContent() {
     } else {
       setDialogVatType("none");
     }
-  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, editingJobId, currentLanguage]);
+
+    if (!isRewashJob) {
+      if (selectedProfileCustomer?.isCorporate && selectedProfileCustomer?.isFreeDelivery) {
+        setIsFreeDelivery(true);
+        toast.info(currentLanguage === "en" ? "Corporate contract: Free Delivery applied" : "ลูกค้าองค์กร: ติ๊ก Free Delivery ให้อัตโนมัติแล้ว");
+      } else {
+        setIsFreeDelivery(false);
+      }
+    }
+  }, [systemSettings?.vatType, systemSettings?.vatRate, selectedProfileCustomer?.id, selectedProfileCustomer?.vatType, selectedProfileCustomer?.isCorporate, selectedProfileCustomer?.isFreeDelivery, editingJobId, isRewashJob, currentLanguage]);
 
   const [showAllStoreServicesInDialog, setShowAllStoreServicesInDialog] = useState(false);
 
@@ -1962,18 +2345,46 @@ function AdminPageContent() {
   const categories = useMemo(() => {
     const sourceServices = (activeDialogCorpPriceList && !showAllStoreServicesInDialog) ? dialogCorporateServices : services;
     const activeServices = sourceServices.filter(s => s.isActive !== false && s.category !== 'PACKAGE');
-    return Array.from(new Set(activeServices.map(s => s.category).filter(Boolean))).sort();
+    return Array.from(new Set(activeServices.map(s => s.category).filter(Boolean))).sort((a, b) =>
+      String(a).localeCompare(String(b), undefined, { sensitivity: 'base', numeric: true })
+    );
   }, [services, dialogCorporateServices, activeDialogCorpPriceList, showAllStoreServicesInDialog]);
 
   const visibleCategories = useMemo(() => {
     return categories.filter(cat => cat !== 'PACKAGE');
   }, [categories]);
 
-  // Merged Customer Past Transactions (DB + in-memory store)
+  const serviceItemImages = useMemo<Record<string, string>>(() => {
+    try {
+      const raw = systemSettings?.service_item_images;
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, [systemSettings?.service_item_images]);
+
+  const categoryReferenceImages = useMemo<Record<string, string[]>>(() => {
+    try {
+      const raw = systemSettings?.service_category_reference_images;
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, [systemSettings?.service_category_reference_images]);
+
+  const [isEditingRefImages, setIsEditingRefImages] = useState(false);
+  const [zoomedRefImage, setZoomedRefImage] = useState<{ url: string; label: string } | null>(null);
+
+  // Merged Customer Past Transactions (DB + in-memory store) — computed ONLY when dialog is open
   const customerPastJobs = useMemo<any[]>(() => {
+    if (!dialogOpen) return [];
     const targetId = selectedProfileCustomer?.id || (editingJobId && activeJob?.customerId);
-    const targetPhone = (customerPhone || selectedProfileCustomer?.phone || activeJob?.customerPhone || "").trim();
-    const targetName = (customerName || selectedProfileCustomer?.name || activeJob?.customerName || "").trim();
+    const targetPhone = (deferredCustomerPhone || selectedProfileCustomer?.phone || activeJob?.customerPhone || "").trim();
+    const targetName = (deferredCustomerName || selectedProfileCustomer?.name || activeJob?.customerName || "").trim();
     const cleanTargetPhone = targetPhone.replace(/\D/g, "");
 
     if (!targetId && cleanTargetPhone.length < 8 && !targetName) return [];
@@ -1987,29 +2398,32 @@ function AdminPageContent() {
     });
 
     // 2. Add in-memory store jobs (fresher or uncommitted)
-    jobs.filter((j: any) => {
-      if (editingJobId && j.id === editingJobId) return false;
-      if (targetId && j.customerId && j.customerId === targetId) return true;
-      if (cleanTargetPhone.length >= 8 && j.customerPhone) {
+    const targetNameLower = targetName.length > 2 ? targetName.toLowerCase() : "";
+    for (let i = 0; i < jobs.length; i++) {
+      const j: any = jobs[i];
+      if (editingJobId && j.id === editingJobId) continue;
+      let matched = false;
+      if (targetId && j.customerId && j.customerId === targetId) {
+        matched = true;
+      } else if (cleanTargetPhone.length >= 8 && j.customerPhone) {
         const cleanJ = j.customerPhone.replace(/\D/g, "");
         if (cleanJ === cleanTargetPhone || (cleanJ.length >= 8 && cleanTargetPhone.endsWith(cleanJ)) || (cleanTargetPhone.length >= 8 && cleanJ.endsWith(cleanTargetPhone))) {
-          return true;
+          matched = true;
         }
+      } else if (targetNameLower && j.customerName && j.customerName.trim().toLowerCase() === targetNameLower) {
+        matched = true;
       }
-      if (targetName && targetName.length > 2 && j.customerName) {
-        if (j.customerName.trim().toLowerCase() === targetName.toLowerCase()) return true;
+      if (matched) {
+        jobMap[j.id] = j;
       }
-      return false;
-    }).forEach((j: any) => {
-      jobMap[j.id] = j;
-    });
+    }
 
     return (Object.values(jobMap) as any[]).sort((a: any, b: any) => {
       const timeA = new Date(a.createdAt || a.scheduledAt || a.date || 0).getTime();
       const timeB = new Date(b.createdAt || b.scheduledAt || b.date || 0).getTime();
       return timeB - timeA;
     });
-  }, [dbCustomerJobs, jobs, editingJobId, activeJob, selectedProfileCustomer, customerPhone, customerName]);
+  }, [dialogOpen, dbCustomerJobs, jobs, editingJobId, activeJob, selectedProfileCustomer, deferredCustomerPhone, deferredCustomerName]);
 
   const currentPastJob: any = customerPastJobs[pastJobIndex] || customerPastJobs[0] || null;
 
@@ -2149,6 +2563,8 @@ function AdminPageContent() {
     setCustomerPhone("");
     setPickupRiderId("");
     setDeliveryRiderId("");
+    setPickupThirdParty(emptyThirdPartyLeg);
+    setDeliveryThirdParty(emptyThirdPartyLeg);
     setBagImageUrls([]);
     setBillImageUrls([]);
     setPickupProofImageUrls([]);
@@ -2176,6 +2592,7 @@ function AdminPageContent() {
     setPromoCodeInput("");
     setAppliedPromo(null);
     setPromoError(null);
+    setUserDismissedPromo(false);
     setShowDialogDiscount(false);
     setDialogDiscountPercent(0);
     setDbCustomerJobs([]);
@@ -2272,6 +2689,7 @@ function AdminPageContent() {
     setPromoCodeInput("");
     setAppliedPromo(null);
     setPromoError(null);
+    setUserDismissedPromo(false);
     const defaultVatType = (systemSettings?.vatType as any) || "none";
     const defaultVatRate = parseFloat(systemSettings?.vatRate || "7") || 7;
     setDialogVatType(defaultVatType);
@@ -2289,9 +2707,9 @@ function AdminPageContent() {
     setOrigBillImageUrls([]);
     setOrigPickupProofImageUrls([]);
     setOrigDeliveryProofImageUrls([]);
-    setIsPickupLobby(false);
+    setIsPickupLobby(true);
     setIsPickupMeet(false);
-    setIsDeliveryLobby(false);
+    setIsDeliveryLobby(true);
     setIsDeliveryMeet(false);
     setHasHanger(false);
     setHangerCount(0);
@@ -2309,6 +2727,8 @@ function AdminPageContent() {
     setPreviewAdminNoteImage(null);
     setPickupRiderId("");
     setDeliveryRiderId("");
+    setPickupThirdParty(emptyThirdPartyLeg);
+    setDeliveryThirdParty(emptyThirdPartyLeg);
     setPickupDist(0);
     setDeliveryDist(0);
     setIsStuck(false);
@@ -2321,37 +2741,118 @@ function AdminPageContent() {
   };
 
   const handleCreateNewJob = () => {
-    const userBranchIdx = user?.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : -1;
-    const defaultShop = userBranchIdx >= 0 ? shopLocations[userBranchIdx] : (shopLocations[selectedStoreIndex] || shopLocations[0]);
-    if (defaultShop?.isPosEnabled) {
-      const bShift = getBranchOpenShift(defaultShop.id);
-      if (bShift && isShiftDateFromPreviousDay(bShift)) {
-        toast.error(
-          currentLanguage === "en"
-            ? `Branch "${defaultShop.name}" has an unclosed shift from ${format(new Date(bShift.openedAt), "dd/MM/yyyy")}. Please close it first.`
-            : `สาขา "${defaultShop.name}" มีกะค้างของวันที่ ${format(new Date(bShift.openedAt), "dd/MM/yyyy")} กรุณาปิดกะเก่าก่อนสร้างบิลใหม่`
-        );
-        if (activeTab !== "jobs") handleTabChange("jobs");
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent("alljobs-shift-action", { detail: { action: "close", branchId: defaultShop.id } }));
-        }, 50);
-        return;
-      }
-      if (!bShift) {
-        toast.error(
-          currentLanguage === "en"
-            ? `Please open today's cashier shift for "${defaultShop.name}" before creating a new job.`
-            : `กรุณาเปิดกะลิ้นชักเงินสดของสาขา "${defaultShop.name}" ก่อนสร้างบิลใหม่`
-        );
-        if (activeTab !== "jobs") handleTabChange("jobs");
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent("alljobs-shift-action", { detail: { action: "open", branchId: defaultShop.id } }));
-        }, 50);
-        return;
-      }
-    }
     resetDialogForm();
     setDialogOpen(true);
+  };
+
+  const handleCreateOrderFromCalculator = (payload: CalculatorOrderPayload) => {
+    const targetBranchIdx = payload.branchId ? shopLocations.findIndex(s => s.id === payload.branchId) : -1;
+    const userBranchIdx = user?.branchId ? shopLocations.findIndex(s => s.id === user.branchId) : -1;
+    const effectiveIdx = targetBranchIdx >= 0 ? targetBranchIdx : (userBranchIdx >= 0 ? userBranchIdx : selectedStoreIndex);
+
+    resetDialogForm();
+    if (effectiveIdx >= 0) {
+      setSelectedStoreIndex(effectiveIdx);
+    }
+
+    const c = payload.customer || null;
+    if (c) {
+      const resolvedPhones = resolveCustomerPhones({ customer: c });
+      setCustomerName(c.name || payload.contactName || "");
+      setCustomerPhone(resolvedPhones.primaryPhone || payload.contactPhone || c.phone || "");
+      setSelectedProfileCustomer(c);
+
+      const custRoomVal = (
+        c.roomNo ||
+        (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, "") : "") ||
+        ""
+      ).trim();
+      setPickupRoom(custRoomVal);
+      setDeliveryRoom(custRoomVal);
+
+      if (c.isMember) {
+        setSelectedMemberLabel("Member");
+        setSelectedMemberId(c.memberId || "");
+        setPaymentChannel("Deduct Member");
+      } else {
+        setSelectedMemberLabel("");
+        setSelectedMemberId(c.memberId || "");
+      }
+      const resolvedSavedPl =
+        !c.isMember && !c.isVIP && !c.isCorporate && c.priceListId === "PL-MP56NWKW"
+          ? "regular"
+          : c.priceListId || null;
+      setCustomerPriceListId(resolvedSavedPl);
+      handleServiceOrSpeedChange(serviceType, serviceSpeed, serviceWeight, resolvedSavedPl);
+
+      if (c.remark && c.remark.trim() !== "") {
+        handleAddAdminLog(`CRM Remark: ${c.remark}`, true);
+      }
+    } else {
+      if (payload.contactName) setCustomerName(payload.contactName);
+      if (payload.contactPhone) setCustomerPhone(payload.contactPhone);
+    }
+
+    if (payload.contactChannel === "line" || payload.contactChannel === "whatsapp") {
+      setDialogContactChannel(payload.contactChannel);
+    }
+    if (payload.customerLineId) {
+      setDialogLineProfileId(payload.customerLineId);
+    } else if (c?.lineId) {
+      setDialogLineProfileId(c.lineId);
+    }
+    if (payload.customerWhatsappId) {
+      setDialogWhatsappId(payload.customerWhatsappId);
+    } else if (c?.whatsappId) {
+      setDialogWhatsappId(c.whatsappId);
+    }
+
+    setIsPickup(payload.isPickup);
+    setIsDelivery(payload.isDelivery);
+    setIsWalkIn(!payload.isPickup);
+
+    const fallbackCustAddr =
+      c?.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-"
+        ? stripRoomSuffix(c.defaultAddress)
+        : "";
+    const fallbackCustCoords =
+      c && isRealCustomerCoords(c.defaultCoords, c.defaultAddress) ? c.defaultCoords : null;
+
+    const pName = payload.pickupLoc?.name || fallbackCustAddr || "";
+    const dName = payload.deliveryLoc?.name || fallbackCustAddr || "";
+    const pCoords = payload.pickupLoc?.coords || fallbackCustCoords || null;
+    const dCoords = payload.deliveryLoc?.coords || fallbackCustCoords || null;
+
+    setPickupLoc(payload.isPickup ? pName : "");
+    setPickupCoords(payload.isPickup ? pCoords : null);
+    setPickupDist(payload.isPickup ? (payload.pickupDist || 0) : 0);
+
+    setDeliveryLoc(payload.isDelivery ? dName : "");
+    setDeliveryCoords(payload.isDelivery ? dCoords : null);
+    setDeliveryDist(payload.isDelivery ? (payload.deliveryDist || 0) : 0);
+
+    setDifferentDeliveryAddress(Boolean(payload.isDeliveryDirty));
+    setIsDeliveryDirty(Boolean(payload.isDeliveryDirty));
+    const effectiveVip = Boolean(payload.isVip || c?.isVIP);
+    setSelectedVIPLabel(effectiveVip ? "VIP" : "");
+    setIsFreeDelivery(Boolean(c?.isCorporate && c?.isFreeDelivery));
+
+    if (payload.lockedFee > 0 && (payload.pickupLoc || payload.deliveryLoc)) {
+      setEditingFeeLock(payload.lockedFee);
+    } else if (fallbackCustCoords && fallbackCustAddr) {
+      updateClosestStoreAsync(fallbackCustCoords, fallbackCustAddr);
+    }
+
+    setDialogOpen(true);
+    toast.success(
+      currentLanguage === "en"
+        ? payload.lockedFee > 0
+          ? `Order opened for ${c?.name || payload.contactName || "Customer"} with locked delivery fee ฿${payload.lockedFee}`
+          : `Order opened for ${c?.name || payload.contactName || "Customer"}`
+        : payload.lockedFee > 0
+        ? `เปิดบิลพร้อมข้อมูลลูกค้าและล็อกค่ารับ-ส่ง ฿${payload.lockedFee} เรียบร้อยแล้ว`
+        : `เปิดบิลพร้อมข้อมูลลูกค้าเรียบร้อยแล้ว`
+    );
   };
 
   const handleToggleRewash = (nextVal: boolean) => {
@@ -2436,7 +2937,7 @@ function AdminPageContent() {
     const isPickupService = !!sourceJob.pickupLocation && !shopLocations.some(s => s.address === sourceJob.pickupLocation || s.name === sourceJob.pickupLocation || (sourceJob.pickupLocation && sourceJob.pickupLocation.includes("POS Counter")));
     const isDeliveryService = !!sourceJob.dropoffLocation && !shopLocations.some(s => s.address === sourceJob.dropoffLocation || s.name === sourceJob.dropoffLocation);
     const parseRoom = (loc: string) => {
-      const match = loc.match(/^(.*?)(?:\s*\(Room\s*([^)]*)\))+$/i);
+      const match = loc.match(/^(.*?)(?:\s*\(Room\s*((?:[^()]|\([^)]*\))*)\))+$/i);
       if (match) return { base: match[1].trim(), room: (match[2] || "").trim() };
       return { base: loc, room: "" };
     };
@@ -2657,6 +3158,10 @@ function AdminPageContent() {
 
   const handleApplyPromo = async (codeOverride?: unknown) => {
     if (isPaidJob) return;
+    if (hasWinterBeddingPromoInCart) {
+      toast.error("โปรโมชั่น Winter Bedding Set ฿899 ไม่สามารถใช้ร่วมกับคูปองหรือส่วนลดอื่นได้");
+      return;
+    }
     const targetCode = typeof codeOverride === "string" ? codeOverride : promoCodeInput;
     const code = targetCode.trim().toUpperCase();
     if (!code) return;
@@ -2681,7 +3186,7 @@ function AdminPageContent() {
     setPromoError(null);
     setAppliedPromo(null);
     try {
-      const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+      const expressRate = resolveDialogExpressRate();
       const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
       // Exclude delivery fee so minimum order value evaluates strictly against laundry service amount
       const orderTotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
@@ -2767,13 +3272,14 @@ function AdminPageContent() {
     }
   };
 
-  // Auto-apply best eligible voucher in admin order dialog when enabled in settings
-  const [userDismissedPromo, setUserDismissedPromo] = useState<boolean>(false);
-
-  // Reset user dismissed state when customer or modal state changes
+  // Reset user dismissed state when modal closes or when switching customer on a new (unsaved) job
   useEffect(() => {
-    setUserDismissedPromo(false);
-  }, [selectedProfileCustomer?.id, dialogOpen]);
+    if (!dialogOpen) {
+      setUserDismissedPromo(false);
+    } else if (!editingJobId) {
+      setUserDismissedPromo(false);
+    }
+  }, [selectedProfileCustomer?.id, dialogOpen, editingJobId]);
 
   // Auto-clear Instant Service Campaign promo if cart quantity drops below minQuantity
   useEffect(() => {
@@ -2793,7 +3299,7 @@ function AdminPageContent() {
   // Auto-apply Instant Service Promo Campaign (e.g., 11.11 WIF120 when WASH/IRON >= 4 Kg)
   useEffect(() => {
     if (!dialogOpen || isPaidJob || isRewashJob) return;
-    if (appliedPromo || promoLoading || userDismissedPromo) return;
+    if (appliedPromo || promoLoading || isJobAutoPromoDismissed) return;
     if (dialogCart.length === 0) return;
 
     const custId = selectedProfileCustomer?.id;
@@ -2818,13 +3324,22 @@ function AdminPageContent() {
       if (!isDateActive) continue;
 
       // Customer eligibility check
-      const isCorp = Boolean(selectedProfileCustomer?.isCorporate || selectedProfileCustomer?.priceListId);
+      const isCorp = Boolean(selectedProfileCustomer?.isCorporate || activeDialogCorpPriceList || (selectedProfileCustomer as any)?.customerType === "corporate" || (selectedProfileCustomer as any)?.priceType === "corporate" || (selectedProfileCustomer as any)?.tier === "corporate");
       const isVIP = Boolean(selectedProfileCustomer?.isVIP);
       const isMember = Boolean(selectedProfileCustomer?.isMember);
       if (isCorp && c.conditions?.excludeCorporate && !c.conditions?.allowCorporate) continue;
       if (isVIP && (c.conditions?.excludeVIP || c.conditions?.allowVIP === false)) continue;
       if (isMember && !isVIP && (c.conditions?.excludeMember || c.conditions?.allowMember === false)) continue;
       if (!isCorp && !isVIP && !isMember && c.conditions?.allowGeneral === false) continue;
+
+      const disallowWallet = Boolean(rule.disallowMemberWallet ?? c.conditions?.disallowMemberWallet);
+      if (isMember && disallowWallet) {
+        const isStillMemberWalletOrUnselected =
+          !paymentChannel ||
+          paymentChannel === "Deduct Member" ||
+          (paymentChannel === "Split Payment" && (splitPayments.length < 2 || splitMemberDeductAmt > 0));
+        if (isStillMemberWalletOrUnselected) continue;
+      }
 
       const calc = calculateInstantCampaignDiscount(dialogCart, c);
       if (!calc.meetsMinQuantity || calc.discountAmount <= 0) continue;
@@ -2849,6 +3364,7 @@ function AdminPageContent() {
     appliedPromo,
     promoLoading,
     userDismissedPromo,
+    isJobAutoPromoDismissed,
     dialogCart,
     selectedProfileCustomer,
     customerPhone,
@@ -2857,16 +3373,20 @@ function AdminPageContent() {
     promoCampaigns,
     customerPastJobs,
     editingJobId,
+    paymentChannel,
+    splitPayments,
+    splitMemberDeductAmt,
+    activeDialogCorpPriceList,
   ]);
 
   useEffect(() => {
     const isAutoApply = systemSettings?.posAutoApplyVoucher === "true";
     if (!isAutoApply || isPaidJob) return;
-    if (appliedPromo || promoLoading || userDismissedPromo) return;
+    if (appliedPromo || promoLoading || isJobAutoPromoDismissed) return;
     if (!selectedProfileCustomer?.id || dialogAvailableCoupons.length === 0 || dialogCart.length === 0) return;
 
     const deliveryFee = fee || 0;
-    const expressRate = serviceSpeed === 'express_50' ? 0.5 : (serviceSpeed === 'express_100' ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = expressRate > 0 ? safeCeil(currentLaundryPrice * expressRate) : 0;
     const orderSubtotal = Math.max(0, currentLaundryPrice + surcharge - dialogDiscountAmount);
 
@@ -2929,6 +3449,7 @@ function AdminPageContent() {
     appliedPromo,
     promoLoading,
     userDismissedPromo,
+    isJobAutoPromoDismissed,
     selectedProfileCustomer?.id,
     dialogAvailableCoupons,
     dialogCart,
@@ -2938,11 +3459,178 @@ function AdminPageContent() {
     dialogDiscountAmount
   ]);
 
+  // Keep open Edit Order Dialog in sync if job becomes PAID in background (e.g. via Wise / Beam poller)
+  useEffect(() => {
+    if (!dialogOpen || !editingJobId || !isPaidJob) return;
+    setPaymentMethod("paid");
+    const latest = jobStore.getSnapshot().find((j) => j.id === editingJobId);
+    if (latest) {
+      if (latest.paymentChannel) setPaymentChannel(latest.paymentChannel);
+      if (originalJobRef.current && originalJobRef.current.id === editingJobId) {
+        originalJobRef.current = JSON.parse(JSON.stringify(latest));
+      }
+    }
+  }, [dialogOpen, editingJobId, isPaidJob]);
+
+  // Auto-poll Wise API while Edit Order Dialog is open with Wise selected (even if QR popup is closed)
+  useEffect(() => {
+    if (!dialogOpen || !editingJobId || isPaidJob || isCancelledJob) return;
+    if (dialogTotal <= 0 || !paymentChannel?.toLowerCase().includes("wise")) return;
+    if (wisePaymentJob) return; // WisePaymentDialog already polls every 3s while open
+
+    let cancelled = false;
+    const pollWiseForDialogJob = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await checkWiseJobPaymentStatusAction({
+          jobId: editingJobId,
+          expectedAmount: dialogTotal,
+        });
+        if (cancelled || !res.success || !res.isPaid) return;
+
+        const sender = res.matchedTransfer?.senderName || "Wise Customer";
+        toast.success(`🎉 ยืนยันการชำระเงิน Wise สำเร็จ! (${sender})`);
+        setPaymentMethod("paid");
+        setPaymentChannel("Wise");
+        if (res.job) {
+          const { job: applied } = api.applyServerJob(res.job);
+          if (originalJobRef.current && originalJobRef.current.id === editingJobId) {
+            originalJobRef.current = JSON.parse(JSON.stringify(applied));
+          }
+        } else {
+          const fetched = await api.fetchAndApplyJob(editingJobId);
+          if (fetched && originalJobRef.current && originalJobRef.current.id === editingJobId) {
+            originalJobRef.current = JSON.parse(JSON.stringify(fetched));
+          }
+        }
+        jobStore.notify();
+        await refreshDb();
+        setIsDraftPreview(false);
+        setIsPaymentEvent(true);
+        setShowReceipt(true);
+      } catch {}
+    };
+
+    const initialTimer = setTimeout(pollWiseForDialogJob, 1500);
+    const interval = setInterval(pollWiseForDialogJob, 5000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [dialogOpen, editingJobId, isPaidJob, isCancelledJob, dialogTotal, paymentChannel, wisePaymentJob]);
+
+  // Auto-poll Beam & KBank Gateway API while Edit Order Dialog is open (even if QR popup is closed)
+  const hasActiveGatewaySession = useMemo(() => {
+    const rawNotes = (activeJob as any)?.adminNotesJson;
+    if (!rawNotes) return false;
+    try {
+      const parsed = JSON.parse(rawNotes);
+      return Boolean(
+        parsed?.lastBeamPaymentLink?.id ||
+          parsed?.lastKbankPaymentSession?.orderId ||
+          parsed?.lastKbankPaymentSession?.pendingCardChargeId
+      );
+    } catch {
+      return false;
+    }
+  }, [activeJob?.id, (activeJob as any)?.adminNotesJson]);
+
+  useEffect(() => {
+    if (!dialogOpen || !editingJobId || isPaidJob || isCancelledJob) return;
+    if (dialogTotal <= 0 || onlinePaymentJob) return; // OnlinePaymentDialog already polls every 3s while open
+
+    const chLower = (paymentChannel || "").toLowerCase();
+    const hasGatewayChannel =
+      chLower.includes("beam") ||
+      chLower.includes("gateway") ||
+      chLower.includes("kbank") ||
+      chLower.includes("k-payment") ||
+      chLower.includes("kasikorn");
+
+    if (!hasGatewayChannel && !hasActiveGatewaySession) return;
+
+    let cancelled = false;
+    const pollGatewayForDialogJob = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await checkJobOnlinePaymentStatusAction(editingJobId, { background: true });
+        if (cancelled || !res.success || !res.isPaid) return;
+
+        toast.success(`🎉 ยืนยันการชำระเงิน ${res.paymentChannel || "Gateway"} สำเร็จ!`);
+        setPaymentMethod("paid");
+        setShopPaymentMethod("paid");
+        if (res.paymentChannel) setPaymentChannel(res.paymentChannel);
+        const fetched = await api.fetchAndApplyJob(editingJobId).catch(() => null);
+        if (fetched && originalJobRef.current && originalJobRef.current.id === editingJobId) {
+          originalJobRef.current = JSON.parse(JSON.stringify(fetched));
+        }
+        jobStore.notify();
+        await refreshDb();
+        setIsDraftPreview(false);
+        setIsPaymentEvent(true);
+        setShowReceipt(true);
+      } catch {}
+    };
+
+    const initialTimer = setTimeout(pollGatewayForDialogJob, 1500);
+    const interval = setInterval(pollGatewayForDialogJob, 5000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [dialogOpen, editingJobId, isPaidJob, isCancelledJob, dialogTotal, paymentChannel, hasActiveGatewaySession, onlinePaymentJob]);
+
   const handleEditFullJob = (job: Job) => {
     setSaveError(null);
+    if (job?.id) {
+      api.applyServerJob(job);
+      api.fetchAndApplyJob(job.id)
+        .then((fresh) => {
+          if (!fresh || editingJobIdRef.current !== job.id) return;
+          const orig = originalJobRef.current as any;
+          if (orig) {
+            const paidChanged =
+              Boolean(fresh.isPaid) !== Boolean(orig.isPaid) ||
+              Boolean(fresh.isShopPaid) !== Boolean(orig.isShopPaid);
+            orig.isPaid = Boolean(fresh.isPaid);
+            orig.isShopPaid = Boolean(fresh.isShopPaid);
+            if (fresh.paymentChannel !== undefined) orig.paymentChannel = fresh.paymentChannel;
+            if (fresh.adminNotesJson !== undefined) {
+              orig.adminNotesJson = fresh.adminNotesJson;
+              try {
+                const freshParsed = fresh.adminNotesJson ? JSON.parse(fresh.adminNotesJson) : null;
+                if (freshParsed && typeof freshParsed === "object" && !Array.isArray(freshParsed) && freshParsed.dismissedAutoPromo) {
+                  setUserDismissedPromo(true);
+                }
+              } catch {}
+            }
+            if (fresh.billNo !== undefined) orig.billNo = fresh.billNo;
+            if (paidChanged) {
+              setPaymentMethod(fresh.isPaid ? "paid" : "unpaid");
+              setShopPaymentMethod(fresh.isShopPaid ? "paid" : "unpaid");
+              if (fresh.paymentChannel) setPaymentChannel(fresh.paymentChannel);
+            }
+          }
+        })
+        .catch(() => {});
+    }
     originalJobRef.current = JSON.parse(JSON.stringify(job));
     editingJobIdRef.current = job.id;
     setEditingJobId(job.id);
+    let initialDismissedAutoPromo = false;
+    if (job.adminNotesJson) {
+      try {
+        const parsedNotes = JSON.parse(job.adminNotesJson);
+        if (parsedNotes && typeof parsedNotes === "object" && !Array.isArray(parsedNotes)) {
+          initialDismissedAutoPromo = Boolean(parsedNotes.dismissedAutoPromo);
+        }
+      } catch {}
+    }
+    setUserDismissedPromo(initialDismissedAutoPromo);
     setDialogDiscountPercent(job.discountPercent || 0);
     const hasDiscountOn = job.remark ? job.remark.includes("Discount: on") : false;
     const promoMatch = job.remark?.match(/Promo:\s*([^\s(|]+)(?:\s*\((ALL|DELIVERY|[A-Z_ ]+):([\d.]+)\))?/i);
@@ -2983,15 +3671,23 @@ function AdminPageContent() {
       setPromoError(null);
     }
 
+    const foundCustomer = findMatchingCustomer(customers, {
+      customerId: job.customerId,
+      customerName: job.customerName,
+      customerPhone: job.customerPhone,
+    });
+    const fallbackVatType = ((foundCustomer?.vatType && foundCustomer.vatType !== "default"
+      ? foundCustomer.vatType
+      : systemSettings?.vatType) as "none" | "inclusive" | "exclusive") || "none";
+    const fallbackVatRate = parseFloat(systemSettings?.vatRate || "7") || 7;
+
     const vatMatch = job.remark?.match(/VAT:\s*(\w+)\s*\((\d+(?:\.\d+)?)\%\)/i);
     if (vatMatch) {
       setDialogVatType(vatMatch[1].toLowerCase() as any);
       setDialogVatRate(parseFloat(vatMatch[2]));
     } else {
-      const defaultVatType = (systemSettings?.vatType as any) || "none";
-      const defaultVatRate = parseFloat(systemSettings?.vatRate || "7") || 7;
-      setDialogVatType(defaultVatType);
-      setDialogVatRate(defaultVatRate);
+      setDialogVatType(fallbackVatType);
+      setDialogVatRate(fallbackVatRate);
     }
     
     setShowJobLogs(false);
@@ -3116,8 +3812,8 @@ function AdminPageContent() {
     const initialSpeed = speedMatch ? `express_${speedMatch[1]}` : "standard";
     const initialDiscountOn = Boolean(hasDiscountOn || (job.discountPercent && job.discountPercent > 0) || hasValidPromo || hasRawPromo);
     const initialDiscountPercent = initialDiscountOn ? (job.discountPercent || 0) : 0;
-    const initialVatType = vatMatch ? (vatMatch[1].toLowerCase() as any) : ((systemSettings?.vatType as any) || "none");
-    const initialVatRate = vatMatch ? parseFloat(vatMatch[2]) : (parseFloat(systemSettings?.vatRate || "7") || 7);
+    const initialVatType = vatMatch ? (vatMatch[1].toLowerCase() as any) : fallbackVatType;
+    const initialVatRate = vatMatch ? parseFloat(vatMatch[2]) : fallbackVatRate;
 
     // Initial cart hash: compute from loaded cart items and initial state so that
     // subsequent modifications are accurately detected without false positive revision bumps.
@@ -3145,11 +3841,6 @@ function AdminPageContent() {
           ? rawLaundry.split(",")
           : []
     );
-    const foundCustomer = findMatchingCustomer(customers, {
-      customerId: job.customerId,
-      customerName: job.customerName,
-      customerPhone: job.customerPhone,
-    });
     setSelectedProfileCustomer(foundCustomer || null);
 
     let loadedJobChannel: "line" | "whatsapp" | null = null;
@@ -3177,6 +3868,11 @@ function AdminPageContent() {
     setDialogContactChannel(effectiveChannel);
     setDialogLineProfileId(effectiveLineId);
     setDialogWhatsappId(effectiveWaId);
+    if (originalJobRef.current) {
+      (originalJobRef.current as any)._initialContactChannel = effectiveChannel || null;
+      (originalJobRef.current as any)._initialLineId = effectiveLineId || null;
+      (originalJobRef.current as any)._initialWhatsappId = effectiveWaId || null;
+    }
 
     const resolvedPhones = resolveCustomerPhones({
       customerPhone: job.customerPhone,
@@ -3188,7 +3884,7 @@ function AdminPageContent() {
     const isDeliveryService = !!job.dropoffLocation && !shopLocations.some(s => s.address === job.dropoffLocation || s.name === job.dropoffLocation);
 
     const parseRoom = (loc: string) => {
-      const match = loc.match(/^(.*?)(?:\s*\(Room\s*([^)]*)\))+$/i);
+      const match = loc.match(/^(.*?)(?:\s*\(Room\s*((?:[^()]|\([^)]*\))*)\))+$/i);
       if (match) return { base: match[1].trim(), room: (match[2] || "").trim() };
       return { base: loc, room: "" };
     };
@@ -3222,7 +3918,7 @@ function AdminPageContent() {
     const totalMinusFee = job.totalAmount ? job.totalAmount - (job.fee || 0) : 0;
     let basePrice = totalMinusFee;
     const discPct = job.discountPercent || 0;
-    const expressRate = isExp100 ? 1 : (isExp50 ? 0.5 : 0);
+    const expressRate = resolveDialogExpressRate(parsedSpeed, mappedCart, job);
     const multiplier = (1 + expressRate) * (1 - discPct / 100);
     if (multiplier > 0) {
       basePrice = Math.round(totalMinusFee / multiplier);
@@ -3243,6 +3939,9 @@ function AdminPageContent() {
       if (pm === "transfer") fallbackChannel = "Transfer";
       else if (pm === "cash") fallbackChannel = "Cash / COD";
       else if (pm === "credit" || pm === "card") fallbackChannel = "Credit Card";
+    }
+    if (!fallbackChannel && foundCustomer?.isMember && !hasValidPromo && !hasRawPromo) {
+      fallbackChannel = "Deduct Member";
     }
     setPaymentChannel(fallbackChannel);
 
@@ -3351,7 +4050,28 @@ function AdminPageContent() {
         return [];
       };
 
-      return flattenAndResolve(imgUrl).filter(Boolean);
+      const rawList = flattenAndResolve(imgUrl).filter(Boolean);
+      const byKey = new globalThis.Map<string, string>();
+      for (const u of rawList) {
+        const isPf = u.includes("proforma-");
+        const rcMatch = !isPf ? u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
+        const key = isPf ? "pf:latest" : rcMatch ? `rc:${rcMatch[1].toLowerCase()}` : u.split("?")[0];
+        const prev = byKey.get(key);
+        if (!prev) {
+          byKey.set(key, u);
+        } else if (isPf) {
+          const prevRev = parseInt((prev.match(/-rev(\d+)\.png/i) || [])[1] || "0", 10);
+          const nextRev = parseInt((u.match(/-rev(\d+)\.png/i) || [])[1] || "0", 10);
+          const prevV = parseInt((prev.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          const nextV = parseInt((u.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          if (nextRev > prevRev || (nextRev === prevRev && nextV >= prevV)) byKey.set(key, u);
+        } else {
+          const prevV = parseInt((prev.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          const nextV = parseInt((u.match(/[?&]v=(\d+)/) || [])[1] || "0", 10);
+          if (nextV >= prevV) byKey.set(key, u);
+        }
+      }
+      return Array.from(byKey.values());
     };
 
     // 🚀 Load images INSTANTLY from the local in-memory job object
@@ -3414,10 +4134,12 @@ function AdminPageContent() {
     } catch (e) {
       setAdminLogs([]);
     }
-    setIsPickupLobby(job.remark ? job.remark.includes("Pickup: Leave at Lobby") : false);
-    setIsPickupMeet(job.remark ? job.remark.includes("Pickup: Meet up") : false);
-    setIsDeliveryLobby(job.remark ? job.remark.includes("Delivery: Leave at Lobby") : false);
-    setIsDeliveryMeet(job.remark ? job.remark.includes("Delivery: Meet up") : false);
+    const loadedPickupMeet = extractTaskHandoverMode({ job, legType: "pickup" }) === "meetup";
+    const loadedDeliveryMeet = extractTaskHandoverMode({ job, legType: "delivery" }) === "meetup";
+    setIsPickupMeet(loadedPickupMeet);
+    setIsPickupLobby(!loadedPickupMeet);
+    setIsDeliveryMeet(loadedDeliveryMeet);
+    setIsDeliveryLobby(!loadedDeliveryMeet);
     const loadedPacking = getJobPackingCounts(job);
     setHasHanger(loadedPacking.hangerCount > 0);
     setHangerCount(loadedPacking.hangerCount);
@@ -3446,10 +4168,27 @@ function AdminPageContent() {
       const d = new Date(val);
       return isNaN(d.getTime()) ? new Date(fallbackMs) : d;
     };
-    setPickupScheduledTime(format(roundToNearest30(safeDate(job.pickupScheduledAt || job.scheduledAt, Date.now())), "yyyy-MM-dd'T'HH:mm"));
-    setDeliveryScheduledTime(format(roundToNearest30(safeDate(job.deliveryScheduledAt, Date.now() + 86400000)), "yyyy-MM-dd'T'HH:mm"));
+    const initialPickupTimeStr = format(roundToNearest30(safeDate(job.pickupScheduledAt || job.scheduledAt, Date.now())), "yyyy-MM-dd'T'HH:mm");
+    const initialDeliveryTimeStr = format(roundToNearest30(safeDate(job.deliveryScheduledAt, Date.now() + 86400000)), "yyyy-MM-dd'T'HH:mm");
+    setPickupScheduledTime(initialPickupTimeStr);
+    setDeliveryScheduledTime(initialDeliveryTimeStr);
+    if (originalJobRef.current) {
+      (originalJobRef.current as any)._initialPickupTimeStr = initialPickupTimeStr;
+      (originalJobRef.current as any)._initialDeliveryTimeStr = initialDeliveryTimeStr;
+    }
     setPickupRiderId(job.pickupRiderId || "");
     setDeliveryRiderId(job.deliveryRiderId || "");
+    const loadedThirdParty = parseJobThirdPartyInfo(job.adminNotesJson);
+    setPickupThirdParty({
+      vendorName: loadedThirdParty.pickup?.vendorName || "",
+      trackingUrl: loadedThirdParty.pickup?.trackingUrl || "",
+      cost: loadedThirdParty.pickup?.cost !== undefined && loadedThirdParty.pickup?.cost !== null ? String(loadedThirdParty.pickup.cost) : "",
+    });
+    setDeliveryThirdParty({
+      vendorName: loadedThirdParty.delivery?.vendorName || "",
+      trackingUrl: loadedThirdParty.delivery?.trackingUrl || "",
+      cost: loadedThirdParty.delivery?.cost !== undefined && loadedThirdParty.delivery?.cost !== null ? String(loadedThirdParty.delivery.cost) : "",
+    });
 
     setIsPickup(isPickupService);
     setIsDelivery(isDeliveryService);
@@ -3482,7 +4221,7 @@ function AdminPageContent() {
   };
 
 
-  async function handleCreate(isPayment: boolean = false) {
+  async function handleCreate(isPayment: boolean = false, options?: { confirmProformaOnSave?: boolean; openGatewayOnCreate?: boolean }) {
     if (isSubmittingLockRef.current) {
       console.warn("handleCreate blocked: submit is already in progress");
       return;
@@ -3519,21 +4258,32 @@ function AdminPageContent() {
     const isAlreadyCompleted = existingJob?.status === "completed";
     const isExistingCancelled = existingJob?.status === "cancel" || (existingJob?.status as string) === "cancelled";
 
+    if (isPayment && !(isAdmin || isBranchManager)) {
+      abortSubmit(
+        currentLanguage === "en"
+          ? "Only Admin or Branch Managers are allowed to process Shop Paid."
+          : "เฉพาะผู้จัดการหน้าร้าน (Branch Manager) หรือ Admin เท่านั้นที่สามารถกด Pay รับชำระเงินได้"
+      );
+      return;
+    }
+
     if (isPayment && isExistingCancelled) {
       abortSubmit(currentLanguage === "en" ? "Cannot process payment for a cancelled order." : "งานที่อยู่ในสถานะ Cancel ไม่สามารถรับชำระเงินได้");
       return;
     }
     
-    const shop = shopLocations[selectedStoreIndex] || shopLocations[0];
+    const shop = shopLocations[selectedStoreIndex]
+      || (editingJobId && existingJob?.branchId ? shopLocations.find(s => s.id === existingJob.branchId) : null)
+      || shopLocations[0];
     const branchShift = getBranchOpenShift(shop?.id);
 
-    // Shift Guard (Policy C): When branch has shift system enabled (isPosEnabled), require an open shift from today for creating jobs or recording payment
-    if (shop?.isPosEnabled && (!editingJobId || isPayment)) {
+    // Shift Guard: When branch has shift system enabled (isPosEnabled), require an open shift from today ONLY when recording payment (Pay button)
+    if (shop?.isPosEnabled && isPayment && !isRewashJob && !isSplitDeliveryChildJob(existingJob)) {
       if (branchShift && isShiftDateFromPreviousDay(branchShift)) {
         abortSubmit(
           currentLanguage === "en"
             ? `Branch "${shop.name}" has an unclosed shift from ${format(new Date(branchShift.openedAt), "dd/MM/yyyy")}. Please close the pending shift first.`
-            : `สาขา "${shop.name}" มีกะค้างของวันที่ ${format(new Date(branchShift.openedAt), "dd/MM/yyyy")} กรุณาปิดกะเก่าก่อน${isPayment ? "รับชำระเงิน" : "สร้างบิลใหม่"}`
+            : `สาขา "${shop.name}" มีกะค้างของวันที่ ${format(new Date(branchShift.openedAt), "dd/MM/yyyy")} กรุณาปิดกะเก่าก่อนรับชำระเงิน`
         );
         window.dispatchEvent(new CustomEvent("alljobs-shift-action", { detail: { action: "close", branchId: shop.id } }));
         return;
@@ -3541,8 +4291,8 @@ function AdminPageContent() {
       if (!branchShift) {
         abortSubmit(
           currentLanguage === "en"
-            ? `Please open today's cashier shift for "${shop.name}" before ${isPayment ? "recording payment" : "creating a job"}.`
-            : `สาขา "${shop.name}" ยังไม่ได้เปิดกะลิ้นชักเงินสดของวันนี้ กรุณาเปิดกะก่อน${isPayment ? "กด Pay รับชำระเงิน" : "สร้างบิลใหม่"}`
+            ? `Please open today's cashier shift for "${shop.name}" before recording payment.`
+            : `สาขา "${shop.name}" ยังไม่ได้เปิดกะลิ้นชักเงินสดของวันนี้ กรุณาเปิดกะก่อนกด Pay รับชำระเงิน`
         );
         window.dispatchEvent(new CustomEvent("alljobs-shift-action", { detail: { action: "open", branchId: shop.id } }));
         return;
@@ -3568,18 +4318,10 @@ function AdminPageContent() {
 
     const validPickupDate = getValidDateOrNull(pickupScheduledTime);
     const validDeliveryDate = getValidDateOrNull(deliveryScheduledTime);
-    let finalBagImageUrls: string[] = [];
-    let finalBillImageUrls: string[] = [];
-    let finalPickupProofUrls: string[] = [];
-    let finalDeliveryProofUrls: string[] = [];
+    const finalBagImageUrls: string[] = [...bagImageUrls];
+    const finalBillImageUrls: string[] = [...billImageUrls];
     const targetEditingJobId = editingJobId;
     const isEditMode = !!targetEditingJobId;
-
-    // Trigger upload promises concurrently
-    const bagUploadPromise = uploaderRef.current ? uploaderRef.current.startUpload() : Promise.resolve(finalBagImageUrls);
-    const billUploadPromise = billUploaderRef.current ? billUploaderRef.current.startUpload() : Promise.resolve(finalBillImageUrls);
-    const pickupUploadPromise = (isAdmin && pickupUploaderRef.current) ? pickupUploaderRef.current.startUpload() : Promise.resolve(pickupProofImageUrls);
-    const deliveryUploadPromise = (isAdmin && deliveryUploaderRef.current) ? deliveryUploaderRef.current.startUpload() : Promise.resolve(deliveryProofImageUrls);
 
     const oldRemarks = adminNote.split(" | ").map(r => r.trim()).filter(Boolean);
     const customRemarks = Array.from(new Set(oldRemarks.filter(r => 
@@ -3657,7 +4399,7 @@ function AdminPageContent() {
 
     const subtotal = isRewashJob ? 0 : dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
-    const expressRate = serviceSpeed === "express_50" ? 0.5 : (serviceSpeed === "express_100" ? 1 : 0);
+    const expressRate = resolveDialogExpressRate();
     const surcharge = (!isRewashJob && expressRate > 0) ? safeCeil(subtotal * expressRate) : 0;
 
     // Discount on (subtotal + surcharge), then subtract promo discount (only if applied via Apply button), then add fee and VAT
@@ -3731,8 +4473,34 @@ function AdminPageContent() {
     }
 
     if (!isAlreadyPaidJob && (paymentChannel === "Deduct Member" || splitMemberDeductAmt > 0) && isMemberWalletDisallowedByPromo) {
-      abortSubmit(`โปรโมชั่น ${appliedPromo?.code || ""} ไม่สามารถชำระด้วยเครดิตสมาชิก (Deduct Member) ได้ กรุณาเลือกชำระด้วยเงินสด โอนเงิน หรือบัตรเครดิต`);
+      abortSubmit(
+        hasWinterBeddingPromoInCart
+          ? "โปรโมชั่น Winter Bedding Set ฿899 ชำระได้เฉพาะเงินสด / โอนเงิน / บัตรเครดิต เท่านั้น (ห้ามหักเครดิต Member)"
+          : `โปรโมชั่น ${appliedPromo?.code || ""} ไม่สามารถชำระด้วยเครดิตสมาชิก (Deduct Member) ได้ กรุณาเลือกชำระด้วยเงินสด โอนเงิน หรือบัตรเครดิต`
+      );
       return;
+    }
+
+    if (!isAlreadyPaidJob && hasWinterBeddingPromoInCart) {
+      const promoItem = dialogCart.find(isWinterBeddingPromoItem);
+      if (promoItem && Number(promoItem.quantity) > 1) {
+        abortSubmit("โปรโมชั่น Winter Bedding Set ฿899 จำกัด 1 สิทธิ์ (1 เซ็ต) ต่อลูกค้าตลอดรายการ");
+        return;
+      }
+      const winterCamp = promoCampaigns.find((c) => c.id === WINTER_BEDDING_CAMPAIGN_ID);
+      if (winterCamp && winterCamp.enabled === false) {
+        abortSubmit("แคมเปญ Winter Bedding Set ฿899 ถูกปิดใช้งานอยู่");
+        return;
+      }
+      const usage = hasCustomerUsedWinterBeddingPromo(
+        jobs,
+        selectedProfileCustomer || { name: customerName, phone: customerPhone },
+        editingJobId
+      );
+      if (usage.used) {
+        abortSubmit(`ลูกค้าท่านนี้ใช้สิทธิ์ Winter Bedding Set ฿899 ครบ 1 ครั้งแล้ว (ออเดอร์ #${usage.existingJobId})`);
+        return;
+      }
     }
 
     if (isNewDeduction) {
@@ -3803,8 +4571,39 @@ function AdminPageContent() {
             Math.abs((Number(existingJob.fee) || 0) - fee) > 0.01
           )
     );
+    const isProformaCurrentForCart = Boolean(
+      proformaPressedSinceLastEdit && (!lastProformaCartHash || currentCartHash === lastProformaCartHash)
+    );
 
     const hasActualItems = Boolean((itemsPayload && itemsPayload.length > 0) || (dialogCart && dialogCart.length > 0));
+
+    // [PROFORMA EDIT GUARD - Option C]:
+    // When an order already has a Proforma INV in the system, and the user modified cart items / fee / discount / total
+    // without pressing the Proforma Receipt button for this new cart state, prompt confirmation before saving!
+    if (
+      !isPayment &&
+      !options?.confirmProformaOnSave &&
+      editingJobId &&
+      !isAlreadyPaidJob &&
+      !isExistingCancelled &&
+      existingProformaNum &&
+      isCartChangedFromLastProforma &&
+      !isProformaCurrentForCart
+    ) {
+      const nextRev = (proformaRevision !== null ? proformaRevision : (isRfJob ? 1 : 0)) + 1;
+      isSubmittingLockRef.current = false;
+      setIsSubmitting(false);
+      setProformaConfirmModal({
+        open: true,
+        source: "save_changes",
+        isNewRevision: true,
+        proformaNumber: existingProformaNum,
+        targetRevision: nextRev,
+        totalAmount: calculatedTotal,
+        itemCount: dialogCart.length,
+      });
+      return;
+    }
 
     let targetProformaNum: string | null = null;
     let effectiveProformaRevision: number | null = null;
@@ -3827,13 +4626,13 @@ function AdminPageContent() {
           targetProformaNum = generateProformaBaseNumber(targetEditingJobId);
         }
 
-        if (isCartChangedFromLastProforma && !proformaPressedSinceLastEdit) {
-          // Items were edited and user clicked Pay directly -> Auto-bump revision!
+        if (isCartChangedFromLastProforma && !isProformaCurrentForCart) {
+          // Items were edited and user clicked Pay directly (or edited after pressing Proforma) -> Auto-bump revision!
           effectiveProformaRevision = (proformaRevision !== null ? proformaRevision : (isRfJob ? 1 : 0)) + 1;
           effectiveProformaCartHash = currentCartHash;
         } else {
           effectiveProformaRevision = isRfJob ? Math.max(1, proformaRevision ?? 1) : (proformaRevision ?? 0);
-          effectiveProformaCartHash = baseCartHashToCompare || currentCartHash;
+          effectiveProformaCartHash = currentCartHash;
         }
       } else {
         // Job NEVER had a Proforma before, but user clicked Pay with actual items:
@@ -3851,16 +4650,16 @@ function AdminPageContent() {
       }
     } else {
       // ── Save Changes flow (isPayment === false) ────────────────────
-      // Rule: Revision will ONLY bump if user explicitly pressed Proforma in this session.
-      // Saving edits without pressing Proforma retains the existing revision (or null if never issued).
-      if (proformaPressedSinceLastEdit) {
+      // Rule: Revision stays same ONLY if user pressed Proforma AFTER the most recent cart edit.
+      // If user edited items/weights AFTER pressing Proforma (or on a job that already has a Proforma), bump revision!
+      if (isProformaCurrentForCart) {
         targetProformaNum = (proformaReceiptNumber && proformaReceiptNumber !== "DRAFT")
           ? cleanProformaNumber(proformaReceiptNumber)
           : (targetEditingJobId ? generateProformaBaseNumber(targetEditingJobId) : null);
         effectiveProformaRevision = isRfJob ? Math.max(1, proformaRevision ?? 1) : (proformaRevision ?? 0);
         effectiveProformaCartHash = currentCartHash;
-      } else if (existingProformaNum) {
-        targetProformaNum = existingProformaNum;
+      } else if (existingProformaNum || proformaPressedSinceLastEdit) {
+        targetProformaNum = existingProformaNum || (targetEditingJobId ? generateProformaBaseNumber(targetEditingJobId) : null);
         if (isCartChangedFromLastProforma && !isAlreadyPaidJob) {
           // Smart Auto-Regen: Items / weights / fee changed on unpaid job with existing proforma -> bump revision!
           effectiveProformaRevision = (proformaRevision !== null ? proformaRevision : (isRfJob ? 1 : 0)) + 1;
@@ -3911,6 +4710,17 @@ function AdminPageContent() {
 
     const isSplitChildJob = Boolean(editingJobId && existingJob && isSplitDeliveryChildJob(existingJob));
     const isNoChargePrepaidJob = Boolean(isRewashJob || isSplitChildJob);
+    const isPosOrderAutoProcess = Boolean(
+      isWalkIn &&
+      (itemsPayload.length > 0 || isNoChargePrepaidJob) &&
+      (!editingJobId || (existingJob?.source === "pos" && existingJob?.status === "billing" && (!existingParsedNotes?.kanbanStage || existingParsedNotes?.kanbanStage === "billing")))
+    );
+
+    // Trigger upload promises concurrently ONLY AFTER all early-return validation & Proforma confirmation modal checks pass
+    const bagUploadPromise = uploaderRef.current ? uploaderRef.current.startUpload() : Promise.resolve(finalBagImageUrls);
+    const billUploadPromise = billUploaderRef.current ? billUploaderRef.current.startUpload() : Promise.resolve(finalBillImageUrls);
+    const pickupUploadPromise = (isAdmin && pickupUploaderRef.current) ? pickupUploaderRef.current.startUpload() : Promise.resolve(pickupProofImageUrls);
+    const deliveryUploadPromise = (isAdmin && deliveryUploaderRef.current) ? deliveryUploaderRef.current.startUpload() : Promise.resolve(deliveryProofImageUrls);
 
     const newJobData: any = {
 
@@ -3924,7 +4734,9 @@ function AdminPageContent() {
       type: (isAlreadyPaidJob && existingJob?.type)
         ? existingJob.type
         : (isWalkIn ? (isDelivery ? "delivery" : "in_store") : ((isPickup && isDelivery) ? "full_service" : (isPickup ? "pickup" : (isDelivery ? "delivery" : "in_store")))),
-      subStatus: isWalkIn && !editingSubStatus ? "billing" : editingSubStatus,
+      subStatus: isPosOrderAutoProcess
+        ? (editingSubStatus && editingSubStatus !== "billing" ? editingSubStatus : "wash")
+        : (isWalkIn && !editingSubStatus ? "billing" : editingSubStatus),
       source: isWalkIn ? "pos" : "app",
       status: (() => {
         const isNoService = !isPickup && !isDelivery && !isWalkIn;
@@ -3980,7 +4792,7 @@ function AdminPageContent() {
       deliveryDistance: isDelivery ? deliveryDist : 0,
       distance: (isDelivery && deliveryDist) ? deliveryDist : (isPickup ? pickupDist : 0),
       shiftId: targetShiftId,
-      pickupCommission: (isRewashJob || noRiderCommission || isSplitChildJob)
+      pickupCommission: (isRewashJob || noRiderCommission || isSplitChildJob || isThirdPartyRiderId(pickupRiderId))
         ? 0
         : (isPickup 
           ? ((editingJobId && existingJob && (existingJob.status === 'billing' || existingJob.status === 'delivery' || existingJob.status === 'completed') && (existingJob.pickupCommission ?? 0) > 0) 
@@ -3992,13 +4804,16 @@ function AdminPageContent() {
                   isDelivery,
                   deliveryDist,
                   systemSettings,
+                  branchId: shop?.id,
+                  area: shop?.area,
+                  branchName: shop?.name,
                   isVIP: Boolean(selectedVIPLabel),
                   isFreeDelivery: activeIsFreeDelivery,
                   isRewash: isRewashJob,
                   noRiderCommission,
                 }).pickupCommission) 
           : 0),
-      deliveryCommission: (isRewashJob || noRiderCommission)
+      deliveryCommission: (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
         ? 0
         : (isDelivery 
           ? ((editingJobId && existingJob && (existingJob.status === 'completed' || existingJob.legs?.deliveryOutbound?.status === 'completed') && (existingJob.deliveryCommission ?? 0) > 0) 
@@ -4010,6 +4825,9 @@ function AdminPageContent() {
                   isDelivery,
                   deliveryDist,
                   systemSettings,
+                  branchId: shop?.id,
+                  area: shop?.area,
+                  branchName: shop?.name,
                   isVIP: Boolean(selectedVIPLabel),
                   isFreeDelivery: isSplitChildJob ? false : activeIsFreeDelivery,
                   isRewash: isRewashJob,
@@ -4082,6 +4900,9 @@ function AdminPageContent() {
         }
 
         const cleanLogs = finalAdminLogs.map(({ isNew, ...rest }) => rest);
+        const isDismissedAutoPromoToSave = Boolean(
+          !appliedPromo && !promoCodeInput.trim() && (userDismissedPromo || existingParsedNotes?.dismissedAutoPromo)
+        );
         const notesObj: any = {
           ...existingParsedNotes,
           notes: cleanLogs,
@@ -4093,13 +4914,38 @@ function AdminPageContent() {
           foldedCount: hasFolded ? Math.max(0, Number(foldedCount) || 0) : 0,
           processingBranchId: (processingBranchId && processingBranchId !== shop.id) ? processingBranchId : null,
           contactChannel: dialogContactChannel || existingParsedNotes?.contactChannel || null,
-          customerLineId: dialogLineProfileId.trim() || existingParsedNotes?.customerLineId || null,
-          customerWhatsappId: dialogWhatsappId.trim() || existingParsedNotes?.customerWhatsappId || null,
+          customerLineId: dialogContactChannel === "whatsapp" ? null : (dialogLineProfileId.trim() || existingParsedNotes?.customerLineId || null),
+          customerWhatsappId: dialogContactChannel === "line" ? null : (dialogWhatsappId.trim() || existingParsedNotes?.customerWhatsappId || null),
+          dismissedAutoPromo: isDismissedAutoPromoToSave,
+          thirdPartyPickup: (isPickup && isThirdPartyRiderId(pickupRiderId))
+            ? normalizeThirdPartyLegInfo(pickupRiderId, {
+                vendorName: pickupThirdParty.vendorName,
+                trackingUrl: pickupThirdParty.trackingUrl,
+                cost: pickupThirdParty.cost !== "" ? Number(pickupThirdParty.cost) : null,
+              })
+            : null,
+          thirdPartyDelivery: (isDelivery && isThirdPartyRiderId(deliveryRiderId))
+            ? normalizeThirdPartyLegInfo(deliveryRiderId, {
+                vendorName: deliveryThirdParty.vendorName,
+                trackingUrl: deliveryThirdParty.trackingUrl,
+                cost: deliveryThirdParty.cost !== "" ? Number(deliveryThirdParty.cost) : null,
+              })
+            : null,
         };
+        if (isPayment) {
+          notesObj.shopPaidBy = user?.name || user?.email || "Admin";
+        } else if (!existingParsedNotes?.shopPaidBy && isNoChargePrepaidJob) {
+          notesObj.shopPaidBy = user?.name || user?.email || "Admin";
+        }
         if (isNoChargePrepaidJob) {
           notesObj.isBillSent = true;
         }
-        if (false && editingSubStatus && ['wash', 'dry', 'iron', 'ready'].includes(editingSubStatus || '')) {
+        if (isPosOrderAutoProcess) {
+          notesObj.kanbanStage = "process";
+          notesObj.isBillSent = true;
+          notesObj.billSentAt = existingParsedNotes?.billSentAt || new Date().toISOString();
+          notesObj.billSentBy = existingParsedNotes?.billSentBy || user?.name || user?.email || "POS";
+        } else if (false && editingSubStatus && ['wash', 'dry', 'iron', 'ready'].includes(editingSubStatus || '')) {
           notesObj.kanbanStage = 'process';
         } else if (editingSubStatus === 'billing' && existingJob?.status !== 'delivery') {
           notesObj.kanbanStage = 'billing';
@@ -4146,12 +4992,12 @@ function AdminPageContent() {
             if (isNaN(d.getTime())) return '';
             return format(roundToNearest30(d), "yyyy-MM-dd'T'HH:mm");
           };
-          if (pickupScheduledTime === toRoundedMinStr(orig.pickupScheduledAt || orig.scheduledAt)) {
+          if (pickupScheduledTime === (orig._initialPickupTimeStr || toRoundedMinStr(orig.pickupScheduledAt || orig.scheduledAt))) {
             data.pickupScheduledAt = orig.pickupScheduledAt;
             data.pickupScheduledEndAt = orig.pickupScheduledEndAt;
             data.scheduledAt = orig.scheduledAt;
           }
-          if (deliveryScheduledTime === toRoundedMinStr(orig.deliveryScheduledAt)) {
+          if (deliveryScheduledTime === (orig._initialDeliveryTimeStr || toRoundedMinStr(orig.deliveryScheduledAt))) {
             data.deliveryScheduledAt = orig.deliveryScheduledAt;
             data.deliveryScheduledEndAt = orig.deliveryScheduledEndAt;
           }
@@ -4176,7 +5022,7 @@ function AdminPageContent() {
           }
 
           const normAdminNotes = (raw: any) => {
-            if (!raw) return JSON.stringify({ notes: [], payments: [], isTaxInvoiceRequested: false, isRewash: false, rewashFromJobId: null, noRiderCommission: false, hangerCount: 0, foldedCount: 0, processingBranchId: null });
+            if (!raw) return JSON.stringify({ notes: [], payments: [], isTaxInvoiceRequested: false, isRewash: false, rewashFromJobId: null, noRiderCommission: false, hangerCount: 0, foldedCount: 0, processingBranchId: null, dismissedAutoPromo: false, kanbanStage: null, isBillSent: false });
             try {
               const p = typeof raw === 'string' ? JSON.parse(raw) : raw;
               const notes = (Array.isArray(p) ? p : (Array.isArray(p?.notes) ? p.notes : [])).map(({ isNew, ...rest }: any) => rest);
@@ -4188,10 +5034,15 @@ function AdminPageContent() {
               const hangerCountVal = Math.max(0, Number(p?.hangerCount) || 0);
               const foldedCountVal = Math.max(0, Number(p?.foldedCount) || 0);
               const processingBranchIdVal = p?.processingBranchId || null;
-              const contactChannelVal = p?.contactChannel || null;
-              const customerLineIdVal = p?.customerLineId || null;
-              const customerWhatsappIdVal = p?.customerWhatsappId || null;
-              return JSON.stringify({ notes, payments, isTaxInvoiceRequested: isTax, isRewash, rewashFromJobId, noRiderCommission, hangerCount: hangerCountVal, foldedCount: foldedCountVal, processingBranchId: processingBranchIdVal, contactChannel: contactChannelVal, customerLineId: customerLineIdVal, customerWhatsappId: customerWhatsappIdVal });
+              const contactChannelVal = p?.contactChannel ?? orig._initialContactChannel ?? null;
+              const customerLineIdVal = p?.customerLineId ?? orig._initialLineId ?? null;
+              const customerWhatsappIdVal = p?.customerWhatsappId ?? orig._initialWhatsappId ?? null;
+              const dismissedAutoPromoVal = Boolean(p?.dismissedAutoPromo);
+              const thirdPartyPickupVal = p?.thirdPartyPickup || null;
+              const thirdPartyDeliveryVal = p?.thirdPartyDelivery || null;
+              const kanbanStageVal = p?.kanbanStage || null;
+              const isBillSentVal = Boolean(p?.isBillSent);
+              return JSON.stringify({ notes, payments, isTaxInvoiceRequested: isTax, isRewash, rewashFromJobId, noRiderCommission, hangerCount: hangerCountVal, foldedCount: foldedCountVal, processingBranchId: processingBranchIdVal, contactChannel: contactChannelVal, customerLineId: customerLineIdVal, customerWhatsappId: customerWhatsappIdVal, dismissedAutoPromo: dismissedAutoPromoVal, thirdPartyPickup: thirdPartyPickupVal, thirdPartyDelivery: thirdPartyDeliveryVal, kanbanStage: kanbanStageVal, isBillSent: isBillSentVal });
             } catch {
               return String(raw);
             }
@@ -4376,22 +5227,43 @@ function AdminPageContent() {
           }
         }
 
+        const stripQuery = (u: string) => String(u || "").split("?")[0];
+        const hasBaseUrl = (list: string[], url: string) => {
+          const targetBase = stripQuery(url);
+          return list.some(item => stripQuery(item) === targetBase);
+        };
+
         if (JSON.stringify(safeBagUrls) !== JSON.stringify(origBagImageUrls)) {
           payload.bagImageUrl = (safeBagUrls.length > 0 ? JSON.stringify(safeBagUrls) : null) as any;
+          if (canDeleteLaundryBags && origBagImageUrls.some(u => !hasBaseUrl(safeBagUrls, u))) {
+            (payload as any).isExplicitImageDelete = true;
+          }
         }
         const isItemsOrAmountChanged = Boolean(payload.items || payload.totalAmount !== undefined);
         if (isPayment || (isItemsOrAmountChanged && existingJob?.isPaid)) {
           safeBillUrls = safeBillUrls.filter(u => typeof u === "string" && !u.includes(`receipt-${targetEditingJobId}`) && !u.includes("/receipt-"));
           payload.billImageUrl = (safeBillUrls.length > 0 ? JSON.stringify(safeBillUrls) : null) as any;
+          if (isAdmin && origBillImageUrls.some(u => !u.includes(`receipt-${targetEditingJobId}`) && !u.includes("/receipt-") && !hasBaseUrl(safeBillUrls, u))) {
+            (payload as any).isExplicitImageDelete = true;
+          }
         } else if (JSON.stringify(safeBillUrls) !== JSON.stringify(origBillImageUrls)) {
           payload.billImageUrl = (safeBillUrls.length > 0 ? JSON.stringify(safeBillUrls) : null) as any;
+          if (isAdmin && origBillImageUrls.some(u => !hasBaseUrl(safeBillUrls, u))) {
+            (payload as any).isExplicitImageDelete = true;
+          }
         }
         if (JSON.stringify(safePickupUrls) !== JSON.stringify(origPickupProofImageUrls)) {
           payload.pickupProofImageUrl = (safePickupUrls.length > 0 ? JSON.stringify(safePickupUrls) : null) as any;
+          if (isAdmin && origPickupProofImageUrls.some(u => !hasBaseUrl(safePickupUrls, u))) {
+            (payload as any).isExplicitImageDelete = true;
+          }
         }
         if (JSON.stringify(safeDeliveryUrls) !== JSON.stringify(origDeliveryProofImageUrls)) {
           payload.deliveryProofImageUrl = (safeDeliveryUrls.length > 0 ? JSON.stringify(safeDeliveryUrls) : null) as any;
           payload.proofImageUrl = (safeDeliveryUrls.length > 0 ? JSON.stringify(safeDeliveryUrls) : null) as any;
+          if (isAdmin && origDeliveryProofImageUrls.some(u => !hasBaseUrl(safeDeliveryUrls, u))) {
+            (payload as any).isExplicitImageDelete = true;
+          }
         }
 
         // [AUTO-PROFORMA] Capture proforma ONLY IF:
@@ -4408,7 +5280,7 @@ function AdminPageContent() {
         );
         const shouldCaptureProforma = Boolean(
           targetProformaNum && 
-          (proformaPressedSinceLastEdit || (isShopPaidNow && hasActualItems) || (isCartChangedFromLastProforma && !isAlreadyPaidJob))
+          (proformaPressedSinceLastEdit || (isShopPaidNow && hasActualItems) || Boolean(options?.confirmProformaOnSave))
         );
         let resolvedFinalProformaNum = "";
         let resolvedFinalRevision = 0;
@@ -4556,6 +5428,7 @@ function AdminPageContent() {
                 isShopPaid: false,
                 isPaid: false,
                 adminNotesJson: proformaAdminNotesJson,
+                billImageUrl: existingJob?.billImageUrl || (safeBillUrls.length > 0 ? JSON.stringify(safeBillUrls) : null),
                 walletBalance: walletBalanceBeforePay,
                 walletBalanceAfter: undefined,
                 isDraft: true,
@@ -4573,19 +5446,27 @@ function AdminPageContent() {
               walletBalanceAfter: undefined,
             };
             const baseBillsForCapture = [...safeBillUrls];
-            // Offload to microtask so it doesn't block dialog close
-            Promise.resolve().then(async () => {
+            // Enqueue in idle serialized capture queue so Save never freezes older CPUs
+            enqueueBackgroundCapture(async () => {
+              const proformaFilename = `proforma-${finalProformaNum}-rev${finalRevision}.png`;
               try {
+                const { generateA5ReceiptImage, markReceiptCaptureStarted, clearReceiptCaptureLock } = await import("@/lib/a5-canvas-generator");
                 const { uploadReceiptImage, generateThermalReceiptImage } = await import("@/lib/thermal-canvas-generator");
+                if (!markReceiptCaptureStarted(proformaFilename)) return;
                 const proformaBlob = systemSettings?.receiptPaperSize === "A5"
-                  ? await (await import("@/lib/a5-canvas-generator")).generateA5ReceiptImage(proformaCapData, activeShop)
+                  ? await generateA5ReceiptImage(proformaCapData, activeShop)
                   : await generateThermalReceiptImage(proformaCapData, activeShop);
-                if (proformaBlob) {
-                  const proformaFilename = `proforma-${finalProformaNum}-rev${finalRevision}.png`;
-                  const proformaUrl = await uploadReceiptImage(proformaBlob, targetEditingJobId, proformaFilename);
-                  if (proformaUrl) {
+                if (!proformaBlob) {
+                  clearReceiptCaptureLock(proformaFilename);
+                  return;
+                }
+                const proformaUrl = await uploadReceiptImage(proformaBlob, targetEditingJobId, proformaFilename);
+                if (!proformaUrl) {
+                  clearReceiptCaptureLock(proformaFilename);
+                  return;
+                }
+                if (proformaUrl) {
                     const capturedUrl = proformaUrl;
-                    const cleanBase = finalProformaNum;
                     const sortBills = (arr: string[]) => {
                       arr.sort((a, b) => {
                         const aIsPf = a.includes("proforma-");
@@ -4606,8 +5487,6 @@ function AdminPageContent() {
                       return arr;
                     };
 
-                    // Always compute next bills from target job's latest store snapshot (or baseBillsForCapture)
-                    // so we NEVER mix with another job's billImageUrls state!
                     const currentTargetJob = jobStore.getSnapshot().find(j => j.id === targetEditingJobId);
                     let targetCurrentBills = baseBillsForCapture;
                     try {
@@ -4617,22 +5496,25 @@ function AdminPageContent() {
                       }
                     } catch {}
                     const filteredTargetBills = targetCurrentBills
-                      .filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes(`proforma-${cleanBase}-rev${finalRevision}.png`));
+                      .filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes("proforma-"));
                     const nextTargetBills = sortBills(Array.from(new Set([capturedUrl, ...filteredTargetBills])));
 
-                    const updatedProformaJob = await jobStore.updateJobDetails(targetEditingJobId, { billImageUrl: JSON.stringify(nextTargetBills) } as any);
+                    const updatedProformaJob = await jobStore.updateJobDetails(targetEditingJobId, { billImageUrl: JSON.stringify(nextTargetBills), __silentBackground: true } as any);
                     if ((updatedProformaJob as any)?.updatedAt && originalJobRef.current && editingJobIdRef.current === targetEditingJobId) {
                       (originalJobRef.current as any).updatedAt = (updatedProformaJob as any).updatedAt;
                     }
 
-                    // ONLY update React state if the dialog is still editing this exact same job!
                     if (editingJobIdRef.current === targetEditingJobId) {
                       setBillImageUrls(prev => {
-                        const filtered = prev.filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes(`proforma-${cleanBase}-rev${finalRevision}.png`));
-                        return sortBills(Array.from(new Set([capturedUrl, ...filtered])));
+                        const filtered = prev.filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes("proforma-"));
+                        const next = sortBills(Array.from(new Set([capturedUrl, ...filtered])));
+                        setOrigBillImageUrls(next);
+                        if (originalJobRef.current) {
+                          (originalJobRef.current as any).billImageUrl = JSON.stringify(next);
+                        }
+                        return next;
                       });
                     }
-                  }
                 }
               } catch (e) {
                 console.warn("[AutoProforma] Background proforma capture failed:", e);
@@ -4646,7 +5528,7 @@ function AdminPageContent() {
         if (isPayment && isShopPaidNow && hasActualItems) {
           const receiptFilename = `receipt-${targetEditingJobId}.png`;
           const baseBillsForRec = [...safeBillUrls];
-          Promise.resolve().then(async () => {
+          enqueueBackgroundCapture(async () => {
             try {
               const { generateA5ReceiptImage, markReceiptCaptureStarted, clearReceiptCaptureLock } = await import("@/lib/a5-canvas-generator");
               const { generateThermalReceiptImage, uploadReceiptImage } = await import("@/lib/thermal-canvas-generator");
@@ -4700,13 +5582,20 @@ function AdminPageContent() {
               const filteredTargetBills = targetCurrentBills
                 .filter(u => isBillUrlBelongingToJob(u, targetEditingJobId) && !u.includes(receiptFilename) && !u.includes("/receipt-"));
               const nextTargetBills = Array.from(new Set([recUrl, ...filteredTargetBills]));
-              const updatedRecJob = await jobStore.updateJobDetails(targetEditingJobId, { billImageUrl: JSON.stringify(nextTargetBills) } as any);
+              const updatedRecJob = await jobStore.updateJobDetails(targetEditingJobId, { billImageUrl: JSON.stringify(nextTargetBills), __silentBackground: true } as any);
               if ((updatedRecJob as any)?.updatedAt && originalJobRef.current && editingJobIdRef.current === targetEditingJobId) {
                 (originalJobRef.current as any).updatedAt = (updatedRecJob as any).updatedAt;
               }
 
               if (editingJobIdRef.current === targetEditingJobId) {
-                setBillImageUrls(prev => prev.includes(recUrl) ? prev : [...prev, recUrl]);
+                setBillImageUrls(prev => {
+                  const next = prev.includes(recUrl) ? prev : [...prev, recUrl];
+                  setOrigBillImageUrls(next);
+                  if (originalJobRef.current) {
+                    (originalJobRef.current as any).billImageUrl = JSON.stringify(next);
+                  }
+                  return next;
+                });
               }
             } catch (e) {
               console.warn("[AutoReceipt] Background existing-job receipt capture failed:", e);
@@ -4739,6 +5628,22 @@ function AdminPageContent() {
           // Redeem promo code if applied (fire-and-forget)
           if (appliedPromo) {
             handleRedeemPromo(appliedPromo.code, targetEditingJobId, calculatedTotal + promoDiscountAmount, promoDiscountAmount);
+          }
+        } else if (options?.confirmProformaOnSave && resolvedFinalProformaNum) {
+          setProformaReceiptNumber(resolvedFinalProformaNum);
+          setProformaRevision(resolvedFinalRevision);
+          setLastProformaCartHash(resolvedFinalCartHash);
+          setProformaPressedSinceLastEdit(true);
+          setDraftCreatedAt(new Date());
+          setIsDraftPreview(true);
+          setIsPaymentEvent(false);
+          setShowReceipt(true);
+        } else if (options?.openGatewayOnCreate) {
+          const latestSavedJob = jobStore.getSnapshot().find(j => j.id === targetEditingJobId);
+          if (latestSavedJob) {
+            setEditingJobId(latestSavedJob.id);
+            originalJobRef.current = JSON.parse(JSON.stringify(latestSavedJob));
+            setOnlinePaymentJob(latestSavedJob);
           }
         } else {
           resetDialogForm();
@@ -4913,33 +5818,41 @@ function AdminPageContent() {
             walletBalanceAfter: undefined,
           };
           const capturedSavedJobId = savedJobId;
-          Promise.resolve().then(async () => {
+          enqueueBackgroundCapture(async () => {
+            const proformaFilename = `proforma-${autoProformaNum}-rev0.png`;
             try {
+              const { generateA5ReceiptImage, markReceiptCaptureStarted, clearReceiptCaptureLock } = await import("@/lib/a5-canvas-generator");
               const { uploadReceiptImage, generateThermalReceiptImage } = await import("@/lib/thermal-canvas-generator");
+              if (!markReceiptCaptureStarted(proformaFilename)) return;
               const proformaBlob = systemSettings?.receiptPaperSize === "A5"
-                ? await (await import("@/lib/a5-canvas-generator")).generateA5ReceiptImage(proformaCapData, activeShop)
+                ? await generateA5ReceiptImage(proformaCapData, activeShop)
                 : await generateThermalReceiptImage(proformaCapData, activeShop);
-              if (proformaBlob) {
-                const proformaFilename = `proforma-${autoProformaNum}-rev0.png`;
-                const proformaUrl = await uploadReceiptImage(proformaBlob, capturedSavedJobId, proformaFilename);
-                if (proformaUrl) {
-                  const capturedUrl = proformaUrl;
-                  const currentTargetJob = jobStore.getSnapshot().find(j => j.id === capturedSavedJobId);
-                  let targetCurrentBills = [...safeNewBillUrls];
-                  try {
-                    if (currentTargetJob?.billImageUrl) {
-                      const parsed = JSON.parse(currentTargetJob.billImageUrl);
-                      if (Array.isArray(parsed)) targetCurrentBills = parsed;
-                    }
-                  } catch {}
-                  const nextTargetBills = targetCurrentBills.includes(capturedUrl)
-                    ? targetCurrentBills
-                    : [capturedUrl, ...targetCurrentBills];
-                  jobStore.updateJobDetails(capturedSavedJobId, { billImageUrl: JSON.stringify(nextTargetBills) } as any).catch(() => {});
-
-                  if (editingJobIdRef.current === capturedSavedJobId) {
-                    setBillImageUrls(prev => prev.includes(capturedUrl) ? prev : [capturedUrl, ...prev]);
+              if (!proformaBlob) {
+                clearReceiptCaptureLock(proformaFilename);
+                return;
+              }
+              const proformaUrl = await uploadReceiptImage(proformaBlob, capturedSavedJobId, proformaFilename);
+              if (!proformaUrl) {
+                clearReceiptCaptureLock(proformaFilename);
+                return;
+              }
+              if (proformaUrl) {
+                const capturedUrl = proformaUrl;
+                const currentTargetJob = jobStore.getSnapshot().find(j => j.id === capturedSavedJobId);
+                let targetCurrentBills = [...safeNewBillUrls];
+                try {
+                  if (currentTargetJob?.billImageUrl) {
+                    const parsed = JSON.parse(currentTargetJob.billImageUrl);
+                    if (Array.isArray(parsed)) targetCurrentBills = parsed;
                   }
+                } catch {}
+                const nextTargetBills = targetCurrentBills.includes(capturedUrl)
+                  ? targetCurrentBills
+                  : [capturedUrl, ...targetCurrentBills];
+                jobStore.updateJobDetails(capturedSavedJobId, { billImageUrl: JSON.stringify(nextTargetBills), __silentBackground: true } as any).catch(() => {});
+
+                if (editingJobIdRef.current === capturedSavedJobId) {
+                  setBillImageUrls(prev => prev.includes(capturedUrl) ? prev : [capturedUrl, ...prev]);
                 }
               }
             } catch (e) {
@@ -4992,7 +5905,7 @@ function AdminPageContent() {
           const capturedNewJobId = savedJobId;
           const receiptFilename = `receipt-${capturedNewJobId}.png`;
           const baseNewBills = [...safeNewBillUrls];
-          Promise.resolve().then(async () => {
+          enqueueBackgroundCapture(async () => {
             try {
               const { generateA5ReceiptImage, markReceiptCaptureStarted, clearReceiptCaptureLock } = await import("@/lib/a5-canvas-generator");
               const { generateThermalReceiptImage, uploadReceiptImage } = await import("@/lib/thermal-canvas-generator");
@@ -5046,7 +5959,7 @@ function AdminPageContent() {
               const filteredTargetBills = targetCurrentBills
                 .filter(u => !u.includes(receiptFilename) && !u.includes("/receipt-"));
               const nextTargetBills = Array.from(new Set([recUrl, ...filteredTargetBills]));
-              await jobStore.updateJobDetails(capturedNewJobId, { billImageUrl: JSON.stringify(nextTargetBills) } as any);
+              await jobStore.updateJobDetails(capturedNewJobId, { billImageUrl: JSON.stringify(nextTargetBills), __silentBackground: true } as any);
 
               if (editingJobIdRef.current === capturedNewJobId) {
                 setBillImageUrls(prev => prev.includes(recUrl) ? prev : [...prev, recUrl]);
@@ -5101,6 +6014,10 @@ function AdminPageContent() {
           if (appliedPromo && savedJobId) {
             handleRedeemPromo(appliedPromo.code, savedJobId, calculatedTotal + promoDiscountAmount, promoDiscountAmount);
           }
+        } else if (options?.openGatewayOnCreate) {
+          setEditingJobId(job.id);
+          originalJobRef.current = JSON.parse(JSON.stringify(job));
+          setOnlinePaymentJob(job);
         } else {
           resetDialogForm();
         }
@@ -5113,8 +6030,21 @@ function AdminPageContent() {
         setDialogReceivedCash("");
       }
 
-      // Auto-create Tax Invoice Task for Accounting Team if requested
-      if (isTaxInvoiceRequested && savedJobId) {
+      // Auto-create Tax Invoice Task for Accounting Team ONLY when newly requested (not on every subsequent job save)
+      const wasTaxInvoiceAlreadyRequested = Boolean(
+        isEditMode &&
+        existingJob &&
+        ((existingJob.remark && (existingJob.remark.includes("ขอใบกำกับภาษี") || existingJob.remark.includes("Tax Invoice") || existingJob.remark.includes("Req Tax Inv"))) ||
+          (() => {
+            try {
+              const p = existingJob.adminNotesJson ? JSON.parse(existingJob.adminNotesJson) : null;
+              return Boolean(p && typeof p === "object" && p.isTaxInvoiceRequested);
+            } catch {
+              return false;
+            }
+          })())
+      );
+      if (isTaxInvoiceRequested && !wasTaxInvoiceAlreadyRequested && savedJobId) {
         createTaxInvoiceTaskForJobAction({
           jobId: savedJobId,
           customerName: customerName || selectedProfileCustomer?.name,
@@ -5164,7 +6094,7 @@ function AdminPageContent() {
     if (showReceipt && isDraftPreview) {
       const subtotal = dialogCart.reduce((sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)), 0);
 
-      const expressRate = serviceSpeed === "express_50" ? 0.5 : (serviceSpeed === "express_100" ? 1 : 0);
+      const expressRate = resolveDialogExpressRate();
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
 
       // Discount on (subtotal + surcharge)
@@ -5213,10 +6143,18 @@ function AdminPageContent() {
         ? (Number((existingJobForProforma as any).walletBalanceAfter) + (existingJobWalletPaid > 0 ? existingJobWalletPaid : (Number(existingJobForProforma?.totalAmount) || 0)))
         : (selectedProfileCustomer?.creditBalance !== undefined ? selectedProfileCustomer.creditBalance : undefined);
 
+      const firstProformaIssuedDate = resolveFirstProformaIssuedAt(
+        existingJobForProforma || {
+          billImageUrl: billImageUrls.length > 0 ? JSON.stringify(billImageUrls) : null,
+          adminNotesJson: null,
+        }
+      );
+
       const mockJob: any = {
         id: editingJobId || "DRAFT",
         customerId: selectedProfileCustomer?.id || (editingJobId ? jobs.find(j => j.id === editingJobId)?.customerId : undefined),
-        createdAt: draftCreatedAt,
+        createdAt: firstProformaIssuedDate || (existingJobForProforma?.createdAt ? new Date(existingJobForProforma.createdAt) : draftCreatedAt),
+        billImageUrl: existingJobForProforma?.billImageUrl || (billImageUrls.length > 0 ? JSON.stringify(billImageUrls) : null),
         customerName: customerName || "Walk-In",
         customerPhone: formatReceiptCustomerPhone({ jobPhone: customerPhone, customer: selectedProfileCustomer }),
         isMember: selectedProfileCustomer?.isMember !== undefined ? selectedProfileCustomer.isMember : (editingJobId ? (jobs.find(j => j.id === editingJobId) as any)?.isMember : undefined),
@@ -5458,8 +6396,7 @@ function AdminPageContent() {
         (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
         0
       );
-      const expressRate =
-        serviceSpeed === "express_50" ? 0.5 : serviceSpeed === "express_100" ? 1 : 0;
+      const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
@@ -5496,7 +6433,16 @@ function AdminPageContent() {
   };
 
   const handleOpenBeamPaymentFromDialog = async () => {
-    if (!editingJobId || isStartingBeamPayment) return;
+    if (isStartingBeamPayment) return;
+    if (!editingJobId) {
+      setIsStartingBeamPayment(true);
+      try {
+        await handleCreate(false, { openGatewayOnCreate: true });
+      } finally {
+        setIsStartingBeamPayment(false);
+      }
+      return;
+    }
     setIsStartingBeamPayment(true);
     try {
       const current = jobs.find((j) => j.id === editingJobId) || activeJob;
@@ -5527,8 +6473,7 @@ function AdminPageContent() {
         (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
         0
       );
-      const expressRate =
-        serviceSpeed === "express_50" ? 0.5 : serviceSpeed === "express_100" ? 1 : 0;
+      const expressRate = resolveDialogExpressRate(serviceSpeed, dialogCart, current);
       const surcharge = expressRate > 0 ? safeCeil(subtotal * expressRate) : 0;
       const discountVal = showDialogDiscount
         ? (subtotal + surcharge) * (dialogDiscountPercent / 100)
@@ -5571,8 +6516,11 @@ function AdminPageContent() {
                 : isRfJob
                   ? 1
                   : 0;
+          const isProformaCurrentForCart = Boolean(
+            proformaPressedSinceLastEdit && (!lastProformaCartHash || currentCartHash === lastProformaCartHash)
+          );
           targetPfRev =
-            isCartChanged && !proformaPressedSinceLastEdit && !current.isPaid && !(current as any).isShopPaid
+            isCartChanged && !isProformaCurrentForCart && !current.isPaid && !(current as any).isShopPaid
               ? baseRev + 1
               : baseRev;
           targetPfHash = currentCartHash;
@@ -5631,6 +6579,40 @@ function AdminPageContent() {
   const stableHandleCreateNewJob = useCallback(() => {
     handleCreateNewJobRef.current();
   }, []);
+
+  const handleOpenSplitDeliveryRef = useRef(handleOpenSplitDelivery);
+  handleOpenSplitDeliveryRef.current = handleOpenSplitDelivery;
+  const stableHandleOpenSplitDelivery = useCallback((job: Job) => {
+    handleOpenSplitDeliveryRef.current(job);
+  }, []);
+
+  const handleCreateOrderFromCalculatorRef = useRef(handleCreateOrderFromCalculator);
+  handleCreateOrderFromCalculatorRef.current = handleCreateOrderFromCalculator;
+  const stableHandleCreateOrderFromCalculator = useCallback((payload: CalculatorOrderPayload) => {
+    handleCreateOrderFromCalculatorRef.current(payload);
+  }, []);
+
+  const stableHandleTopUp = useCallback((customer?: Customer | null) => {
+    const validCustomer =
+      customer && typeof customer === "object" && "id" in customer && typeof (customer as any).name === "string"
+        ? customer
+        : null;
+    setTopUpCustomer(validCustomer);
+    setShowTopUpDialog(true);
+  }, []);
+
+  const stableHandleNavigateToPois = useCallback(() => {
+    setActiveTab("pois");
+    window.history.replaceState(null, "", "#pois");
+  }, []);
+
+  const stableHandleNavigateToCalculator = useCallback(() => {
+    setActiveTab("calculator");
+    window.history.replaceState(null, "", "#calculator");
+  }, []);
+
+  const isNonameBrandJob =
+    ((activeJob as any)?.brand || (!editingJobId ? selectedProfileCustomer?.brand : null)) === "noname_laundry";
 
   return (
     <>
@@ -5746,6 +6728,27 @@ function AdminPageContent() {
                   </Link>
                 )}
 
+                {user?.role !== "rider" && systemSettings.enableItemCountQc !== "false" && (
+                  <motion.a
+                    href="#item-check"
+                    onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("item-check"); }}
+                    whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                    className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                      activeTab === "item-check"
+                        ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                    }`}
+                    title="Item Count & QC (ตรวจนับผ้าแยกแผนก)"
+                  >
+                    {activeTab === "item-check" && !isSidebarCollapsed && (
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                    )}
+                    <Shirt size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "item-check" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                    {!isSidebarCollapsed && <span className="truncate">Item Count & QC</span>}
+                  </motion.a>
+                )}
+
+                {hasAccess("tasks") && (
                 <motion.a
                   href="#tasks"
                   onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("tasks"); }}
@@ -5763,6 +6766,32 @@ function AdminPageContent() {
                   <ClipboardCheck size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "tasks" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
                   {!isSidebarCollapsed && <span className="truncate">Tasks</span>}
                 </motion.a>
+                )}
+
+                {canAccessAiBrain && (
+                  <motion.a
+                    href="#ai-brain"
+                    onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("ai-brain"); }}
+                    whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                    className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                      activeTab === "ai-brain"
+                        ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                    }`}
+                    title="AI Operations Brain"
+                  >
+                    {activeTab === "ai-brain" && !isSidebarCollapsed && (
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                    )}
+                    <Brain size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "ai-brain" ? "text-indigo-600" : "text-indigo-400 group-hover:text-indigo-700"}`} />
+                    {!isSidebarCollapsed && (
+                      <span className="truncate flex items-center gap-1.5">
+                        <span>AI Brain</span>
+                        <span className="text-[9px] font-black uppercase bg-indigo-100 text-indigo-700 px-1.5 py-0.2 rounded-full">AI</span>
+                      </span>
+                    )}
+                  </motion.a>
+                )}
               </div>
             )}
 
@@ -5811,6 +6840,33 @@ function AdminPageContent() {
                   </motion.a>
                 )}
 
+                {hasAccess("inbox") && (
+                  <motion.a
+                    href="#inbox"
+                    onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("inbox"); }}
+                    whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                    className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                      activeTab === "inbox"
+                        ? "bg-emerald-50/90 text-emerald-700 ring-1 ring-emerald-500/20 shadow-2xs font-bold"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                    }`}
+                    title="Omnichannel Chat (WhatsApp, LINE OA, Social)"
+                  >
+                    {activeTab === "inbox" && !isSidebarCollapsed && (
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-emerald-600 rounded-r-full" />
+                    )}
+                    <MessageSquare size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "inbox" ? "text-emerald-600" : "text-emerald-500 group-hover:text-emerald-600"}`} />
+                    {!isSidebarCollapsed && (
+                      <div className="flex items-center justify-between flex-1 min-w-0">
+                        <span className="truncate">Social Inbox (Chat)</span>
+                        <span className="ml-auto px-1.5 py-0.2 rounded-full text-[9px] font-black bg-emerald-100 text-emerald-800">
+                          WA/LINE
+                        </span>
+                      </div>
+                    )}
+                  </motion.a>
+                )}
+
                 {hasAccess("services") && (
                   <motion.a
                     href="#services"
@@ -5828,6 +6884,33 @@ function AdminPageContent() {
                     )}
                     <Tag size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "services" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
                     {!isSidebarCollapsed && <span className="truncate">Service Menu</span>}
+                  </motion.a>
+                )}
+
+                {(hasAccess("settings") || hasAccess("services")) && (
+                  <motion.a
+                    href="#price-lists"
+                    onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("price-lists"); }}
+                    whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                    className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                      activeTab === "price-lists"
+                        ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                    }`}
+                    title="Dynamic Price Lists"
+                  >
+                    {activeTab === "price-lists" && !isSidebarCollapsed && (
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                    )}
+                    <SlidersHorizontal size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "price-lists" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                    {!isSidebarCollapsed && (
+                      <div className="flex items-center justify-between flex-1 min-w-0">
+                        <span className="truncate">Price Lists</span>
+                        <span className="ml-auto px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
+                          {priceLists.length}
+                        </span>
+                      </div>
+                    )}
                   </motion.a>
                 )}
 
@@ -5967,6 +7050,7 @@ function AdminPageContent() {
             )}
 
             {/* Group 4: Management */}
+            {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("reconciliation") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("remote-desk") || hasAccess("supplies")) && (
             <div className="space-y-1">
               {!isSidebarCollapsed ? (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400 select-none">
@@ -6006,13 +7090,47 @@ function AdminPageContent() {
                       ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
                       : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
                   }`}
-                  title="Petty Cash (เงินสดย่อย)"
+                  title="Petty Cash Management (ระบบบริหารเงินสดย่อย)"
                 >
                   {activeTab === "petty-cash" && !isSidebarCollapsed && (
                     <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
                   )}
-                  <Wallet size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "petty-cash" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
-                  {!isSidebarCollapsed && <span className="truncate">Petty Cash</span>}
+                  <div className="relative shrink-0 flex items-center justify-center">
+                    <Wallet size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "petty-cash" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                    {isSidebarCollapsed && canApprovePettyCash && pettyCashPendingCount > 0 && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-rose-500 rounded-full animate-pulse border border-white" />
+                    )}
+                  </div>
+                  {!isSidebarCollapsed && (
+                    <div className="flex items-center justify-between flex-1 min-w-0 gap-1.5">
+                      <span className="truncate">Petty Cash</span>
+                      {canApprovePettyCash && pettyCashPendingCount > 0 && (
+                        <span className="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-black bg-rose-500 text-white animate-pulse shrink-0">
+                          {pettyCashPendingCount}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </motion.a>
+              )}
+
+              {hasAccess("reconciliation") && (
+                <motion.a
+                  href="#reconciliation"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("reconciliation"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "reconciliation"
+                      ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Bank & Gateway Reconciliation (กระทบยอดบัญชี)"
+                >
+                  {activeTab === "reconciliation" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                  )}
+                  <Scale size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Bank Reconciliation</span>}
                 </motion.a>
               )}
 
@@ -6033,6 +7151,26 @@ function AdminPageContent() {
                   )}
                   <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "building-report" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
                   {!isSidebarCollapsed && <span className="truncate">Building BD Report</span>}
+                </motion.a>
+              )}
+
+              {(canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && (
+                <motion.a
+                  href="#hotels"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("hotels"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "hotels"
+                      ? "bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Hotel Partners & QR Portal"
+                >
+                  {activeTab === "hotels" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-emerald-700 rounded-r-full" />
+                  )}
+                  <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "hotels" ? "text-emerald-700" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Hotel Partners</span>}
                 </motion.a>
               )}
 
@@ -6096,23 +7234,55 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
+              {hasAccess("remote-desk") && (
+                <motion.a
+                  href="#remote-desk"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("remote-desk"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "remote-desk"
+                      ? "bg-indigo-50/90 text-indigo-700 ring-1 ring-indigo-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Remote Desk (Branch PCs)"
+                >
+                  {activeTab === "remote-desk" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-indigo-600 rounded-r-full" />
+                  )}
+                  <Monitor size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "remote-desk" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Remote Desk</span>}
+                </motion.a>
+              )}
+
+              {hasAccess("supplies") && (
               <motion.a
-                href="https://thelaunderingcompany.com/"
-                target="_blank"
-                rel="noopener noreferrer"
+                href="#supplies"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setActiveTab("supplies");
+                  window.location.hash = "supplies";
+                }}
                 whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
-                className={`group flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer text-slate-600 hover:text-slate-900 hover:bg-slate-100/70`}
-                title="Order Detergent"
+                className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                  activeTab === "supplies"
+                    ? "bg-sky-50/90 text-sky-700 ring-1 ring-sky-500/20 shadow-2xs font-bold"
+                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                }`}
+                title="Order Supplies"
               >
-                <Droplets size={isSidebarCollapsed ? 20 : 17} className="shrink-0 text-sky-500" />
+                {activeTab === "supplies" && !isSidebarCollapsed && (
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-sky-600 rounded-r-full" />
+                )}
+                <Droplets size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "supplies" ? "text-sky-600" : "text-sky-500 group-hover:text-sky-600"}`} />
                 {!isSidebarCollapsed && (
                   <span className="truncate flex items-center justify-between flex-1">
-                    <span>Order Detergent</span>
-                    <ExternalLink size={12} className="text-slate-400 ml-1.5 shrink-0" />
+                    <span>Order Supplies</span>
                   </span>
                 )}
               </motion.a>
+              )}
             </div>
+            )}
           </nav>
 
           {/* Sidebar User Profile & Actions Footer */}
@@ -6250,6 +7420,23 @@ function AdminPageContent() {
                         <span>Billing</span>
                       </Link>
                     )}
+                    {user?.role !== "rider" && systemSettings.enableItemCountQc !== "false" && (
+                      <a
+                        href="#item-check"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("item-check");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "item-check" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Shirt size={17} className={activeTab === "item-check" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Item Count & QC</span>
+                      </a>
+                    )}
+                    {hasAccess("tasks") && (
                     <a
                       href="#tasks"
                       onClick={(e) => {
@@ -6264,6 +7451,23 @@ function AdminPageContent() {
                       <ClipboardCheck size={17} className={activeTab === "tasks" ? "text-indigo-600" : "text-slate-400"} />
                       <span>Tasks</span>
                     </a>
+                    )}
+                    {canAccessAiBrain && (
+                      <a
+                        href="#ai-brain"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("ai-brain");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "ai-brain" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Brain size={17} className={activeTab === "ai-brain" ? "text-indigo-600" : "text-indigo-400"} />
+                        <span>AI Brain</span>
+                      </a>
+                    )}
                   </div>
 
                   {/* Sales & CRM */}
@@ -6305,6 +7509,25 @@ function AdminPageContent() {
                         >
                           <Tag size={17} className={activeTab === "services" ? "text-indigo-600" : "text-slate-400"} />
                           <span>Service Menu</span>
+                        </a>
+                      )}
+                      {(hasAccess("settings") || hasAccess("services")) && (
+                        <a
+                          href="#price-lists"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            handleTabChange("price-lists");
+                            setIsMobileMenuOpen(false);
+                          }}
+                          className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                            activeTab === "price-lists" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                          }`}
+                        >
+                          <SlidersHorizontal size={17} className={activeTab === "price-lists" ? "text-indigo-600" : "text-slate-400"} />
+                          <span>Price Lists</span>
+                          <span className="ml-auto px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
+                            {priceLists.length}
+                          </span>
                         </a>
                       )}
                       {hasAccess("marketing") && (
@@ -6414,6 +7637,7 @@ function AdminPageContent() {
                   )}
 
                   {/* Management */}
+                  {(hasAccess("reports") || hasAccess("petty-cash") || hasAccess("building-report") || hasAccess("activity-logs") || hasAccess("users") || hasAccess("settings") || hasAccess("inbox") || hasAccess("supplies")) && (
                   <div className="space-y-1">
                     <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-slate-400">Management</p>
                     {hasAccess("reports") && (
@@ -6445,7 +7669,28 @@ function AdminPageContent() {
                         }`}
                       >
                         <Wallet size={17} className={activeTab === "petty-cash" ? "text-indigo-600" : "text-slate-400"} />
-                        <span>Petty Cash</span>
+                        <span className="flex-1">Petty Cash</span>
+                        {canApprovePettyCash && pettyCashPendingCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-black bg-rose-500 text-white animate-pulse">
+                            {pettyCashPendingCount}
+                          </span>
+                        )}
+                      </a>
+                    )}
+                    {hasAccess("reconciliation") && (
+                      <a
+                        href="#reconciliation"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("reconciliation");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "reconciliation" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Scale size={17} className={activeTab === "reconciliation" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Bank Reconciliation</span>
                       </a>
                     )}
                     {hasAccess("building-report") && (
@@ -6465,6 +7710,26 @@ function AdminPageContent() {
                   )}
                   <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "building-report" ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-700"}`} />
                   {!isSidebarCollapsed && <span className="truncate">Building BD Report</span>}
+                </motion.a>
+              )}
+
+              {(canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && (
+                <motion.a
+                  href="#hotels"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("hotels"); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "hotels"
+                      ? "bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-500/15 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Hotel Partners & QR Portal"
+                >
+                  {activeTab === "hotels" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-emerald-700 rounded-r-full" />
+                  )}
+                  <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "hotels" ? "text-emerald-700" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Hotel Partners</span>}
                 </motion.a>
               )}
 
@@ -6516,20 +7781,58 @@ function AdminPageContent() {
                         <span>Settings</span>
                       </a>
                     )}
+                    {hasAccess("remote-desk") && (
+                      <a
+                        href="#remote-desk"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleTabChange("remote-desk");
+                          setIsMobileMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                          activeTab === "remote-desk" ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/15" : "text-slate-600 hover:bg-slate-100/70"
+                        }`}
+                      >
+                        <Monitor size={17} className={activeTab === "remote-desk" ? "text-indigo-600" : "text-slate-400"} />
+                        <span>Remote Desk</span>
+                      </a>
+                    )}
+                    {hasAccess("inbox") && (
                     <a
-                      href="https://thelaunderingcompany.com/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setIsMobileMenuOpen(false)}
-                      className="flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all text-slate-600 hover:bg-slate-100/70 cursor-pointer"
+                      href="#inbox"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setActiveTab("inbox");
+                        window.location.hash = "inbox";
+                        setIsMobileMenuOpen(false);
+                      }}
+                      className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                        activeTab === "inbox" ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-500/20 font-bold" : "text-slate-600 hover:bg-slate-100/70"
+                      }`}
                     >
-                      <div className="flex items-center gap-3">
-                        <Droplets size={17} className="text-sky-500" />
-                        <span>Order Detergent</span>
-                      </div>
-                      <ExternalLink size={13} className="text-slate-400" />
+                      <MessageSquare size={17} className={activeTab === "inbox" ? "text-emerald-600" : "text-emerald-500"} />
+                      <span>Social Inbox (WhatsApp & LINE)</span>
                     </a>
+                    )}
+                    {hasAccess("supplies") && (
+                    <a
+                      href="#supplies"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setActiveTab("supplies");
+                        window.location.hash = "supplies";
+                        setIsMobileMenuOpen(false);
+                      }}
+                      className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-semibold transition-all cursor-pointer ${
+                        activeTab === "supplies" ? "bg-sky-50 text-sky-700 ring-1 ring-sky-500/20 font-bold" : "text-slate-600 hover:bg-slate-100/70"
+                      }`}
+                    >
+                      <Droplets size={17} className={activeTab === "supplies" ? "text-sky-600" : "text-sky-500"} />
+                      <span>Order Supplies</span>
+                    </a>
+                    )}
                   </div>
+                  )}
                 </nav>
 
                 {/* Drawer Footer Actions */}
@@ -6570,7 +7873,7 @@ function AdminPageContent() {
         </AnimatePresence>
 
         {/* Main Content */}
-        <main className="flex-1 flex flex-col min-w-0 bg-slate-50/70">
+        <main className="flex-1 flex flex-col min-w-0 bg-slate-50/70 tls-main-content tls-zoom-active">
           {isVersionOutdated && (
             <div className="w-full bg-amber-500 text-slate-950 px-4 py-2.5 text-xs font-bold flex items-center justify-between shadow-md z-30 shrink-0">
               <div className="flex items-center gap-2">
@@ -6579,7 +7882,13 @@ function AdminPageContent() {
               </div>
               <button 
                 type="button"
-                onClick={() => { Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); }); }}
+                onClick={() => {
+                  if (typeof window !== "undefined" && localStorage.getItem("authRememberMe") === "true") {
+                    window.location.reload();
+                  } else {
+                    Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); });
+                  }
+                }}
                 className="bg-slate-900 text-white px-3 py-1 rounded text-xs font-bold hover:bg-slate-800 transition shrink-0 cursor-pointer"
               >
                 รีเฟรชเดี๋ยวนี้ (Refresh)
@@ -6604,10 +7913,12 @@ function AdminPageContent() {
               const tabMeta: Record<string, { section: string; title: string; subtitle: string }> = {
                 dashboard: { section: "Operations", title: "Command Center", subtitle: "Live orders, fleet overview & team tasks" },
                 jobs: { section: "Operations", title: "All Jobs", subtitle: "Kanban board, order tracking & payment statuses" },
+                "item-check": { section: "Operations", title: "Laundry Item Count & Department QC", subtitle: "Checker garment counting, Washing & Ironing counter-checks, and Final Packing verification" },
                 pos: { section: "Operations", title: "POS Terminal", subtitle: "In-store walk-in & order creation" },
                 tasks: { section: "Operations", title: "Task Management", subtitle: "Team assignments, checklists & SLA tracking" },
                 customers: { section: "Sales & CRM", title: "Customers (CRM)", subtitle: "Profiles, corporate accounts, wallets & vouchers" },
                 services: { section: "Sales & CRM", title: "Service Menu", subtitle: "Pricing tiers, laundry packages & catalog" },
+                "price-lists": { section: "Sales & CRM", title: "Dynamic Price Lists", subtitle: "Corporate B2B contracts & custom customer price overrides" },
                 marketing: { section: "Sales & CRM", title: "Marketing & Promos", subtitle: "Campaigns, vouchers & customer acquisition" },
                 "top-spenders": { section: "Sales & CRM", title: "Top Spenders & Loyalty (฿)", subtitle: "Members, VIP & Corporate leaderboards by Baht spent, top-ups & service frequency" },
                 dispatch: { section: "Fleet & Map", title: "Dispatch Schedule", subtitle: "Rider shifts, pickup & delivery routing" },
@@ -6616,11 +7927,13 @@ function AdminPageContent() {
                 calculator: { section: "Fleet & Map", title: "Distance Calculator", subtitle: "Route fee estimation & POI management" },
                 pois: { section: "Fleet & Map", title: "POI Locations", subtitle: "Saved buildings, condos & coordinates" },
                 reports: { section: "Management", title: "Reports & Analytics", subtitle: "Revenue, payment splits & historical insights" },
-                "petty-cash": { section: "Management", title: "Petty Cash (ระบบเงินสดย่อยรายบุคคล)", subtitle: "Individual petty cash wallets, immediate expense deduction & accounting approvals" },
+                "petty-cash": { section: "Management", title: "Petty Cash Management (ระบบบริหารเงินสดย่อย)", subtitle: "Individual custodian wallets, replenishment & expense audit trail (กระเป๋าเงินสดย่อยรายบุคคล เติมเงิน และบันทึกค่าใช้จ่าย)" },
                 "building-report": { section: "Management", title: "Building Sales & BD Report", subtitle: "Top condos, hotels & buildings in Bangkok & Pattaya for B2B outreach" },
                 "activity-logs": { section: "Management", title: "Activity Logs", subtitle: "System audit trail & staff actions" },
                 users: { section: "Management", title: "Manage Users", subtitle: "Staff accounts, roles & branch permissions" },
                 settings: { section: "Management", title: "System Settings", subtitle: "Branches, payment channels & configurations" },
+                supplies: { section: "Operations", title: "Order Supplies", subtitle: "Branch supply orders, replenishment & procurement processing" },
+                inbox: { section: "Sales & CRM", title: "Omnichannel Social Inbox", subtitle: "Unified customer chat across WhatsApp, LINE OA, Messenger, Instagram & Telegram" },
               };
               const currentMeta = tabMeta[activeTab] || { section: "Workspace", title: "Dashboard", subtitle: "That Laundry Shop" };
               return (
@@ -6645,6 +7958,13 @@ function AdminPageContent() {
             })()}
             
             <div className="flex items-center gap-2.5">
+              {/* Personal 6-Digit Remote Support ID for every allowed company staff member */}
+              {user && hasAccess("remote-desk") && (
+                <RemoteDeskHeaderWidget
+                  userName={user.name || user.email}
+                  branchName={shopLocations.find((s) => s.id === user.branchId)?.name || null}
+                />
+              )}
               {/* Real-time Connection & Save Status Indicator */}
               {(() => {
                 const saveEntries = Object.entries(realtimeState.jobSaveStates || {});
@@ -6752,6 +8072,9 @@ function AdminPageContent() {
                   window.dispatchEvent(new CustomEvent("open-task-modal", { detail: { taskId } }));
                 }}
               />
+
+              {/* Universal Fit Screen Button on Every Page */}
+              <FitScreenToggle />
               <Button 
                 variant="outline" 
                 size="icon"
@@ -6762,7 +8085,7 @@ function AdminPageContent() {
                 <LogOut size={16} />
               </Button>
 
-              {(user?.role === 'admin' || hasAccess('dashboard') || hasAccess('jobs') || hasAccess('dispatch')) && (
+              {(user?.role === 'admin' || hasAccess('dashboard') || hasAccess('jobs') || (hasAccess('dispatch') && user?.role !== 'rider')) && (
                 <Dialog 
                   open={dialogOpen} 
                   onOpenChange={(open, eventDetails) => {
@@ -6787,7 +8110,7 @@ function AdminPageContent() {
                       <span className="sm:hidden">New Job</span>
                     </Button>
                   </motion.div>
-                  <DialogContent className="w-full max-w-[98vw] 2xl:max-w-[1740px] xl:max-w-[97vw] p-0 overflow-hidden bg-slate-100/80 rounded-2xl border border-slate-200/90 shadow-2xl flex flex-col h-[95vh]">
+                  <DialogContent className={`w-screen max-w-none h-[100dvh] rounded-none border-0 sm:w-full sm:max-w-[98vw] ${modalLayoutCols === "5" ? "2xl:max-w-[98.5vw] xl:max-w-[98vw]" : "2xl:max-w-[1740px] xl:max-w-[97vw]"} p-0 overflow-hidden bg-slate-100/80 sm:rounded-2xl sm:border sm:border-slate-200/90 shadow-2xl flex flex-col sm:h-[95vh]`}>
                     {isVersionOutdated && (
                       <div className="sticky top-0 z-50 flex items-center justify-between gap-2 px-4 py-2 bg-amber-500 text-slate-950 text-xs font-bold shadow-md shrink-0">
                         <div className="flex items-center gap-2">
@@ -6796,22 +8119,33 @@ function AdminPageContent() {
                         </div>
                         <button 
                           type="button"
-                          onClick={() => { Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); }); }}
+                          onClick={() => {
+                            if (typeof window !== "undefined" && localStorage.getItem("authRememberMe") === "true") {
+                              window.location.reload();
+                            } else {
+                              Promise.resolve(logout()).finally(() => { window.location.replace('/login?reason=new_deploy'); });
+                            }
+                          }}
                           className="bg-slate-900 text-white px-2.5 py-1 rounded text-[11px] font-bold hover:bg-slate-800 transition shrink-0 cursor-pointer"
                         >
                           รีเฟรชหน้าจอเดี๋ยวนี้ (Refresh)
                         </button>
                       </div>
                     )}
-                <DialogHeader className="px-4 py-3 border-b border-slate-200/90 bg-white shrink-0 flex flex-col lg:flex-row gap-3 items-start lg:items-center justify-between">
-                  <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
-                    <DialogTitle className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold text-slate-900 shrink-0">
-                      <div className="w-9 h-9 rounded-xl bg-indigo-50 border border-indigo-200/80 text-indigo-600 flex items-center justify-center shrink-0 shadow-2xs">
+                <DialogHeader className={`px-3 py-2 sm:px-4 sm:py-3 border-b shrink-0 flex flex-col lg:flex-row gap-2 sm:gap-3 items-start lg:items-center justify-between transition-colors ${isNonameBrandJob ? "bg-sky-100 border-sky-200/90" : "bg-white border-slate-200/90"}`}>
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto pr-8 lg:pr-0">
+                    <DialogTitle className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold text-slate-900 min-w-0 sm:shrink-0">
+                      <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 shadow-2xs ${isNonameBrandJob ? "bg-sky-200/80 border-sky-300 text-sky-700" : "bg-indigo-50 border-indigo-200/80 text-indigo-600"}`}>
                         <Package size={18} />
                       </div>
                       <div className="flex flex-col">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="tracking-tight">{editingJobId ? "Edit Job" : "Create New Job"}</span>
+                          {isNonameBrandJob && (
+                            <Badge className="bg-sky-600 text-white border border-sky-700/30 py-0 px-2 h-5 text-[10px] font-black uppercase tracking-wider rounded-md shadow-2xs">
+                              Noname
+                            </Badge>
+                          )}
                           {editingJobId && (
                             <span className="font-mono text-xs font-extrabold text-indigo-700 bg-indigo-50/90 px-2 py-0.5 rounded-lg border border-indigo-200/80">
                               #{formatJobDisplayId(editingJobId)}
@@ -6898,20 +8232,28 @@ function AdminPageContent() {
                       variant="outline"
                       size="sm"
                       onClick={() => {
-                        const nextCols = modalLayoutCols === "4" ? "2" : "4";
+                        const nextCols = modalLayoutCols === "5" ? "4" : modalLayoutCols === "4" ? "2" : "5";
                         setModalLayoutCols(nextCols);
-                        toast.success(nextCols === "2" ? "2-Column layout active (เหมาะกับจอเล็ก)" : "4-Column layout active (แบบเต็ม 4 คอลัมน์)");
+                        toast.success(
+                          nextCols === "5"
+                            ? "5-Column layout active (รวมคอลัมน์แชทลูกค้า)"
+                            : nextCols === "4"
+                            ? "4-Column layout active (ซ่อนคอลัมน์แชท)"
+                            : "2-Column layout active (เหมาะกับจอเล็ก)"
+                        );
                       }}
-                      className="h-8 px-2.5 text-xs flex items-center gap-1.5 font-semibold rounded-xl border-slate-200/90 bg-slate-50/80 text-slate-700 hover:bg-slate-100 shadow-2xs cursor-pointer shrink-0"
-                      title={modalLayoutCols === "4" ? "Switch to 2-Column Wide View (for smaller laptop screens)" : "Switch to 4-Column Compact View"}
+                      className="hidden md:inline-flex h-8 px-2.5 text-xs items-center gap-1.5 font-semibold rounded-xl border-slate-200/90 bg-slate-50/80 text-slate-700 hover:bg-slate-100 shadow-2xs cursor-pointer shrink-0"
+                      title="Switch between 5-Column (with Customer Chat), 4-Column, and 2-Column view"
                     >
                       <Columns size={13} className="text-slate-500" />
-                      <span className="hidden sm:inline">{modalLayoutCols === "4" ? "4 Cols" : "2 Cols"}</span>
+                      <span className="hidden sm:inline">
+                        {modalLayoutCols === "5" ? "5 Cols + Chat" : modalLayoutCols === "4" ? "4 Cols" : "2 Cols"}
+                      </span>
                     </Button>
 
                     <div className="relative w-full sm:w-auto sm:min-w-[300px] z-50">
                       <div className="flex items-center gap-2">
-                        <div className="relative flex-1 min-w-[220px]">
+                        <div className="relative flex-1 min-w-0 sm:min-w-[220px]">
                           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                           <Input
                             id="customer-search"
@@ -6933,10 +8275,11 @@ function AdminPageContent() {
                         <Button 
                           type="button"
                           onClick={() => setCustomerDialogOpen(true)}
-                          className="h-8 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/90 shadow-2xs rounded-xl flex items-center gap-1.5 font-bold shrink-0 cursor-pointer"
+                          className="h-8 px-2.5 sm:px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/90 shadow-2xs rounded-xl flex items-center gap-1.5 font-bold shrink-0 cursor-pointer"
                         >
                           <UserPlus size={13} />
-                          <span className="text-xs">Add Customer</span>
+                          <span className="text-xs hidden sm:inline">Add Customer</span>
+                          <span className="text-xs sm:hidden">Add</span>
                         </Button>
                       </div>
                       
@@ -6967,21 +8310,58 @@ function AdminPageContent() {
                                   setPromoCodeInput("");
                                   setPromoError(null);
                                   
-                                  const cleanCustAddr = c.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-" ? c.defaultAddress : "";
+                                  const cleanCustAddr = c.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-" ? stripRoomSuffix(c.defaultAddress) : "";
                                   const validCustCoords = isRealCustomerCoords(c.defaultCoords, c.defaultAddress) ? c.defaultCoords : null;
-                                  setPickupLoc(cleanCustAddr);
-                                  setPickupRoom((c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim());
-                                  setPickupCoords(validCustCoords);
-                                  
-                                  setDeliveryLoc(cleanCustAddr);
-                                  setDeliveryRoom((c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim());
-                                  setDeliveryCoords(validCustCoords);
-                                  
-                                  setDifferentDeliveryAddress(false);
-                                  setIsDeliveryDirty(false);
-                                  setIsFreeDelivery(false);
-                                  updateClosestStoreAsync(c.defaultCoords, c.defaultAddress);
-                                  setEditingFeeLock(null);
+                                  const custRoomVal = (c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim();
+                                  const existingDialogAddr = stripRoomSuffix(pickupLoc || deliveryLoc || "").trim().toLowerCase();
+                                  const cleanIncomingAddr = cleanCustAddr.trim().toLowerCase();
+                                  const existingDialogCoords = pickupCoords || deliveryCoords;
+                                  const isSameCoords = Boolean(
+                                    existingDialogCoords &&
+                                    validCustCoords &&
+                                    Math.abs(existingDialogCoords.lat - validCustCoords.lat) < 0.0008 &&
+                                    Math.abs(existingDialogCoords.lng - validCustCoords.lng) < 0.0008
+                                  );
+                                  const isSameAddrText = Boolean(
+                                    existingDialogAddr &&
+                                    cleanIncomingAddr &&
+                                    (existingDialogAddr === cleanIncomingAddr ||
+                                      existingDialogAddr.includes(cleanIncomingAddr) ||
+                                      cleanIncomingAddr.includes(existingDialogAddr))
+                                  );
+                                  const isVipTierChanged = Boolean(c.isVIP) !== Boolean(selectedVIPLabel);
+                                  const shouldKeepLockedRoute = Boolean(
+                                    editingFeeLock !== null &&
+                                    !isVipTierChanged &&
+                                    (!cleanIncomingAddr || !existingDialogAddr || isSameAddrText || isSameCoords)
+                                  );
+
+                                  if (shouldKeepLockedRoute) {
+                                    if (!existingDialogAddr && cleanCustAddr) {
+                                      setPickupLoc(cleanCustAddr);
+                                      setPickupCoords(validCustCoords);
+                                      setDeliveryLoc(cleanCustAddr);
+                                      setDeliveryCoords(validCustCoords);
+                                      updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
+                                    } else if (!validCustCoords && c.branchId) {
+                                      updateClosestStoreAsync(null, undefined, c.branchId);
+                                    }
+                                    setPickupRoom(custRoomVal);
+                                    setDeliveryRoom(custRoomVal);
+                                    setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+                                  } else {
+                                    setPickupLoc(cleanCustAddr);
+                                    setPickupRoom(custRoomVal);
+                                    setPickupCoords(validCustCoords);
+                                    setDeliveryLoc(cleanCustAddr);
+                                    setDeliveryRoom(custRoomVal);
+                                    setDeliveryCoords(validCustCoords);
+                                    setDifferentDeliveryAddress(false);
+                                    setIsDeliveryDirty(false);
+                                    setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+                                    updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
+                                    setEditingFeeLock(null);
+                                  }
                                   
                                   if (c.isVIP) {
                                     setSelectedVIPLabel("VIP");
@@ -6991,9 +8371,11 @@ function AdminPageContent() {
                                   if (c.isMember) {
                                     setSelectedMemberLabel("Member");
                                     setSelectedMemberId(c.memberId || "");
+                                    setPaymentChannel("Deduct Member");
                                   } else {
                                     setSelectedMemberLabel("");
                                     setSelectedMemberId("");
+                                    if (paymentChannel === "Deduct Member") setPaymentChannel("");
                                   }
                                   setCustomerPriceListId(c.priceListId || null);
                                   handleServiceOrSpeedChange(serviceType, serviceSpeed, serviceWeight, c.priceListId || null);
@@ -7063,9 +8445,9 @@ function AdminPageContent() {
                     </div>
                   </div>
                   
-                  <div className="w-full lg:w-auto flex justify-end pr-8 lg:pr-10">
+                  <div className="w-full lg:w-auto flex justify-start sm:justify-end pr-0 sm:pr-8 lg:pr-10 overflow-x-auto lg:overflow-visible hide-scrollbar">
                     {editingJobId && (
-                      <div className="flex flex-wrap gap-2 sm:gap-3 items-center justify-end">
+                      <div className="flex flex-nowrap sm:flex-wrap gap-1.5 sm:gap-3 items-center justify-start sm:justify-end min-w-max sm:min-w-0 pb-0.5 sm:pb-0">
                         <div className="flex items-center gap-1.5">
                           <span className="hidden sm:inline text-[10px] font-bold text-slate-400 uppercase tracking-wider">Type:</span>
                           <div className="flex bg-slate-100/90 p-0.5 rounded-xl border border-slate-200/80 gap-0.5">
@@ -7184,9 +8566,12 @@ function AdminPageContent() {
                                       }
                                       const updatedJson = JSON.stringify(updatedObj);
                                       const actorDetails = user ? { actorId: user.id, actorName: staffName, actorRole: user.role } : undefined;
-                                      await jobStore.updateJobDetails(editingJobId, { adminNotesJson: updatedJson }, actorDetails);
+                                      const updatedJob = await jobStore.updateJobDetails(editingJobId, { adminNotesJson: updatedJson }, actorDetails);
                                       if (originalJobRef.current) {
                                         (originalJobRef.current as any).adminNotesJson = updatedJson;
+                                        if ((updatedJob as any)?.updatedAt) {
+                                          (originalJobRef.current as any).updatedAt = (updatedJob as any).updatedAt;
+                                        }
                                       }
                                       toast.success(nextSent ? "Marked as Bill Sent to Customer ✓" : "Marked as Bill Not Sent");
                                     }}
@@ -7336,6 +8721,43 @@ function AdminPageContent() {
                             </div>
                             <span className={`hidden sm:inline text-[8.5px] font-bold leading-none mt-0.5 ${editingSubStatus === 'ready' ? 'text-white' : 'text-slate-500'}`}>Ready</span>
                           </button>
+
+                          {/* Item Count & Department QC Checklist Button */}
+                          {editingJobId && systemSettings.enableItemCountQc !== "false" && (() => {
+                            const currentJobObj = jobs.find(j => j.id === editingJobId) || null;
+                            const chk = parseJobChecklist(currentJobObj, systemSettings);
+                            const totalPcs = (chk?.items || []).reduce((sum, it) => sum + (Number(it.checkerQty) || 0), 0);
+                            const isRecheck = chk?.stage === "recheck_required";
+                            const stageMeta = chk ? getStageMeta(chk.stage) : null;
+                            const activeStaff = chk?.activeAssignee?.staffName;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setShowChecklistModal(true)}
+                                className={`flex items-center gap-1.5 rounded-lg transition-all px-2.5 h-[26px] sm:h-9 cursor-pointer font-bold text-xs border ml-1 ${
+                                  isRecheck
+                                    ? "bg-rose-600 text-white border-rose-700 animate-pulse"
+                                    : chk?.stage === "ready_for_delivery"
+                                    ? "bg-emerald-600 text-white border-emerald-700 shadow-2xs"
+                                    : chk?.stage === "packing_verify"
+                                    ? "bg-teal-600 text-white border-teal-700 shadow-2xs"
+                                    : totalPcs > 0 || activeStaff
+                                    ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                    : "bg-white text-indigo-700 border-indigo-200 hover:bg-indigo-50"
+                                }`}
+                                title={stageMeta ? `${stageMeta.label} (${stageMeta.labelTh})${activeStaff ? ` • Managed by: ${activeStaff}` : ""} — Click to open Item Checklist` : "Open Laundry Item Count & Department Handoff Checklist"}
+                              >
+                                <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
+                                <span className="text-[10.5px] font-extrabold whitespace-nowrap">
+                                  {isRecheck
+                                    ? `⚠️ Recheck (${totalPcs} pcs)`
+                                    : (totalPcs > 0 || activeStaff) && stageMeta
+                                    ? `${stageMeta.label} • ${totalPcs} pcs${activeStaff ? ` • 👤 ${activeStaff}` : ""}`
+                                    : "Item Count"}
+                                </span>
+                              </button>
+                            );
+                          })()}
 
                         </div>
                       </div>
@@ -7513,14 +8935,63 @@ function AdminPageContent() {
                   );
                 })()}
 
+                {/* Sticky Mobile Section Tabs (< 768px) */}
+                {!showJobLogs && (
+                  <div className="md:hidden shrink-0 bg-white border-b border-slate-200/90 px-2.5 py-1.5">
+                    <div className="grid grid-cols-5 gap-1">
+                      {[
+                        { id: "info" as const, label: "Info", icon: <User size={13} className="shrink-0" /> },
+                        { id: "map" as const, label: "Notes", icon: <MapPin size={13} className="shrink-0" /> },
+                        { id: "items" as const, label: "Items", icon: <Package size={13} className="shrink-0" /> },
+                        {
+                          id: "pay" as const,
+                          label: "Pay",
+                          icon: <Banknote size={13} className="shrink-0" />,
+                          badge: dialogCart.length > 0 ? dialogCart.length : null,
+                        },
+                        { id: "chat" as const, label: "Chat", icon: <MessageSquare size={13} className="shrink-0" /> },
+                      ].map((tab) => {
+                        const active = mobileEditSection === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                              setMobileEditSection(tab.id);
+                              editJobScrollContainerRef.current?.scrollTo({ top: 0 });
+                            }}
+                            className={`h-8 rounded-lg px-1 text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                              active
+                                ? "bg-indigo-600 text-white shadow-2xs"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                            }`}
+                          >
+                            {tab.icon}
+                            <span className="truncate">{tab.label}</span>
+                            {tab.badge ? (
+                              <span
+                                className={`px-1 rounded-full text-[9px] font-black leading-tight ${
+                                  active ? "bg-white/25 text-white" : "bg-indigo-100 text-indigo-700"
+                                }`}
+                              >
+                                {tab.badge}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Main Content Grid */}
-                <div className="flex-1 overflow-y-auto lg:overflow-hidden p-3.5 min-h-0 flex flex-col">
+                <div ref={editJobScrollContainerRef} className="flex-1 overflow-y-auto xl:overflow-hidden p-2.5 sm:p-3.5 min-h-0 flex flex-col">
                   {!showJobLogs ? (
-                    <div className={`grid grid-cols-1 ${modalLayoutCols === "2" ? "lg:grid-cols-2" : "md:grid-cols-2 xl:grid-cols-4"} gap-3.5 h-auto ${modalLayoutCols === "2" ? "overflow-y-auto" : "xl:h-full overflow-y-auto xl:overflow-hidden"}`}>
+                    <div className={`grid grid-cols-1 ${modalLayoutCols === "2" ? "lg:grid-cols-2" : modalLayoutCols === "5" ? "md:grid-cols-2 xl:grid-cols-5" : "md:grid-cols-2 xl:grid-cols-4"} gap-3 h-auto ${modalLayoutCols === "2" ? "flex-1 min-h-0 xl:overflow-y-auto" : "xl:h-full xl:overflow-hidden"}`}>
                     
                     {/* COL 1: Customer Profile, Origin Branch & Scheduling */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0 h-full"
+                      className={`col-span-1 ${mobileEditSection === "info" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0 ${modalLayoutCols !== "2" ? "xl:h-full" : ""}`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.1, duration: 0.3 }}
@@ -7709,15 +9180,21 @@ function AdminPageContent() {
                                 } catch {}
                               }
                               baseObj.contactChannel = nextChannel;
-                              baseObj.customerLineId = trimmedLine || null;
-                              baseObj.customerWhatsappId = trimmedWa || null;
+                              baseObj.customerLineId = nextChannel === "whatsapp" ? null : (trimmedLine || null);
+                              baseObj.customerWhatsappId = nextChannel === "line" ? null : (trimmedWa || null);
                               const nextJson = JSON.stringify(baseObj);
                               if (originalJobRef.current && String(originalJobRef.current.id) === String(activeEditJob.id)) {
                                 originalJobRef.current.adminNotesJson = nextJson;
+                                (originalJobRef.current as any)._initialContactChannel = nextChannel || null;
+                                (originalJobRef.current as any)._initialLineId = trimmedLine || null;
+                                (originalJobRef.current as any)._initialWhatsappId = trimmedWa || null;
                               }
-                              await jobStore.updateJobDetails(activeEditJob.id, {
+                              const savedJob = await jobStore.updateJobDetails(activeEditJob.id, {
                                 adminNotesJson: nextJson,
                               });
+                              if (originalJobRef.current && String(originalJobRef.current.id) === String(activeEditJob.id) && (savedJob as any)?.updatedAt) {
+                                (originalJobRef.current as any).updatedAt = (savedJob as any).updatedAt;
+                              }
                             }
                             if (selectedProfileCustomer) {
                               const custUpdates: Record<string, any> = {};
@@ -7811,9 +9288,6 @@ function AdminPageContent() {
                                     <Input
                                       value={dialogLineProfileId}
                                       onChange={(e) => setDialogLineProfileId(e.target.value)}
-                                      onBlur={() => {
-                                        persistContactDetails("line", dialogLineProfileId, dialogWhatsappId);
-                                      }}
                                       onKeyDown={(e) => {
                                         if (e.key === "Enter") {
                                           e.preventDefault();
@@ -7902,9 +9376,6 @@ function AdminPageContent() {
                                     <Input
                                       value={dialogWhatsappId}
                                       onChange={(e) => setDialogWhatsappId(e.target.value)}
-                                      onBlur={() => {
-                                        persistContactDetails("whatsapp", dialogLineProfileId, dialogWhatsappId);
-                                      }}
                                       onKeyDown={(e) => {
                                         if (e.key === "Enter") {
                                           e.preventDefault();
@@ -8024,8 +9495,28 @@ function AdminPageContent() {
                                     disabled={isLogisticsLocked}
                                     onChange={(e) => {
                                       if (isLogisticsLocked) return;
-                                      setIsDelivery(e.target.checked);
-                                      if (e.target.checked && isPickup) setIsWalkIn(false);
+                                      const nextChecked = e.target.checked;
+                                      setIsDelivery(nextChecked);
+                                      if (nextChecked && isPickup) setIsWalkIn(false);
+                                      if (nextChecked && !deliveryLoc.trim()) {
+                                        const fallbackAddr =
+                                          pickupLoc.trim() ||
+                                          (selectedProfileCustomer?.defaultAddress || "").replace(/\s*\(Room\s*[^)]+\)$/i, "").trim();
+                                        if (fallbackAddr) {
+                                          setDeliveryLoc(fallbackAddr);
+                                          if (!deliveryRoom.trim()) {
+                                            setDeliveryRoom(pickupRoom || selectedProfileCustomer?.roomNo || "");
+                                          }
+                                          if (!deliveryCoords && (pickupCoords || selectedProfileCustomer?.defaultCoords)) {
+                                            setDeliveryCoords(pickupCoords || selectedProfileCustomer?.defaultCoords || null);
+                                          }
+                                          if (!deliveryDist && pickupDist) {
+                                            setDeliveryDist(pickupDist);
+                                          }
+                                          setDifferentDeliveryAddress(false);
+                                          setIsDeliveryDirty(false);
+                                        }
+                                      }
                                       setEditingFeeLock(null);
                                     }}
                                     className="rounded text-indigo-600 w-3 h-3 border-slate-300 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -8371,13 +9862,13 @@ function AdminPageContent() {
                         <div className="space-y-2 pt-2 border-t border-slate-100">
                           {isPickup && (
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <Label htmlFor="schedule-pickup" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
-                                  <Clock size={13} className="text-amber-500" />
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                <Label htmlFor="schedule-pickup" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider whitespace-nowrap">
+                                  <Clock size={13} className="text-amber-500 shrink-0" />
                                   <span>Pickup Time & Rider</span>
                                 </Label>
-                                <div className="flex items-center gap-2.5">
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -8389,7 +9880,7 @@ function AdminPageContent() {
                                     />
                                     <span className="text-[11px] text-slate-600 font-semibold">Meet up</span>
                                   </Label>
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -8403,39 +9894,137 @@ function AdminPageContent() {
                                   </Label>
                                 </div>
                               </div>
-                              <div className="grid grid-cols-[1.55fr_1fr] gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <DateTimePicker
                                   id="schedule-pickup"
                                   value={pickupScheduledTime}
                                   onChange={setPickupScheduledTime}
+                                  className="flex-[1.55_1_220px] min-w-0"
                                 />
                                 <select
-                                  className="flex h-8 w-full rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
+                                  className="flex flex-[1_1_135px] min-w-[135px] h-8 rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
                                   value={pickupRiderId}
-                                  onChange={(e) => setPickupRiderId(e.target.value)}
+                                  onChange={(e) => {
+                                    const nextRiderId = e.target.value;
+                                    setPickupRiderId(nextRiderId);
+                                    if (!isThirdPartyRiderId(nextRiderId)) {
+                                      setPickupThirdParty(emptyThirdPartyLeg);
+                                    }
+                                    if (editingJobId) {
+                                      const targetId = editingJobId;
+                                      if (originalJobRef.current && originalJobRef.current.id === targetId) {
+                                        originalJobRef.current.pickupRiderId = nextRiderId || undefined;
+                                      }
+                                      jobStore
+                                        .updateJobDetails(targetId, {
+                                          pickupRiderId: (nextRiderId || null) as any,
+                                          ...(isThirdPartyRiderId(nextRiderId) ? { pickupCommission: 0 } : {}),
+                                          actorId: user?.id,
+                                          actorName: user?.name || user?.email,
+                                          actorRole: user?.role,
+                                        } as any)
+                                        .then((saved) => {
+                                          if (
+                                            saved?.updatedAt &&
+                                            originalJobRef.current &&
+                                            originalJobRef.current.id === targetId
+                                          ) {
+                                            (originalJobRef.current as any).updatedAt = saved.updatedAt;
+                                          }
+                                        })
+                                        .catch(() => {});
+                                    }
+                                  }}
                                 >
                                   <option value="">-- Assign Rider --</option>
-                                  {riders
-                                    .filter(r => r.isActive !== false || (pickupRiderId && r.id === pickupRiderId))
-                                    .map(r => (
-                                      <option key={`p-${r.id}`} value={r.id}>
-                                        {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                  <optgroup label="In-House Riders">
+                                    {riders
+                                      .filter(r => r.isActive !== false || (pickupRiderId && r.id === pickupRiderId))
+                                      .map(r => (
+                                        <option key={`p-${r.id}`} value={r.id}>
+                                          {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                        </option>
+                                      ))}
+                                  </optgroup>
+                                  <optgroup label="3rd-Party Vendors (No Rider Comm.)">
+                                    {THIRD_PARTY_VENDOR_OPTIONS.map((v) => (
+                                      <option key={`p-${v.id}`} value={v.id}>
+                                        🛵 {v.label} (3rd Party)
                                       </option>
                                     ))}
+                                  </optgroup>
                                 </select>
                               </div>
+                              {isThirdPartyRiderId(pickupRiderId) && (() => {
+                                const vMeta = getThirdPartyVendorMeta(pickupRiderId);
+                                return (
+                                  <div className={`mt-1.5 p-2 rounded-xl border ${vMeta?.accentBgClass || "bg-emerald-50/70"} ${vMeta?.accentBorderClass || "border-emerald-200"} space-y-1.5`}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className={`text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 ${vMeta?.accentTextClass || "text-emerald-800"}`}>
+                                        🛵 3rd-Party Pickup ({getThirdPartyDisplayName(pickupRiderId, { vendor: vMeta?.key || "other", vendorName: pickupThirdParty.vendorName })})
+                                      </span>
+                                      <span className="text-[9.5px] font-bold text-slate-500 bg-white/80 px-1.5 py-0.5 rounded border border-slate-200/80">
+                                        Rider Comm: ฿0
+                                      </span>
+                                    </div>
+                                    {pickupRiderId === "vendor:other" && (
+                                      <input
+                                        type="text"
+                                        placeholder="Vendor Name (e.g. LINE MAN, Bolt, Porter...)"
+                                        value={pickupThirdParty.vendorName}
+                                        onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, vendorName: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                    )}
+                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                                      <div className="sm:col-span-8 flex items-center gap-1">
+                                        <input
+                                          type="url"
+                                          placeholder="Tracking URL (https://...)"
+                                          value={pickupThirdParty.trackingUrl}
+                                          onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, trackingUrl: e.target.value }))}
+                                          className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                        />
+                                        {isHttpUrl(pickupThirdParty.trackingUrl) && (
+                                          <a
+                                            href={pickupThirdParty.trackingUrl.trim()}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="Open Tracking Link"
+                                            className="h-7 px-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-indigo-600 flex items-center justify-center shrink-0 text-[10px] font-bold"
+                                          >
+                                            ↗
+                                          </a>
+                                        )}
+                                      </div>
+                                      <div className="sm:col-span-4 relative">
+                                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="1"
+                                          placeholder="Cost"
+                                          value={pickupThirdParty.cost}
+                                          onChange={(e) => setPickupThirdParty((prev) => ({ ...prev, cost: e.target.value }))}
+                                          className="w-full h-7 rounded-md border border-slate-200 bg-white pl-5 pr-2 text-[11px] font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           )}
 
                           <div className={`space-y-1 ${isPickup ? 'pt-1.5 border-t border-slate-100' : ''}`}>
-                            <div className="flex items-center justify-between gap-2">
-                              <Label htmlFor="schedule-delivery" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
-                                <CalendarClock size={13} className="text-indigo-500" />
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                              <Label htmlFor="schedule-delivery" className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 uppercase tracking-wider whitespace-nowrap">
+                                <CalendarClock size={13} className="text-indigo-500 shrink-0" />
                                 <span>{isDelivery ? "Delivery Time & Rider" : "Est. Return Date"}</span>
                               </Label>
                               {isDelivery && (
-                                <div className="flex items-center gap-2.5">
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -8447,7 +10036,7 @@ function AdminPageContent() {
                                     />
                                     <span className="text-[11px] text-slate-600 font-semibold">Meet up</span>
                                   </Label>
-                                  <Label className="flex items-center gap-1 cursor-pointer w-fit">
+                                  <Label className="flex items-center gap-1 cursor-pointer w-fit whitespace-nowrap">
                                     <input 
                                       type="checkbox" 
                                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
@@ -8462,29 +10051,127 @@ function AdminPageContent() {
                                 </div>
                               )}
                             </div>
-                            <div className={isDelivery ? "grid grid-cols-[1.55fr_1fr] gap-2" : "flex flex-col gap-1"}>
+                            <div className={isDelivery ? "flex flex-wrap items-center gap-1.5" : "flex flex-col gap-1"}>
                               <DateTimePicker
                                 id="schedule-delivery"
                                 value={deliveryScheduledTime}
                                 onChange={setDeliveryScheduledTime}
+                                className={isDelivery ? "flex-[1.55_1_220px] min-w-0" : undefined}
                               />
                               {isDelivery && (
                                 <select
-                                  className="flex h-8 w-full rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
+                                  className="flex flex-[1_1_135px] min-w-[135px] h-8 rounded-lg border border-slate-200/90 bg-slate-50/70 hover:bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20"
                                   value={deliveryRiderId}
-                                  onChange={(e) => setDeliveryRiderId(e.target.value)}
+                                  onChange={(e) => {
+                                    const nextRiderId = e.target.value;
+                                    setDeliveryRiderId(nextRiderId);
+                                    if (!isThirdPartyRiderId(nextRiderId)) {
+                                      setDeliveryThirdParty(emptyThirdPartyLeg);
+                                    }
+                                    if (editingJobId) {
+                                      const targetId = editingJobId;
+                                      if (originalJobRef.current && originalJobRef.current.id === targetId) {
+                                        originalJobRef.current.deliveryRiderId = nextRiderId || undefined;
+                                      }
+                                      jobStore
+                                        .updateJobDetails(targetId, {
+                                          deliveryRiderId: (nextRiderId || null) as any,
+                                          ...(isThirdPartyRiderId(nextRiderId) ? { deliveryCommission: 0 } : {}),
+                                          actorId: user?.id,
+                                          actorName: user?.name || user?.email,
+                                          actorRole: user?.role,
+                                        } as any)
+                                        .then((saved) => {
+                                          if (
+                                            saved?.updatedAt &&
+                                            originalJobRef.current &&
+                                            originalJobRef.current.id === targetId
+                                          ) {
+                                            (originalJobRef.current as any).updatedAt = saved.updatedAt;
+                                          }
+                                        })
+                                        .catch(() => {});
+                                    }
+                                  }}
                                 >
                                   <option value="">-- Assign Rider --</option>
-                                  {riders
-                                    .filter(r => r.isActive !== false || (deliveryRiderId && r.id === deliveryRiderId))
-                                    .map(r => (
-                                      <option key={`d-${r.id}`} value={r.id}>
-                                        {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                  <optgroup label="In-House Riders">
+                                    {riders
+                                      .filter(r => r.isActive !== false || (deliveryRiderId && r.id === deliveryRiderId))
+                                      .map(r => (
+                                        <option key={`d-${r.id}`} value={r.id}>
+                                          {r.name}{r.isActive === false ? " (Resigned / ลาออกแล้ว)" : ""}
+                                        </option>
+                                      ))}
+                                  </optgroup>
+                                  <optgroup label="3rd-Party Vendors (No Rider Comm.)">
+                                    {THIRD_PARTY_VENDOR_OPTIONS.map((v) => (
+                                      <option key={`d-${v.id}`} value={v.id}>
+                                        🛵 {v.label} (3rd Party)
                                       </option>
                                     ))}
+                                  </optgroup>
                                 </select>
                               )}
                             </div>
+                            {isDelivery && isThirdPartyRiderId(deliveryRiderId) && (() => {
+                              const vMeta = getThirdPartyVendorMeta(deliveryRiderId);
+                              return (
+                                <div className={`mt-1.5 p-2 rounded-xl border ${vMeta?.accentBgClass || "bg-emerald-50/70"} ${vMeta?.accentBorderClass || "border-emerald-200"} space-y-1.5`}>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className={`text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 ${vMeta?.accentTextClass || "text-emerald-800"}`}>
+                                      🛵 3rd-Party Delivery ({getThirdPartyDisplayName(deliveryRiderId, { vendor: vMeta?.key || "other", vendorName: deliveryThirdParty.vendorName })})
+                                    </span>
+                                    <span className="text-[9.5px] font-bold text-slate-500 bg-white/80 px-1.5 py-0.5 rounded border border-slate-200/80">
+                                      Rider Comm: ฿0
+                                    </span>
+                                  </div>
+                                  {deliveryRiderId === "vendor:other" && (
+                                    <input
+                                      type="text"
+                                      placeholder="Vendor Name (e.g. LINE MAN, Bolt, Porter...)"
+                                      value={deliveryThirdParty.vendorName}
+                                      onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, vendorName: e.target.value }))}
+                                      className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                    />
+                                  )}
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                                    <div className="sm:col-span-8 flex items-center gap-1">
+                                      <input
+                                        type="url"
+                                        placeholder="Tracking URL (https://...)"
+                                        value={deliveryThirdParty.trackingUrl}
+                                        onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, trackingUrl: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                      {isHttpUrl(deliveryThirdParty.trackingUrl) && (
+                                        <a
+                                          href={deliveryThirdParty.trackingUrl.trim()}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title="Open Tracking Link"
+                                          className="h-7 px-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-indigo-600 flex items-center justify-center shrink-0 text-[10px] font-bold"
+                                        >
+                                          ↗
+                                        </a>
+                                      )}
+                                    </div>
+                                    <div className="sm:col-span-4 relative">
+                                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">฿</span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        placeholder="Cost"
+                                        value={deliveryThirdParty.cost}
+                                        onChange={(e) => setDeliveryThirdParty((prev) => ({ ...prev, cost: e.target.value }))}
+                                        className="w-full h-7 rounded-md border border-slate-200 bg-white pl-5 pr-2 text-[11px] font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -8666,7 +10353,7 @@ function AdminPageContent() {
 
                     {/* COL 2: Route & Map + Admin Note Logs */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "map" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -8744,17 +10431,20 @@ function AdminPageContent() {
                                   isDelivery,
                                   deliveryDist,
                                   systemSettings,
+                                  branchId: (currentShopConfig || activeShopConfig)?.id,
+                                  area: (currentShopConfig || activeShopConfig)?.area,
+                                  branchName: (currentShopConfig || activeShopConfig)?.name,
                                   isVIP: Boolean(selectedVIPLabel),
                                   isFreeDelivery: activeIsFreeDelivery,
                                   isRewash: isRewashJob,
                                   noRiderCommission,
                                 });
-                                const pVal = (isRewashJob || noRiderCommission)
+                                const pVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(pickupRiderId))
                                   ? 0
                                   : ((editingJobId && activeJob && (activeJob.status === 'billing' || activeJob.status === 'delivery' || activeJob.status === 'completed') && (activeJob.pickupCommission ?? 0) > 0)
                                     ? (activeJob.pickupCommission ?? 0)
                                     : comm.pickupCommission);
-                                const dVal = (isRewashJob || noRiderCommission)
+                                const dVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
                                   ? 0
                                   : ((editingJobId && activeJob && activeJob.status === 'completed' && (activeJob.deliveryCommission ?? 0) > 0)
                                     ? (activeJob.deliveryCommission ?? 0)
@@ -8770,7 +10460,11 @@ function AdminPageContent() {
                       </div>
 
                       {/* Admin Notes & Activity Feed Card */}
-                      <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col gap-2.5 flex-1 min-h-[250px] overflow-hidden">
+                      <div
+                        onPaste={handlePasteAdminNoteImage}
+                        tabIndex={0}
+                        className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col gap-2.5 flex-1 min-h-[250px] overflow-hidden outline-none focus-within:border-indigo-300"
+                      >
                         <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">
                           <Label className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
                             <MessageSquare size={15} className="text-indigo-600 shrink-0" />
@@ -8974,9 +10668,10 @@ function AdminPageContent() {
                                 <Paperclip size={14} />
                               </Button>
                               <Input
-                                placeholder="Type a note & press Enter..."
+                                placeholder="Type a note or paste image (Ctrl+V) & press Enter..."
                                 value={adminNoteInput}
                                 onChange={(e) => setAdminNoteInput(e.target.value)}
+                                onPaste={handlePasteAdminNoteImage}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') {
                                     e.preventDefault();
@@ -9001,8 +10696,8 @@ function AdminPageContent() {
                                 <span className="ml-1.5">Send</span>
                               </Button>
                             </div>
-                            {showNoteUploader && !noteLogsModalOpen && (
-                              <div className="border border-slate-200 bg-white p-2 rounded-xl shadow-2xs mt-1 max-h-[160px] overflow-y-auto">
+                            {!noteLogsModalOpen && (
+                              <div className={showNoteUploader ? "border border-slate-200 bg-white p-2 rounded-xl shadow-2xs mt-1 max-h-[160px] overflow-y-auto" : "hidden"}>
                                 <MultiImageUploader
                                   ref={noteUploaderRef}
                                   entityType="job"
@@ -9021,13 +10716,13 @@ function AdminPageContent() {
   <>
                     {/* COL 3: Job Photos & Service Catalog / Payment Overview */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "items" ? "flex" : "hidden md:flex"} flex-col gap-2.5 ${modalLayoutCols !== "2" ? "xl:h-full" : ""} min-h-0 xl:overflow-y-auto custom-scrollbar xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
                     >
                       {/* Job Photos Unified Section */}
-                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2.5">
+                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2.5 shrink-0">
                         <div className="flex items-center justify-between pb-2 border-b border-slate-100">
                           <div className="flex items-center gap-2">
                             <div className="w-6 h-6 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -9126,7 +10821,7 @@ function AdminPageContent() {
                       </div>
 
                       {/* Laundry Service Type & Speed / Paid Summary */}
-                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs flex-1 flex flex-col gap-2 min-h-[350px]">
+                      <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs flex-1 flex flex-col gap-2 min-h-[260px] overflow-hidden">
                         {isPaidJob ? (
                           <div className="flex-1 flex flex-col rounded-xl overflow-hidden border border-emerald-200/80 bg-gradient-to-b from-emerald-50/40 via-white to-slate-50/50">
                             {/* Paid Banner Header */}
@@ -9244,7 +10939,7 @@ function AdminPageContent() {
                           </div>
                         ) : (
 
-                          <div className="flex-1 flex flex-col gap-1">
+                          <div className="flex-1 flex flex-col gap-1 min-h-0 overflow-hidden">
                             {/* Corporate Contract Banner in Dialog */}
                             {activeDialogCorpPriceList && (
                               <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200/80 flex items-center justify-between gap-2 shrink-0 mb-1">
@@ -9319,14 +11014,14 @@ function AdminPageContent() {
                                   </p>
                                 </div>
                               ) : (
-                                <div className={`grid grid-cols-2 gap-2.5 pt-2 flex-1 ${visibleCategories.length <= 4 ? "auto-rows-[48px]" : "grid-rows-[repeat(5,1fr)]"}`}>
+                                <div className={`grid grid-cols-2 gap-2 pt-1.5 pb-1 pr-0.5 flex-1 min-h-0 overflow-y-auto custom-scrollbar ${visibleCategories.length <= 4 ? "auto-rows-[minmax(40px,auto)]" : "auto-rows-[minmax(40px,1fr)]"}`}>
                                   {visibleCategories.map((cat) => (
                                     <Button
                                       key={cat}
                                       type="button"
                                       variant="outline"
                                       disabled={isPricingLocked}
-                                      className="h-full text-xs font-bold uppercase justify-center hover:bg-indigo-50 hover:text-indigo-600 border-slate-200 rounded-lg shadow-sm"
+                                      className="h-full min-h-[40px] px-2 py-1.5 text-xs font-bold uppercase justify-center text-center whitespace-normal break-words leading-snug hover:bg-indigo-50 hover:text-indigo-600 border-slate-200 rounded-lg shadow-sm"
                                       onClick={() => setDialogSelectedCategory(cat)}
                                     >
                                       {cat}
@@ -9359,86 +11054,252 @@ function AdminPageContent() {
                                 </div>
                               )
                             ) : (
-                              <div className="flex-1 flex flex-col gap-2 pt-2">
-                                <div className="grid grid-cols-3 auto-rows-max gap-2 overflow-y-auto flex-1 pr-0.5 animate-in fade-in duration-200">
-                                  {dialogActiveServices
-                                    .filter((s) => (dialogSelectedCategory === null ? true : s.category === dialogSelectedCategory) && s.category !== 'PACKAGE')
-                                    .filter((s) => {
-                                      if (activeDialogCorpPriceList && !showAllStoreServicesInDialog) return true;
-                                      const name = (s.name || "").toLowerCase();
-                                      const en = (s.nameEn || "").toLowerCase();
-                                      return !name.includes("delivery") && !en.includes("delivery") &&
-                                             !name.includes("pickup") && !en.includes("pickup") &&
-                                             !name.includes("pick up") && !en.includes("pick up") &&
-                                             !name.includes("express") && !en.includes("express") &&
-                                             !name.includes("ผ้าด่วน");
-                                    })
-                                    .map((s) => {
-                                      const cartItem = dialogCart.find(item => item.id === s.id);
-                                      const quantity = cartItem ? cartItem.quantity : 0;
-                                      const resolvedPrice = getServicePrice(s, selectedProfileCustomer, customerPriceListId);
-                                      return (
-                                        <Button
-                                          key={s.id}
-                                          type="button"
-                                          variant={quantity > 0 ? "default" : "outline"}
-                                          disabled={isPricingLocked}
-                                          className={`relative h-12 text-xs font-semibold flex flex-col items-center justify-center p-1 rounded-lg shadow-sm transition-all ${
-                                            quantity > 0 
-                                              ? 'bg-indigo-600 text-white hover:bg-indigo-700 font-bold border-none' 
-                                              : 'hover:bg-indigo-50 hover:text-indigo-600 border-slate-200'
-                                          }`}
-                                          onClick={() => {
-                                            handleServiceOrSpeedChange(s.id, serviceSpeed, serviceWeight);
-                                            setDialogCart(prev => {
-                                              const existing = prev.find(item => item.id === s.id);
-                                              const isKiloService = s.unit === 'kg' || s.category?.toUpperCase().includes('KILO');
-                                              let updated;
-                                              if (existing) {
-                                                const step = isKiloService ? 0.5 : 1;
-                                                updated = prev.map(item => 
-                                                  item.id === s.id 
-                                                    ? { ...item, quantity: Math.round((item.quantity + step) * 100) / 100 }
-                                                    : item
-                                                );
-                                              } else {
-                                                // L1 Fix: Warn if other items in cart have custom prices that won't carry over
-                                                const hasCustomPriced = prev.some(item => item.basePrice !== undefined && item.price !== item.basePrice);
-                                                if (hasCustomPriced) {
-                                                  toast(`⚠️ มีรายการที่ปรับราคาพิเศษอยู่ในตะกร้า — ราคาสินค้าใหม่จะใช้ราคาตามปกติ`, { duration: 3000 });
+                              <div className="flex-1 flex flex-col gap-2 pt-2 min-h-0 overflow-hidden">
+                                <div className="overflow-y-auto flex-1 min-h-0 pr-1 pb-1 show-scrollbar space-y-3 animate-in fade-in duration-200">
+                                  <div className="grid grid-cols-2 auto-rows-max items-stretch gap-2">
+                                    {(() => {
+                                      const visibleItems = dialogActiveServices
+                                        .filter((s) => (dialogSelectedCategory === null ? true : s.category === dialogSelectedCategory) && s.category !== 'PACKAGE')
+                                        .filter((s) => {
+                                          if (activeDialogCorpPriceList && !showAllStoreServicesInDialog) return true;
+                                          const name = (s.name || "").toLowerCase();
+                                          const en = (s.nameEn || "").toLowerCase();
+                                          return !name.includes("delivery") && !en.includes("delivery") &&
+                                                 !name.includes("pickup") && !en.includes("pickup") &&
+                                                 !name.includes("pick up") && !en.includes("pick up") &&
+                                                 !name.includes("express") && !en.includes("express") &&
+                                                 !name.includes("ผ้าด่วน");
+                                        })
+                                        .sort((a, b) =>
+                                          (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+                                            sensitivity: "base",
+                                            numeric: true,
+                                          })
+                                        );
+                                      return visibleItems.map((s) => {
+                                        const cartItem = dialogCart.find(item => item.id === s.id);
+                                        const quantity = cartItem ? cartItem.quantity : 0;
+                                        const resolvedPrice = getServicePrice(s, selectedProfileCustomer, customerPriceListId);
+                                        const rawMenuName = (s.name || "").trim();
+                                        const formattedMenuName = rawMenuName.replace(/\s*\/\s*/g, "/\u200B");
+                                        const itemImg = serviceItemImages[s.id] || serviceItemImages[rawMenuName.toUpperCase()];
+                                        const nameSizeClass =
+                                          rawMenuName.length <= 10
+                                            ? "text-[13.5px]"
+                                            : rawMenuName.length <= 18
+                                            ? "text-[12px]"
+                                            : "text-[11px]";
+                                        return (
+                                          <Button
+                                            key={s.id}
+                                            type="button"
+                                            variant={quantity > 0 ? "default" : "outline"}
+                                            disabled={isPricingLocked}
+                                            title={s.name}
+                                            className={`relative h-full min-h-[64px] w-full ${nameSizeClass} font-bold flex flex-row items-center justify-start gap-2.5 px-2.5 py-2 rounded-xl shadow-sm transition-all whitespace-normal text-left ${
+                                              quantity > 0 
+                                                ? 'bg-indigo-600 text-white hover:bg-indigo-700 font-bold border-none' 
+                                                : 'hover:bg-indigo-50 hover:text-indigo-600 border-slate-200'
+                                            }`}
+                                            onClick={() => {
+                                              if (isWinterBeddingPromoItem(s)) {
+                                                const winterCamp = promoCampaigns.find((c) => c.id === WINTER_BEDDING_CAMPAIGN_ID);
+                                                if (winterCamp && winterCamp.enabled === false) {
+                                                  toast.error("แคมเปญ Winter Bedding Set ฿899 ถูกปิดใช้งานอยู่");
+                                                  return;
                                                 }
-                                                const defaultQty = isKiloService ? 2 : 1;
-                                                const effectiveItemPrice = isRewashJob ? 0 : resolvedPrice;
-                                                updated = [...prev, {
-                                                  id: s.id,
-                                                  name: s.name,
-                                                  nameEn: s.nameEn || s.name,
-                                                  quantity: defaultQty,
-                                                  price: effectiveItemPrice,
-                                                  basePrice: resolvedPrice,
-                                                  isCustomPrice: isRewashJob,
-                                                  category: s.category || "",
-                                                  unit: s.unit || "piece"
-                                                }];
+                                                const nowBkkStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Bangkok" });
+                                                const endStr = (winterCamp?.endDate || "2026-11-30").slice(0, 10);
+                                                if (nowBkkStr > endStr) {
+                                                  toast.error(`โปรโมชั่น Winter Bedding Set ฿899 หมดเขตแล้ว (สิ้นสุด ${endStr})`);
+                                                  return;
+                                                }
+                                                const usage = hasCustomerUsedWinterBeddingPromo(
+                                                  jobs,
+                                                  selectedProfileCustomer || { name: customerName, phone: customerPhone },
+                                                  editingJobId
+                                                );
+                                                if (usage.used) {
+                                                  toast.error(`ลูกค้าท่านนี้ใช้สิทธิ์ Winter Bedding Set ฿899 ครบ 1 ครั้งแล้ว (ออเดอร์ #${usage.existingJobId})`);
+                                                  return;
+                                                }
+                                                if (dialogCart.some(isWinterBeddingPromoItem)) {
+                                                  toast.error("โปรโมชั่น Winter Bedding Set ฿899 จำกัด 1 สิทธิ์ / 1 ลูกค้า / 1 ครั้ง ตลอดรายการ");
+                                                  return;
+                                                }
                                               }
-                                              const totalSum = updated.reduce((acc, it) => acc + (it.price * it.quantity), 0);
-                                              setLaundryPrice(totalSum);
-                                              return updated;
-                                            });
-                                          }}
-                                        >
-                                          <span className="truncate w-full text-center">{s.name}</span>
-                                          <span className={`text-[10px] ${quantity > 0 ? "text-indigo-100" : "text-slate-500 font-bold"}`}>
-                                            ฿{resolvedPrice}{s.unit ? `/${s.unit}` : ''}
+                                              handleServiceOrSpeedChange(s.id, isWinterBeddingPromoItem(s) ? "standard" : serviceSpeed, serviceWeight);
+                                              setDialogCart(prev => {
+                                                const existing = prev.find(item => item.id === s.id);
+                                                const isKiloService = s.unit === 'kg' || s.category?.toUpperCase().includes('KILO');
+                                                let updated;
+                                                if (existing) {
+                                                  if (isWinterBeddingPromoItem(s)) {
+                                                    return prev;
+                                                  }
+                                                  const step = isKiloService ? 0.5 : 1;
+                                                  updated = prev.map(item => 
+                                                    item.id === s.id 
+                                                      ? { ...item, quantity: Math.round((item.quantity + step) * 100) / 100 }
+                                                      : item
+                                                  );
+                                                } else {
+                                                  // L1 Fix: Warn if other items in cart have custom prices that won't carry over
+                                                  const hasCustomPriced = prev.some(item => item.basePrice !== undefined && item.price !== item.basePrice);
+                                                  if (hasCustomPriced) {
+                                                    toast(`⚠️ มีรายการที่ปรับราคาพิเศษอยู่ในตะกร้า — ราคาสินค้าใหม่จะใช้ราคาตามปกติ`, { duration: 3000 });
+                                                  }
+                                                  const defaultQty = isKiloService ? 2 : 1;
+                                                  const effectiveItemPrice = isRewashJob ? 0 : resolvedPrice;
+                                                  updated = [...prev, {
+                                                    id: s.id,
+                                                    name: s.name,
+                                                    nameEn: s.nameEn || s.name,
+                                                    quantity: defaultQty,
+                                                    price: effectiveItemPrice,
+                                                    basePrice: resolvedPrice,
+                                                    isCustomPrice: isRewashJob,
+                                                    category: s.category || "",
+                                                    unit: s.unit || "piece"
+                                                  }];
+                                                }
+                                                const totalSum = updated.reduce((acc, it) => acc + (it.price * it.quantity), 0);
+                                                setLaundryPrice(totalSum);
+                                                return updated;
+                                              });
+                                            }}
+                                          >
+                                            <ServiceItemVisual
+                                              name={s.name}
+                                              category={s.category}
+                                              imageUrl={itemImg}
+                                              selected={quantity > 0}
+                                              sizeClass="w-10 h-10"
+                                            />
+                                            <div className="flex-1 min-w-0 flex flex-col items-start justify-center gap-0.5">
+                                              <span className="w-full text-left text-balance whitespace-normal break-words leading-tight">{formattedMenuName}</span>
+                                              <span className={`text-[11px] shrink-0 ${quantity > 0 ? "text-indigo-100" : "text-slate-500 font-bold"}`}>
+                                                ฿{resolvedPrice}{s.unit ? `/${s.unit}` : ''}
+                                              </span>
+                                            </div>
+                                            {quantity > 0 && (
+                                              <span className="absolute -top-1.5 -right-1.5 bg-rose-500 text-white text-[9px] font-black w-4.5 h-4.5 rounded-full flex items-center justify-center border border-white shadow-sm animate-in zoom-in duration-200">
+                                                {quantity}
+                                              </span>
+                                            )}
+                                          </Button>
+                                        );
+                                      });
+                                    })()}
+                                  </div>
+
+                                  {/* Visual Reference Images Section under the Menu */}
+                                  {(() => {
+                                    const activeCatKey = dialogSelectedCategory || (activeDialogCorpPriceList ? `CORP_${activeDialogCorpPriceList.id}` : "ALL");
+                                    const catImgs = categoryReferenceImages[activeCatKey] || [];
+                                    const itemRefs = dialogActiveServices
+                                      .filter((s) => (dialogSelectedCategory === null ? true : s.category === dialogSelectedCategory) && s.category !== 'PACKAGE')
+                                      .map((s) => {
+                                        const url = serviceItemImages[s.id] || serviceItemImages[(s.name || "").trim().toUpperCase()];
+                                        return url ? { url, label: s.name, price: getServicePrice(s, selectedProfileCustomer, customerPriceListId), unit: s.unit } : null;
+                                      })
+                                      .filter(Boolean) as { url: string; label: string; price: number; unit?: string | null }[];
+                                    const allRefCards = [
+                                      ...itemRefs,
+                                      ...catImgs.map((url, idx) => ({
+                                        url,
+                                        label: `${dialogSelectedCategory || "Menu"} Reference #${idx + 1}`,
+                                        price: null as number | null,
+                                        unit: null as string | null,
+                                      })),
+                                    ];
+
+                                    return (
+                                      <div className="pt-2.5 border-t border-slate-100 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                                            <ImageIcon size={13} className="text-indigo-500" />
+                                            {currentLanguage === "en" ? "Reference Images" : "รูปภาพอ้างอิงสินค้า (Reference)"}
                                           </span>
-                                          {quantity > 0 && (
-                                            <span className="absolute -top-1.5 -right-1.5 bg-rose-500 text-white text-[9px] font-black w-4.5 h-4.5 rounded-full flex items-center justify-center border border-white shadow-sm animate-in zoom-in duration-200">
-                                              {quantity}
-                                            </span>
+                                          {isAdmin && (
+                                            <button
+                                              type="button"
+                                              onClick={() => setIsEditingRefImages((v) => !v)}
+                                              className="text-[10.5px] font-bold px-2 py-1 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
+                                            >
+                                              {isEditingRefImages
+                                                ? (currentLanguage === "en" ? "Done" : "เสร็จสิ้น")
+                                                : (currentLanguage === "en" ? "+ Add / Edit Images" : "+ เพิ่ม/แก้ไขรูปภาพ")}
+                                            </button>
                                           )}
-                                        </Button>
-                                      );
-                                    })}
+                                        </div>
+
+                                        {isEditingRefImages && isAdmin && (
+                                          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                                            <p className="text-[10px] font-semibold text-slate-500">
+                                              อัปโหลดรูปภาพอ้างอิงสำหรับหมวด {dialogSelectedCategory || "นี้"} (แสดงให้พนักงานดูประกอบการเลือกรายการ)
+                                            </p>
+                                            <MultiImageUploader
+                                              entityType="system"
+                                              entityId={`cat_ref_${activeCatKey}`}
+                                              value={catImgs}
+                                              maxFiles={6}
+                                              onValueChange={async (urls) => {
+                                                const nextMap = { ...categoryReferenceImages, [activeCatKey]: urls };
+                                                if (urls.length === 0) delete nextMap[activeCatKey];
+                                                await settingsStore
+                                                  .updateSetting("service_category_reference_images", JSON.stringify(nextMap))
+                                                  .catch(() => {});
+                                              }}
+                                            />
+                                          </div>
+                                        )}
+
+                                        {allRefCards.length > 0 ? (
+                                          <div className="grid grid-cols-2 gap-2">
+                                            {allRefCards.map((refCard, idx) => (
+                                              <button
+                                                key={`${refCard.url}_${idx}`}
+                                                type="button"
+                                                onClick={() => setZoomedRefImage({ url: refCard.url, label: refCard.label })}
+                                                className="group relative rounded-xl border border-slate-200 bg-slate-50/70 hover:border-indigo-300 overflow-hidden text-left transition-all shadow-2xs cursor-pointer"
+                                              >
+                                                <div className="aspect-[4/3] w-full bg-white overflow-hidden">
+                                                  <img
+                                                    src={refCard.url}
+                                                    alt={refCard.label}
+                                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                                  />
+                                                </div>
+                                                <div className="px-2 py-1.5 bg-white border-t border-slate-100">
+                                                  <p className="text-[11px] font-bold text-slate-800 truncate">{refCard.label}</p>
+                                                  {refCard.price !== null && (
+                                                    <p className="text-[10px] font-semibold text-indigo-600">
+                                                      ฿{refCard.price}{refCard.unit ? `/${refCard.unit}` : ""}
+                                                    </p>
+                                                  )}
+                                                </div>
+                                              </button>
+                                            ))}
+                                          </div>
+                                        ) : !isEditingRefImages ? (
+                                          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 p-4 text-center">
+                                            <ImageIcon size={20} className="mx-auto text-slate-300 mb-1" />
+                                            <p className="text-[11px] font-semibold text-slate-500">
+                                              {currentLanguage === "en"
+                                                ? "No reference images yet for this category"
+                                                : "ยังไม่มีรูปภาพอ้างอิงสำหรับหมวดนี้"}
+                                            </p>
+                                            {isAdmin && (
+                                              <p className="text-[10px] text-slate-400 mt-0.5">
+                                                กดปุ่ม &quot;+ เพิ่ม/แก้ไขรูปภาพ&quot; ด้านบน หรือเพิ่มรูปได้ในหน้า Service Menu
+                                              </p>
+                                            )}
+                                          </div>
+                                        ) : null}
+                                      </div>
+                                    );
+                                  })()}
                                 </div>
                               </div>
                             )}
@@ -9449,7 +11310,7 @@ function AdminPageContent() {
 
                     {/* COL 4: Order Items Cart & Financial Checkout */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2.5 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "pay" ? "flex" : "hidden md:flex"} flex-col gap-2.5 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.2, duration: 0.3 }}
@@ -9546,7 +11407,7 @@ function AdminPageContent() {
                               </span>
                             </div>
                           )}
-                          <div id="order-items-list" className="overflow-y-auto space-y-1.5 pr-0.5 show-scrollbar max-h-[26vh] shrink-0">
+                          <div id="order-items-list" className="overflow-y-auto space-y-1.5 pr-0.5 show-scrollbar max-h-[40vh] xl:max-h-[26vh] shrink-0">
                             {!isPosEnabled ? (
                               <div className="flex-1 flex flex-col items-center justify-center p-4 h-full min-h-[200px]">
                                 <div className="w-full max-w-[240px] space-y-4 text-center">
@@ -9565,12 +11426,12 @@ function AdminPageContent() {
                               </div>
                             ) : dialogCart.length > 0 ? (
                               dialogCart.map((item, idx) => (
-                                <div key={`${item.id}_${idx}`} className="flex justify-between items-center bg-slate-800/70 hover:bg-slate-800 p-2 rounded-xl border border-slate-700/60 text-[11px] transition-all">
+                                <div key={`${item.id}_${idx}`} className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-1.5 bg-slate-800/70 hover:bg-slate-800 p-2 rounded-xl border border-slate-700/60 text-[11px] transition-all">
                                   <div className="flex-1 min-w-0 pr-1.5 flex flex-col">
-                                    <span className="font-bold text-white truncate text-xs">{item.name}</span>
+                                    <span className="font-bold text-white whitespace-normal break-words leading-snug text-xs">{item.name}</span>
                                     <span className="text-[9px] text-slate-400 font-bold uppercase">{item.category}</span>
                                   </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
+                                  <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                                     <div className="flex items-center border border-slate-700 rounded-lg bg-slate-950 p-0.5">
                                       <button
                                         type="button"
@@ -9625,6 +11486,10 @@ function AdminPageContent() {
                                         disabled={isCartLocked}
                                         className={`w-4 h-4 flex items-center justify-center text-slate-400 font-bold rounded ${isCartLocked ? 'opacity-40 cursor-not-allowed' : 'hover:text-indigo-400 hover:bg-slate-800'}`}
                                         onClick={() => {
+                                          if (isWinterBeddingPromoItem(item) && Number(item.quantity) >= 1) {
+                                            toast.error("โปรโมชั่น Winter Bedding Set ฿899 จำกัด 1 สิทธิ์ / 1 ลูกค้า ตลอดรายการ");
+                                            return;
+                                          }
                                           setDialogCart(prev => {
                                             const updated = prev.map(it => {
                                               if (it.id !== item.id) return it;
@@ -9745,7 +11610,9 @@ function AdminPageContent() {
                               </Label>
                               {serviceSpeed !== "standard" && (
                                 <span className="text-[10px] font-bold text-amber-300">
-                                  +฿{(serviceSpeed === 'express_50' ? Math.ceil(currentLaundryPrice * 0.5) : currentLaundryPrice).toFixed(0)} ({serviceSpeed === 'express_50' ? '+50%' : '+100%'})
+                                  {isExpressPriceIncludedForDialog()
+                                    ? `⚡ ${serviceSpeed === "express_100" ? "Same-Day" : "Next-Day"} (รวมในราคาสินค้า NoName แล้ว +฿0)`
+                                    : `+฿${(serviceSpeed === 'express_50' ? Math.ceil(currentLaundryPrice * 0.5) : currentLaundryPrice).toFixed(0)} (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
                                 </span>
                               )}
                             </div>
@@ -9758,13 +11625,20 @@ function AdminPageContent() {
                                 <button
                                   key={spd.id}
                                   type="button"
-                                  disabled={isPaidJob}
-                                  onClick={() => handleServiceOrSpeedChange(serviceType, spd.id as any, serviceWeight)}
+                                  disabled={isPaidJob || (hasWinterBeddingPromoInCart && spd.id !== "standard")}
+                                  title={hasWinterBeddingPromoInCart && spd.id !== "standard" ? "โปรโมชั่น Winter Bedding Set ฿899 ใช้ได้เฉพาะ Standard Wash & Dry เท่านั้น" : undefined}
+                                  onClick={() => {
+                                    if (hasWinterBeddingPromoInCart && spd.id !== "standard") {
+                                      toast.error("โปรโมชั่น Winter Bedding Set ฿899 ใช้ได้เฉพาะบริการซักอบปกติ (Standard) เท่านั้น");
+                                      return;
+                                    }
+                                    handleServiceOrSpeedChange(serviceType, spd.id as any, serviceWeight);
+                                  }}
                                   className={`py-1 text-[10.5px] font-bold rounded-lg transition-all cursor-pointer ${
                                     serviceSpeed === spd.id
                                       ? (spd.id === "standard" ? "bg-indigo-600 text-white shadow-xs" : spd.id === "express_50" ? "bg-amber-500 text-slate-950 shadow-xs font-black" : "bg-rose-600 text-white shadow-xs font-black")
                                       : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
-                                  } ${isPaidJob ? "opacity-60 cursor-not-allowed" : ""}`}
+                                  } ${(isPaidJob || (hasWinterBeddingPromoInCart && spd.id !== "standard")) ? "opacity-40 cursor-not-allowed" : ""}`}
                                 >
                                   {spd.label}
                                 </button>
@@ -9811,17 +11685,20 @@ function AdminPageContent() {
                                     isDelivery,
                                     deliveryDist,
                                     systemSettings,
+                                    branchId: (currentShopConfig || activeShopConfig)?.id,
+                                    area: (currentShopConfig || activeShopConfig)?.area,
+                                    branchName: (currentShopConfig || activeShopConfig)?.name,
                                     isVIP: Boolean(selectedVIPLabel),
                                     isFreeDelivery: activeIsFreeDelivery,
                                     isRewash: isRewashJob,
                                     noRiderCommission,
                                   });
-                                  const pVal = (isRewashJob || noRiderCommission)
+                                  const pVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(pickupRiderId))
                                     ? 0
                                     : ((editingJobId && activeJob && (activeJob.status === 'billing' || activeJob.status === 'delivery' || activeJob.status === 'completed') && (activeJob.pickupCommission ?? 0) > 0)
                                       ? (activeJob.pickupCommission ?? 0)
                                       : comm.pickupCommission);
-                                  const dVal = (isRewashJob || noRiderCommission)
+                                  const dVal = (isRewashJob || noRiderCommission || isThirdPartyRiderId(deliveryRiderId))
                                     ? 0
                                     : ((editingJobId && activeJob && activeJob.status === 'completed' && (activeJob.deliveryCommission ?? 0) > 0)
                                       ? (activeJob.deliveryCommission ?? 0)
@@ -9879,9 +11756,38 @@ function AdminPageContent() {
                                     <span className="font-bold text-[9.5px]">{currentLanguage === "en" ? "No Rider Comm" : "งดค่าคอมไรเดอร์"}</span>
                                   </Label>
                               </div>
-                              <div className="text-right select-none">
-                                {activeIsFreeDelivery && <span className="text-[9px] line-through text-slate-500 mr-1.5">฿{baseFee.toFixed(0)}</span>}
-                                <span className={`text-[11px] font-black ${activeIsFreeDelivery ? 'text-emerald-400' : 'text-slate-200'}`}>Fee: ฿{fee.toFixed(0)}</span>
+                              <div className="text-right select-none flex items-center gap-1.5">
+                                {!isPaidJob && !isRewashJob && !activeIsFreeDelivery && (
+                                  editingFeeLock !== null ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingFeeLock(null);
+                                        toast.info(currentLanguage === "en" ? "Delivery fee unlocked (auto-calculating from route)" : "ปลดล็อกค่ารับ-ส่งแล้ว (คำนวณตามระยะทางอัตโนมัติ)");
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/60 text-emerald-300 text-[9px] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+                                      title={currentLanguage === "en" ? "Rate is locked. Click to unlock and recalculate from distance." : "ล็อกราคาค่ารับ-ส่งไว้แล้ว (คลิกเพื่อปลดล็อกให้คำนวณตามระยะทาง)"}
+                                    >
+                                      <Lock size={9} />
+                                      <span>Fixed</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingFeeLock(baseFee);
+                                        toast.success(currentLanguage === "en" ? `Locked delivery fee at ฿${baseFee.toFixed(0)}` : `ล็อกราคาค่ารับ-ส่งที่ ฿${baseFee.toFixed(0)} เรียบร้อยแล้ว`);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-indigo-950 border border-slate-600 hover:border-indigo-500/60 text-slate-300 hover:text-indigo-300 text-[9px] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+                                      title={currentLanguage === "en" ? "Click to lock this delivery fee so it won't change when creating customer" : "คลิกเพื่อล็อกราคาค่ารับ-ส่งนี้ไว้ (ราคาจะไม่เปลี่ยนเมื่อสร้างลูกค้าในสถานที่เดิม)"}
+                                    >
+                                      <Lock size={9} />
+                                      <span>Fix Rate</span>
+                                    </button>
+                                  )
+                                )}
+                                {activeIsFreeDelivery && <span className="text-[9px] line-through text-slate-500 mr-0.5">฿{baseFee.toFixed(0)}</span>}
+                                <span className={`text-[11px] font-black ${activeIsFreeDelivery ? 'text-emerald-400' : editingFeeLock !== null ? 'text-emerald-300' : 'text-slate-200'}`}>Fee: ฿{fee.toFixed(0)}</span>
                               </div>
                             </div>
                           )}
@@ -10020,6 +11926,9 @@ function AdminPageContent() {
                                     const checked = e.target.checked;
                                     setShowDialogDiscount(checked);
                                     if (!checked) {
+                                      if (appliedPromo || promoCodeInput.trim()) {
+                                        setUserDismissedPromo(true);
+                                      }
                                       setDialogDiscountPercent(0);
                                       setAppliedPromo(null);
                                       setPromoCodeInput("");
@@ -10068,6 +11977,11 @@ function AdminPageContent() {
                                   value={isRewashJob ? "Rewash / No Charge" : (forceMemberPaymentDialog ? "Deduct Member" : paymentChannel)}
                                   onChange={(e) => {
                                     const val = e.target.value;
+                                    if (val === "Deduct Member" && isMemberWalletDisallowedByPromo) {
+                                      setAppliedPromo(null);
+                                      setPromoCodeInput("");
+                                      setPromoError(null);
+                                    }
                                     if (val === "Split Payment") {
                                       setPaymentChannel("Split Payment");
                                       setShowSplitPaymentDialog(true);
@@ -10091,6 +12005,11 @@ function AdminPageContent() {
                                   ))}
                                   <option value="Split Payment">Split Payment</option>
                                 </select>
+                                {selectedProfileCustomer?.isMember && hasEligibleMemberInstantPromo && !appliedPromo && (!paymentChannel || paymentChannel === "Deduct Member") && !isPaidJob && (
+                                  <div className="mt-1 px-2 py-1 rounded-lg bg-amber-950/60 border border-amber-500/40 text-[9px] text-amber-300 font-medium leading-tight">
+                                    💡 สมาชิกรับสิทธิ์โปรฯ พิเศษได้เมื่อเปลี่ยนช่องทางชำระเป็น เงินสด / โอน / บัตร
+                                  </div>
+                                )}
                                 {paymentChannel === "Split Payment" && splitPayments.length >= 2 && (
                                   <div className="mt-1 p-1.5 rounded-lg bg-indigo-950/60 border border-indigo-500/50 text-[9px] space-y-1 shadow-sm">
                                     <div className="flex items-center justify-between text-indigo-300 font-bold border-b border-indigo-800/50 pb-0.5">
@@ -10118,16 +12037,24 @@ function AdminPageContent() {
                                     </div>
                                   </div>
                                 )}
-                                {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam")) && (
+                                {!isPaidJob && !isCancelledJob && dialogTotal > 0 && (paymentChannel?.toLowerCase().includes("gateway") || paymentChannel?.toLowerCase().includes("beam") || paymentChannel?.toLowerCase().includes("kbank")) && (
                                   <button
                                     type="button"
                                     disabled={isStartingBeamPayment}
                                     onClick={handleOpenBeamPaymentFromDialog}
-                                    className="mt-1 w-full flex items-center justify-center gap-1 py-1 px-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[9.5px] cursor-pointer shadow-xs transition-colors disabled:opacity-50"
-                                    title="สร้างลิงก์ / QR Code จ่ายเงินออนไลน์ผ่าน Beam"
+                                    className={`mt-1 w-full flex items-center justify-center gap-1 py-1 px-2 rounded-lg text-white font-bold text-[9.5px] cursor-pointer shadow-xs transition-colors disabled:opacity-50 ${
+                                      paymentChannel?.toLowerCase().includes("kbank")
+                                        ? "bg-[#00A950] hover:bg-[#008A40]"
+                                        : "bg-indigo-600 hover:bg-indigo-700"
+                                    }`}
+                                    title="สร้างลิงก์ / QR Code จ่ายเงินออนไลน์ผ่าน Beam หรือ K-Payment Gateway (Kasikorn Bank)"
                                   >
                                     <Zap size={11} className="fill-white" />
-                                    <span>Beam Payment (฿{dialogTotal.toLocaleString()})</span>
+                                    <span>
+                                      {paymentChannel?.toLowerCase().includes("kbank")
+                                        ? `KBank Payment (฿${dialogTotal.toLocaleString()})`
+                                        : `Beam / KBank Payment (฿${dialogTotal.toLocaleString()})`}
+                                    </span>
                                   </button>
                                 )}
                                 {editingJobId && !isPaidJob && !isCancelledJob && dialogTotal > 0 && paymentChannel?.toLowerCase().includes("wise") && (
@@ -10313,24 +12240,24 @@ function AdminPageContent() {
                                   <span className={`text-[8.5px] font-black px-1.5 py-0.2 rounded border ${
                                     isRewashJob
                                       ? 'bg-cyan-950/90 text-cyan-300 border-cyan-600/70 shadow-sm'
-                                      : isPaidJob || (editingJobId ? Boolean(jobs.find(j => j.id === editingJobId)?.isShopPaid) : false)
+                                      : isPaidJob || Boolean(activeJob?.isShopPaid)
                                         ? 'bg-emerald-950/90 text-emerald-400 border-emerald-700/70 shadow-sm' 
                                         : 'bg-amber-950/90 text-amber-400 border-amber-700/70'
                                   }`}>
-                                    {isRewashJob ? '✓ REWASH ฿0' : (isPaidJob || (editingJobId ? Boolean(jobs.find(j => j.id === editingJobId)?.isShopPaid) : false) ? '✓ PAID' : 'UNPAID')}
+                                    {isRewashJob ? '✓ REWASH ฿0' : (isPaidJob || Boolean(activeJob?.isShopPaid) ? '✓ PAID' : 'UNPAID')}
                                   </span>
                                 </div>
                                 <div className="flex items-center mt-1">
                                   <span className={`text-[10px] ${
                                     isRewashJob
                                       ? 'font-black text-cyan-300'
-                                      : isPaidJob || (editingJobId ? Boolean(jobs.find(j => j.id === editingJobId)?.isShopPaid) : false)
+                                      : isPaidJob || Boolean(activeJob?.isShopPaid)
                                         ? 'font-black text-emerald-400' 
                                         : 'font-medium text-slate-400'
                                   }`}>
                                     {isRewashJob
                                       ? (currentLanguage === "en" ? "✓ No Charge (Ready to Close)" : "✓ เคลมฟรี ฿0 (ปิดงานได้ทันที)")
-                                      : isPaidJob || (editingJobId ? Boolean(jobs.find(j => j.id === editingJobId)?.isShopPaid) : false)
+                                      : isPaidJob || Boolean(activeJob?.isShopPaid)
                                         ? '✓ Paid via POS' 
                                         : isCancelledJob
                                           ? (currentLanguage === "en" ? "Cancelled Order" : "งานถูกยกเลิก (Cancel)")
@@ -10416,8 +12343,39 @@ function AdminPageContent() {
                             </div>
                           )}
 
+                          {/* Shift Warning & Quick Action inside Edit Job Dialog when shift is not open or has unclosed shift from yesterday */}
+                          {isBranchShiftEnabled && !hasValidActiveShift && !isPaidJob && !isCancelledJob && !isRewashJob && !isSplitDeliveryChildJob(activeJob) && (isAdmin || isBranchManager) && (
+                            <div className="mt-1 p-2 rounded-xl bg-amber-950/80 border border-amber-700/80 text-[10px] flex items-center justify-between text-amber-200 font-bold gap-2">
+                              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                <Banknote size={12} className="text-amber-400 shrink-0" />
+                                <span className="truncate">
+                                  {isShiftFromPreviousDay && currentDialogBranchShift
+                                    ? `มีกะค้าง (${format(new Date(currentDialogBranchShift.openedAt), "dd/MM/yyyy")}) ต้องปิดก่อนกด Pay`
+                                    : "สาขานี้ยังไม่เปิดกะวันนี้ ต้องเปิดกะก่อนกด Pay"}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!activeShopConfig?.id) return;
+                                  window.dispatchEvent(
+                                    new CustomEvent("alljobs-shift-action", {
+                                      detail: {
+                                        action: isShiftFromPreviousDay && currentDialogBranchShift ? "close" : "open",
+                                        branchId: activeShopConfig.id,
+                                      },
+                                    })
+                                  );
+                                }}
+                                className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[10px] shrink-0 cursor-pointer transition-colors"
+                              >
+                                {isShiftFromPreviousDay && currentDialogBranchShift ? "ปิดกะค้าง" : "+ เปิดกะลิ้นชัก"}
+                              </button>
+                            </div>
+                          )}
+
                           {/* Consolidated Checkout Buttons */}
-                          <div className="flex gap-2 mt-1 pt-1.5 border-t border-slate-800 select-none">
+                          <div className="flex flex-wrap sm:flex-nowrap gap-2 mt-1 pt-1.5 border-t border-slate-800 select-none">
                             <Button 
                               type="button"
                               variant="outline"
@@ -10439,64 +12397,57 @@ function AdminPageContent() {
                                 if (editingJobId && editingJobId.startsWith("RF-")) {
                                   targetProformaNum = targetProformaNum || (cleanOriginalId ? `PR-${cleanOriginalId}` : generateProformaBaseNumber(editingJobId));
                                 }
-                                let targetRevision = proformaRevision;
+                                const currentEditingJob = editingJobId ? jobs.find(j => j.id === editingJobId) : null;
+                                const isFirstProforma = !targetProformaNum || targetProformaNum === "DRAFT" || proformaRevision === null;
 
-                                if (!targetProformaNum || targetProformaNum === "DRAFT" || targetRevision === null) {
-                                  if (editingJobId) {
-                                    targetProformaNum = generateProformaBaseNumber(editingJobId);
-                                    targetRevision = editingJobId.startsWith("RF-") ? 1 : 0;
-                                    setProformaReceiptNumber(targetProformaNum);
-                                    setProformaRevision(targetRevision);
-                                    setLastProformaCartHash(cartHash);
-                                    jobStore.updateJobDetails(editingJobId, {
-                                      proformaNumber: targetProformaNum,
-                                      proformaRevision: targetRevision,
-                                      proformaCartHash: cartHash,
-                                    } as any).then((confirmed) => {
-                                      if (confirmed?.updatedAt && originalJobRef.current) {
-                                        (originalJobRef.current as any).updatedAt = confirmed.updatedAt;
-                                      }
-                                    });
-                                  } else {
-                                    targetProformaNum = "DRAFT";
-                                    targetRevision = 0;
-                                    setProformaReceiptNumber("DRAFT");
-                                    setProformaRevision(0);
-                                    setLastProformaCartHash(cartHash);
-                                  }
-                                } else {
-                                  const currentEditingJob = editingJobId ? jobs.find(j => j.id === editingJobId) : null;
-                                  const rawHash = (currentEditingJob as any)?.proformaCartHash;
-                                  const validHash = rawHash && rawHash.includes('"speed":') ? rawHash : null;
-                                  const baseHash = validHash || lastProformaCartHash;
-                                  const isCartChanged = Boolean(baseHash ? (cartHash !== baseHash) : (Math.abs((currentEditingJob?.totalAmount || 0) - dialogTotal) > 0.01));
-                                  if (isCartChanged) {
-                                    targetRevision = (proformaRevision !== null ? proformaRevision : (editingJobId?.startsWith("RF-") ? 1 : 0)) + 1;
-                                    setProformaRevision(targetRevision);
-                                    setLastProformaCartHash(cartHash);
-                                    if (editingJobId) {
-                                      jobStore.updateJobDetails(editingJobId, {
-                                        proformaNumber: targetProformaNum,
-                                        proformaRevision: targetRevision,
-                                        proformaCartHash: cartHash,
-                                      } as any).then((confirmed) => {
-                                        if (confirmed?.updatedAt && originalJobRef.current) {
-                                          (originalJobRef.current as any).updatedAt = confirmed.updatedAt;
-                                        }
-                                      });
-                                    }
-                                  } else if (editingJobId?.startsWith("RF-") && (targetRevision === null || targetRevision === 0)) {
-                                    targetRevision = 1;
-                                    setProformaRevision(1);
-                                  }
+                                if (isFirstProforma) {
+                                  const previewProformaNum = editingJobId ? generateProformaBaseNumber(editingJobId) : "DRAFT";
+                                  const previewRev = editingJobId?.startsWith("RF-") ? 1 : 0;
+                                  setProformaConfirmModal({
+                                    open: true,
+                                    source: "button",
+                                    isNewRevision: false,
+                                    proformaNumber: previewProformaNum,
+                                    targetRevision: previewRev,
+                                    totalAmount: dialogTotal,
+                                    itemCount: dialogCart.length,
+                                  });
+                                  return;
                                 }
 
+                                const rawHash = (currentEditingJob as any)?.proformaCartHash;
+                                const validHash = rawHash && rawHash.includes('"speed":') ? rawHash : null;
+                                const baseHash = validHash || lastProformaCartHash;
+                                const isCartChanged = Boolean(
+                                  !isPaidJob &&
+                                  !isCancelledJob &&
+                                  (baseHash ? (cartHash !== baseHash) : (Math.abs((currentEditingJob?.totalAmount || 0) - dialogTotal) > 0.01))
+                                );
+
+                                if (isCartChanged) {
+                                  const nextRev = (proformaRevision !== null ? proformaRevision : (editingJobId?.startsWith("RF-") ? 1 : 0)) + 1;
+                                  setProformaConfirmModal({
+                                    open: true,
+                                    source: "button",
+                                    isNewRevision: true,
+                                    proformaNumber: targetProformaNum || "DRAFT",
+                                    targetRevision: nextRev,
+                                    totalAmount: dialogTotal,
+                                    itemCount: dialogCart.length,
+                                  });
+                                  return;
+                                }
+
+                                // Already has a Proforma INV and cart has NOT changed -> open directly without asking!
+                                if (editingJobId?.startsWith("RF-") && (proformaRevision === null || proformaRevision === 0)) {
+                                  setProformaRevision(1);
+                                }
                                 setProformaPressedSinceLastEdit(true);
                                 setDraftCreatedAt(new Date());
                                 setIsDraftPreview(true);
                                 setShowReceipt(true);
                               }}
-                              className="flex-1 h-9 rounded-xl text-xs font-bold border border-slate-700 bg-slate-800/90 text-slate-200 hover:bg-slate-750 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
+                              className="flex-1 min-w-[130px] sm:min-w-0 h-9 rounded-xl text-xs font-bold border border-slate-700 bg-slate-800/90 text-slate-200 hover:bg-slate-750 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
                               title={currentLanguage === "en" ? "Preview Proforma Receipt before recording sale" : "ดูตัวอย่างใบรับเงินชั่วคราวก่อนบันทึกการขาย"}
                             >
                               <Eye size={12} />
@@ -10506,6 +12457,7 @@ function AdminPageContent() {
                             <Button 
                               type="button"
                               disabled={
+                                !(isAdmin || isBranchManager) ||
                                 isSubmitting || 
                                 isDetailLoading || 
                                 (dialogCart.length === 0 && (dialogTotal || 0) <= 0) || 
@@ -10521,8 +12473,8 @@ function AdminPageContent() {
                                 (paymentChannel === "Split Payment" && splitPayments.length < 2)
                               }
                               onClick={() => handleCreate(true)}
-                              className={`flex-[1.4] h-9 rounded-xl text-xs font-extrabold transition-all shadow-md border-none text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                                isPaidJob || isCancelledJob
+                              className={`flex-[1.4] min-w-[130px] sm:min-w-0 h-9 rounded-xl text-xs font-extrabold transition-all shadow-md border-none text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                                isPaidJob || isCancelledJob || !(isAdmin || isBranchManager)
                                   ? 'bg-slate-700 text-slate-300'
                                   : isWalletInsufficient || (paymentChannel === "Deduct Member" && isCustomerWalletExpired) || isSplitAmountInvalid
                                     ? 'bg-rose-600/80 hover:bg-rose-600'
@@ -10531,10 +12483,12 @@ function AdminPageContent() {
                                       : 'bg-emerald-600 hover:bg-emerald-500'
                               }`}
                               title={
-                                isCancelledJob
-                                  ? (currentLanguage === "en" ? "Cancelled orders cannot be paid" : "งานที่อยู่ในสถานะ Cancel ไม่สามารถรับชำระเงินได้")
-                                  : isPaidJob
-                                    ? (currentLanguage === "en" ? "Payment Completed" : "บิลนี้ชำระเงินเรียบร้อยแล้ว")
+                                !(isAdmin || isBranchManager)
+                                  ? (currentLanguage === "en" ? "Only Admin or Branch Managers can press Pay" : "เฉพาะผู้จัดการหน้าร้าน (Branch Manager) หรือ Admin เท่านั้นที่สามารถกด Pay ได้")
+                                  : isCancelledJob
+                                    ? (currentLanguage === "en" ? "Cancelled orders cannot be paid" : "งานที่อยู่ในสถานะ Cancel ไม่สามารถรับชำระเงินได้")
+                                    : isPaidJob
+                                      ? (currentLanguage === "en" ? "Payment Completed" : "บิลนี้ชำระเงินเรียบร้อยแล้ว")
                                     : (paymentChannel === "Deduct Member" && isCustomerWalletExpired)
                                       ? "Wallet หมดอายุแล้ว"
                                       : isWalletInsufficient
@@ -10579,7 +12533,7 @@ function AdminPageContent() {
   <>
                     {/* COL 3: Logistics & Photos */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-1.5 bg-white p-2 rounded-xl border border-slate-200 shadow-sm overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "items" ? "flex" : "hidden md:flex"} flex-col gap-1.5 bg-white p-2 rounded-xl border border-slate-200 shadow-sm xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.15, duration: 0.3 }}
@@ -10759,7 +12713,7 @@ function AdminPageContent() {
 
                     {/* COL 4: Fulfillment & Summary */}
                     <motion.div
-                      className="col-span-1 flex flex-col gap-2 overflow-y-auto pr-0.5 pb-2 min-w-0"
+                      className={`col-span-1 ${mobileEditSection === "pay" ? "flex" : "hidden md:flex"} flex-col gap-2 xl:overflow-y-auto xl:pr-0.5 pb-2 min-w-0`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ delay: 0.2, duration: 0.3 }}
@@ -10843,8 +12797,14 @@ function AdminPageContent() {
                           </span>
                           {serviceSpeed !== "standard" && (
                             <div className="flex justify-between items-center mt-2">
-                              <span className="text-xs text-orange-300 font-medium">Service Speed ({serviceSpeed === 'express_50' ? '+50%' : '+100%'})</span>
-                              <span className="text-sm font-bold text-orange-300">฿{(serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : laundryPrice).toFixed(0)}</span>
+                              <span className="text-xs text-orange-300 font-medium">
+                                {isExpressPriceIncludedForDialog()
+                                  ? `⚡ ${serviceSpeed === "express_100" ? "Same-Day" : "Next-Day"} (รวมในราคาสินค้า NoName แล้ว)`
+                                  : `Service Speed (${serviceSpeed === 'express_50' ? '+50%' : '+100%'})`}
+                              </span>
+                              <span className="text-sm font-bold text-orange-300">
+                                ฿{(isExpressPriceIncludedForDialog() ? 0 : serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : laundryPrice).toFixed(0)}
+                              </span>
                             </div>
                           )}
 
@@ -11028,7 +12988,7 @@ function AdminPageContent() {
                         
                         <div className="flex justify-between items-end border-t border-slate-700 pt-2">
                           <span className="text-xs font-bold text-slate-300 uppercase">Grand Total</span>
-                          <span className="text-2xl font-black text-indigo-400">฿{(laundryPrice + (serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : (serviceSpeed === 'express_100' ? laundryPrice : 0)) + fee).toFixed(0)}</span>
+                          <span className="text-2xl font-black text-indigo-400">฿{(laundryPrice + (isExpressPriceIncludedForDialog() ? 0 : serviceSpeed === 'express_50' ? Math.ceil(laundryPrice * 0.5) : (serviceSpeed === 'express_100' ? laundryPrice : 0)) + fee).toFixed(0)}</span>
                         </div>
 
                         {(isPickup || isDelivery) && (() => {
@@ -11040,6 +13000,9 @@ function AdminPageContent() {
                             isDelivery,
                             deliveryDist,
                             systemSettings,
+                            branchId: (currentShopConfig || activeShopConfig)?.id,
+                            area: (currentShopConfig || activeShopConfig)?.area,
+                            branchName: (currentShopConfig || activeShopConfig)?.name,
                             isVIP: Boolean(selectedVIPLabel),
                             isFreeDelivery,
                             isRewash: isRewashJob,
@@ -11095,6 +13058,38 @@ function AdminPageContent() {
                     </motion.div>
   </>
 )}
+                    {/* COL 5: Customer Live Chat (WhatsApp / LINE OA / Social Inbox) */}
+                    {(modalLayoutCols === "5" || mobileEditSection === "chat") && (
+                      <motion.div
+                        className={`col-span-1 ${
+                          modalLayoutCols === "5"
+                            ? mobileEditSection === "chat"
+                              ? "flex"
+                              : "hidden md:flex"
+                            : mobileEditSection === "chat"
+                              ? "flex md:hidden"
+                              : "hidden"
+                        } flex-col min-w-0 min-h-[320px] h-[calc(100dvh-275px)] md:h-[520px] xl:h-full xl:min-h-0 overflow-hidden`}
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ delay: 0.22, duration: 0.3 }}
+                      >
+                        <JobCustomerChatPanel
+                          jobId={editingJobId || null}
+                          jobDisplayId={editingJobId ? formatJobDisplayId(editingJobId) : null}
+                          customerId={selectedProfileCustomer?.id || activeJob?.customerId || null}
+                          customerName={customerName || selectedProfileCustomer?.name || activeJob?.customerName || null}
+                          customerPhone={customerPhone || selectedProfileCustomer?.phone || activeJob?.customerPhone || null}
+                          secondaryPhone={selectedProfileCustomer?.secondaryPhone || null}
+                          lineUserId={dialogLineProfileId.trim() || selectedProfileCustomer?.lineId || (selectedProfileCustomer as any)?.lineUserId || null}
+                          whatsappId={dialogWhatsappId.trim() || selectedProfileCustomer?.whatsappId || null}
+                          branchId={activeShopConfig?.id || activeJob?.branchId || null}
+                          branchName={activeShopConfig?.name || null}
+                          totalAmount={dialogTotal}
+                          billImageUrls={billImageUrls}
+                        />
+                      </motion.div>
+                    )}
                   </div>
                   ) : (
                     <div className="h-full w-full bg-slate-50 rounded-xl border border-slate-200 overflow-hidden flex flex-col min-h-0">
@@ -11108,8 +13103,8 @@ function AdminPageContent() {
                 </div>
                 
                 {!showJobLogs && (
-                  <DialogFooter className="mx-0 mb-0 mt-0 px-5 py-3.5 border-t border-slate-200/90 bg-slate-50/60 shrink-0">
-                    <div className="flex flex-col w-full gap-2.5">
+                  <DialogFooter className="mx-0 mb-0 mt-0 px-3 py-2.5 sm:px-5 sm:py-3.5 border-t border-slate-200/90 bg-slate-50/60 shrink-0">
+                    <div className="flex flex-col w-full gap-2 sm:gap-2.5">
                       {saveError && !isSubmitting && (
                         <div className="w-full p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs animate-in fade-in">
                           <AlertCircle size={16} className="text-rose-600 mt-0.5 shrink-0" />
@@ -11128,29 +13123,29 @@ function AdminPageContent() {
                           </Button>
                         </div>
                       )}
-                      <div className="flex items-center justify-between gap-3 w-full flex-wrap">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 w-full">
                         {/* Left: Complete Handover, Rewash, Unlock Paid & Refund Action Buttons */}
-                        <div className="flex items-center gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto sm:overflow-visible flex-nowrap sm:flex-wrap w-full sm:w-auto pb-0.5 sm:pb-0 hide-scrollbar empty:hidden">
                           {editingJobId && activeJob && !isRewashOrNoChargeJob(activeJob) && (
                             <Button
                               type="button"
                               variant="outline"
                               size="sm"
                               onClick={() => handleStartRewashFromJob(activeJob)}
-                              className="h-9.5 px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-cyan-400 bg-cyan-50 text-cyan-800 hover:bg-cyan-100 hover:text-cyan-900"
+                              className="h-8 sm:h-9.5 px-3 sm:px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-cyan-400 bg-cyan-50 text-cyan-800 hover:bg-cyan-100 hover:text-cyan-900 shrink-0 whitespace-nowrap"
                               title="เปิดออเดอร์ใหม่สำหรับซักซ้ำ / เคลมฟรี (฿0 ไม่คิดค่าใช้จ่ายลูกค้า และไม่คิดค่าคอมไรเดอร์) โดยคัดลอกข้อมูลลูกค้าและรายการผ้าจากออเดอร์นี้"
                             >
                               <RotateCcw size={14} className="text-cyan-700" />
                               <span>{currentLanguage === "en" ? "Rewash / Re-process (฿0)" : "เปิดบิลซักซ้ำ / เคลมฟรี (฿0)"}</span>
                             </Button>
                           )}
-                          {editingJobId && activeJob && activeJob.status !== 'completed' && activeJob.status !== 'cancel' && (
+                          {editingJobId && activeJob && activeJob.status !== 'cancel' && !isSplitDeliveryChildJob(activeJob) && (
                             <Button
                               type="button"
                               variant="outline"
                               size="sm"
                               onClick={() => handleOpenSplitDelivery(activeJob)}
-                              className="h-9.5 px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-purple-400 bg-purple-50 text-purple-800 hover:bg-purple-100 hover:text-purple-900"
+                              className="h-8 sm:h-9.5 px-3 sm:px-3.5 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border border-purple-400 bg-purple-50 text-purple-800 hover:bg-purple-100 hover:text-purple-900 shrink-0 whitespace-nowrap"
                               title="แยกส่งสินค้าบางชิ้นในรอบที่ 2 (เช่น เสื้อผ้าส่งวันนี้ รองเท้าส่งอีก 2-3 วันข้างหน้า) โดยเปิดออเดอร์จัดส่งรอบที่ 2 (฿0 Pre-paid) ให้อัตโนมัติ"
                             >
                               <Split size={14} className="text-purple-700" />
@@ -11164,7 +13159,7 @@ function AdminPageContent() {
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className={`h-9.5 px-4 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border ${
+                                className={`h-8 sm:h-9.5 px-3 sm:px-4 text-xs font-bold gap-1.5 rounded-xl transition-all cursor-pointer shadow-2xs border shrink-0 whitespace-nowrap ${
                                   isPaid
                                     ? "border-emerald-500 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"
                                     : "border-slate-300 bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -11195,7 +13190,7 @@ function AdminPageContent() {
                             );
                           })()}
                           {editingJobId && activeJob?.refundId && (
-                            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold border border-rose-200">
+                            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold border border-rose-200 shrink-0 whitespace-nowrap">
                               <span className="w-2 h-2 rounded-full bg-rose-500" />
                               <span>บิลนี้ผ่านการ Refund & Reissue แล้ว</span>
                             </div>
@@ -11203,17 +13198,17 @@ function AdminPageContent() {
                         </div>
 
                         {/* Right: Cancel and Save Changes */}
-                        <div className="flex items-center gap-2.5 ml-auto">
+                        <div className="flex items-center gap-2 sm:gap-2.5 w-full sm:w-auto sm:ml-auto">
                           <Button 
                             variant="outline" 
-                            className="px-5 h-9.5 rounded-xl font-bold border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer" 
+                            className="flex-1 sm:flex-none px-5 h-9.5 rounded-xl font-bold border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer" 
                             onClick={() => { setDialogOpen(false); resetDialogForm(); }} 
                             disabled={isSubmitting}
                           >
                             Cancel
                           </Button>
                           <Button 
-                            className="px-6 h-9.5 rounded-xl font-extrabold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer" 
+                            className="flex-1 sm:flex-none px-6 h-9.5 rounded-xl font-extrabold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer" 
                             onClick={() => handleCreate(false)}
                             disabled={isSubmitting || isDetailLoading || !customerName || (isPickup && !pickupLoc) || (isDelivery && !deliveryLoc)}
                           >
@@ -11829,7 +13824,10 @@ function AdminPageContent() {
 
             {/* Admin Note Logs Expanded Dialog */}
             <Dialog open={noteLogsModalOpen} onOpenChange={setNoteLogsModalOpen}>
-              <DialogContent className="sm:max-w-lg w-[95vw] rounded-2xl mx-auto p-0 bg-white border-none shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+              <DialogContent
+                onPaste={handlePasteAdminNoteImage}
+                className="sm:max-w-lg w-[95vw] rounded-2xl mx-auto p-0 bg-white border-none shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+              >
                 <DialogHeader className="p-4 bg-indigo-600 border-b border-indigo-700 sticky top-0 shrink-0 text-white">
                   <div>
                     <DialogTitle className="text-base font-bold flex items-center gap-2">
@@ -11910,9 +13908,10 @@ function AdminPageContent() {
                     </Button>
                     <Input
                       ref={expandedNoteInputRef}
-                      placeholder="Type a note & press Enter..."
+                      placeholder="Type a note or paste image (Ctrl+V) & press Enter..."
                       value={adminNoteInput}
                       onChange={(e) => setAdminNoteInput(e.target.value)}
+                      onPaste={handlePasteAdminNoteImage}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
@@ -11937,8 +13936,8 @@ function AdminPageContent() {
                       <span className="ml-1">Send</span>
                     </Button>
                   </div>
-                  {showNoteUploader && (
-                    <div className="border border-slate-200 bg-white p-2 rounded-lg shadow-sm mt-1 max-h-[160px] overflow-y-auto">
+                  {noteLogsModalOpen && (
+                    <div className={showNoteUploader ? "border border-slate-200 bg-white p-2 rounded-lg shadow-sm mt-1 max-h-[160px] overflow-y-auto" : "hidden"}>
                       <MultiImageUploader
                         ref={noteUploaderRef}
                         entityType="job"
@@ -12001,45 +14000,111 @@ function AdminPageContent() {
               jobs={jobs} 
               onEditJob={stableHandleEditFullJob} 
               onCreateJob={stableHandleCreateNewJob} 
-              onSplitDelivery={handleOpenSplitDelivery}
+              onTopUp={stableHandleTopUp}
+              onSplitDelivery={stableHandleOpenSplitDelivery}
               savingJobIds={savingJobIds} 
             />
           )}
-          {activeTab === "dispatch" && hasAccess("dispatch") && <AdminDispatch onEditJob={stableHandleEditFullJob} />}
+          {activeTab === "dispatch" && hasAccess("dispatch") && <AdminDispatch onEditJob={user?.role === "rider" ? undefined : stableHandleEditFullJob} />}
           {activeTab === "riders" && hasAccess("riders") && <AdminRiders />}
           {activeTab === "map" && hasAccess("map") && <AdminLiveMap />}
           {activeTab === "pos" && hasAccess("pos") && <AdminPOS />}
           {activeTab === "services" && hasAccess("services") && <AdminServiceMenu />}
+          {activeTab === "price-lists" && (hasAccess("settings") || hasAccess("services")) && <AdminPriceLists />}
           {activeTab === "customers" && hasAccess("customers") && (
             <AdminCRM 
-              onTopUp={(customer) => {
-                setTopUpCustomer(customer || null);
-                setShowTopUpDialog(true);
-              }} 
+              onTopUp={stableHandleTopUp} 
               onViewJob={stableHandleEditFullJob}
             />
           )}
-          {activeTab === "calculator" && (
+          {activeTab === "calculator" && hasAccess("calculator") && (
             <AdminFeeCalculator 
-              onNavigateToPois={() => handleTabChange("pois")} 
+              onNavigateToPois={stableHandleNavigateToPois} 
+              onCreateOrder={stableHandleCreateOrderFromCalculator}
             />
           )}
-          {activeTab === "pois" && (
+          {activeTab === "pois" && hasAccess("pois") && (
             <AdminPoiManager 
-              onBack={() => handleTabChange("calculator")} 
+              onBack={stableHandleNavigateToCalculator} 
               initialSubTab={((typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("subtab") : "duplicates") as any) || "duplicates"}
             />
           )}
-          {activeTab === "settings" && hasAccess("settings") && <AdminSettings />}
+          {activeTab === "settings" && hasAccess("settings") && <AdminSettings onOpenPriceLists={() => handleTabChange("price-lists")} />}
+          {activeTab === "remote-desk" && hasAccess("remote-desk") && <AdminRemoteDesk />}
           {activeTab === "users" && hasAccess("users") && <AdminUsers />}
           {activeTab === "activity-logs" && hasAccess("activity-logs") && <AdminLogs />}
-          {activeTab === "reports" && hasAccess("reports") && <AdminReports />}
+          {activeTab === "reports" && hasAccess("reports") && <AdminReports onViewJob={stableHandleEditFullJob} currentUser={user} />}
           {activeTab === "petty-cash" && hasAccess("petty-cash") && <AdminPettyCash currentUser={user} />}
+          {activeTab === "reconciliation" && hasAccess("reconciliation") && (
+            <AdminReconciliation
+              shops={shopLocations}
+              onOpenJobById={(jobId) => {
+                const found = jobs.find((j) => j.id === jobId);
+                if (found) {
+                  stableHandleEditFullJob(found);
+                } else {
+                  handleTabChange("jobs");
+                  toast.info(`Switched to All Jobs — search #${jobId} to inspect.`);
+                }
+              }}
+            />
+          )}
           {activeTab === "building-report" && hasAccess("building-report") && <AdminBuildingReport onViewJob={stableHandleEditFullJob} />}
+          {activeTab === "hotels" && (canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && <AdminHotels />}
           {activeTab === "marketing" && hasAccess("marketing") && <AdminMarketing onViewJob={stableHandleEditFullJob} />}
           {activeTab === "top-spenders" && hasAccess("top-spenders") && <AdminTopSpenders onViewJob={stableHandleEditFullJob} />}
 
           {activeTab === "tasks" && hasAccess("tasks") && <AdminTasks />}
+          {activeTab === "ai-brain" && canAccessAiBrain && <AdminAiBrain />}
+
+          {activeTab === "item-check" && user?.role !== "rider" && (
+            systemSettings.enableItemCountQc !== "false" ? (
+              <AdminLaundryChecklistBoard
+                jobs={jobs}
+                shops={shopLocations}
+                actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
+                defaultBranchId={user?.branchId}
+                onOpenOrderDialog={stableHandleEditFullJob}
+              />
+            ) : (
+              <div className="p-8 max-w-xl mx-auto mt-10 bg-white rounded-3xl border border-slate-200 text-center space-y-3 shadow-xs">
+                <ClipboardCheck size={40} className="mx-auto text-slate-300" />
+                <h3 className="text-base font-black text-slate-900">
+                  Item Count &amp; Department QC is Deactivated
+                </h3>
+                <p className="text-xs text-slate-500">
+                  You can activate the Item Count &amp; Department QC workflow at any time in <strong>Settings → System</strong>.
+                </p>
+                <Button
+                  type="button"
+                  onClick={() => handleTabChange("settings")}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl"
+                >
+                  Open Settings to Activate
+                </Button>
+              </div>
+            )
+          )}
+
+          {activeTab === "supplies" && hasAccess("supplies") && (
+            <AdminSuppliesOrders currentUser={user} shops={shopLocations} jobs={jobs} />
+          )}
+
+          {(hasOpenedInbox || activeTab === "inbox") && hasAccess("inbox") && (
+            <div className={activeTab === "inbox" ? "flex-1 flex flex-col min-h-0 h-full" : "hidden"}>
+              <AdminSocialInbox
+                isHidden={activeTab !== "inbox"}
+                currentUser={user}
+                customers={customers}
+                jobs={jobs}
+                shops={shopLocations}
+                onEditJob={stableHandleEditFullJob}
+                onCreateJobForCustomer={stableHandleCreateNewJob}
+                onCreateOrderFromCalculator={stableHandleCreateOrderFromCalculator}
+                onNavigateToPois={stableHandleNavigateToPois}
+              />
+            </div>
+          )}
 
           {/* Fallback for no access to current tab */}
           {!hasAccess(activeTab) && (
@@ -12051,109 +14116,380 @@ function AdminPageContent() {
           )}
         </main>
         
-        <AdminCustomerDialog
-          open={customerDialogOpen}
-          onOpenChange={setCustomerDialogOpen}
-          customer={selectedProfileCustomer}
-          onTopUpCustomer={(c) => {
-            setTopUpCustomer(c);
-            setShowTopUpDialog(true);
-          }}
+        {customerDialogOpen && (
+          <AdminCustomerDialog
+            open={customerDialogOpen}
+            onOpenChange={setCustomerDialogOpen}
+            customer={selectedProfileCustomer}
+            initialAddress={dialogOpen && !selectedProfileCustomer ? stripRoomSuffix(pickupLoc || deliveryLoc || "") : undefined}
+            initialCoords={dialogOpen && !selectedProfileCustomer ? (pickupCoords || deliveryCoords) : undefined}
+            initialRoomNo={dialogOpen && !selectedProfileCustomer ? (pickupRoom || deliveryRoom) : undefined}
+            initialBranchId={shopLocations[selectedStoreIndex]?.id || ""}
+            initialIsVip={dialogOpen && !selectedProfileCustomer ? Boolean(selectedVIPLabel) : undefined}
+            onTopUpCustomer={(c) => {
+              setTopUpCustomer(c);
+              setShowTopUpDialog(true);
+            }}
+            onSaved={(c) => {
+              setServiceWeight(2);
+              setOtherClothingName("");
+              setOtherClothingPrice(0);
+              setClothingItems({
+                polo: { selected: false, quantity: 1 },
+                tshirt: { selected: false, quantity: 1 },
+                pants: { selected: false, quantity: 1 },
+                dress: { selected: false, quantity: 1 },
+                bedsheet: { selected: false, quantity: 1 },
+                other: { selected: false, quantity: 1 },
+              });
+              const resolvedSavedPhones = resolveCustomerPhones({ customer: c });
+              setCustomerName(c.name);
+              setCustomerPhone(resolvedSavedPhones.primaryPhone || c.phone);
+              setSelectedProfileCustomer(c);
+              setAppliedPromo(null);
+              setPromoCodeInput("");
+              setPromoError(null);
+              
+              const cleanCustAddr = c.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-" ? stripRoomSuffix(c.defaultAddress) : "";
+              const validCustCoords = isRealCustomerCoords(c.defaultCoords, c.defaultAddress) ? c.defaultCoords : null;
+              const custRoomVal = (c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim();
+              const existingDialogAddr = stripRoomSuffix(pickupLoc || deliveryLoc || "").trim().toLowerCase();
+              const cleanIncomingAddr = cleanCustAddr.trim().toLowerCase();
+              const existingDialogCoords = pickupCoords || deliveryCoords;
+              const isSameCoords = Boolean(
+                existingDialogCoords &&
+                validCustCoords &&
+                Math.abs(existingDialogCoords.lat - validCustCoords.lat) < 0.0008 &&
+                Math.abs(existingDialogCoords.lng - validCustCoords.lng) < 0.0008
+              );
+              const isSameAddrText = Boolean(
+                existingDialogAddr &&
+                cleanIncomingAddr &&
+                (existingDialogAddr === cleanIncomingAddr ||
+                  existingDialogAddr.includes(cleanIncomingAddr) ||
+                  cleanIncomingAddr.includes(existingDialogAddr))
+              );
+              const isVipTierChanged = Boolean(c.isVIP) !== Boolean(selectedVIPLabel);
+              const shouldKeepLockedRoute = Boolean(
+                editingFeeLock !== null &&
+                !isVipTierChanged &&
+                (!cleanIncomingAddr || !existingDialogAddr || isSameAddrText || isSameCoords)
+              );
 
-          onSaved={(c) => {
-            setServiceWeight(2);
-            setOtherClothingName("");
-    setOtherClothingPrice(0);
-            setClothingItems({
-              polo: { selected: false, quantity: 1 },
-              tshirt: { selected: false, quantity: 1 },
-              pants: { selected: false, quantity: 1 },
-              dress: { selected: false, quantity: 1 },
-              bedsheet: { selected: false, quantity: 1 },
-              other: { selected: false, quantity: 1 },
-            });
-            setCustomerName(c.name);
-            setCustomerPhone(c.phone);
-            setSelectedProfileCustomer(c);
-            setAppliedPromo(null);
-            setPromoCodeInput("");
-            setPromoError(null);
-            
-            // Always sync address from CRM when customer is selected
-            const cleanCustAddr = c.defaultAddress && c.defaultAddress.trim() !== "--" && c.defaultAddress.trim() !== "-" ? stripRoomSuffix(c.defaultAddress) : "";
-            const validCustCoords = isRealCustomerCoords(c.defaultCoords, c.defaultAddress) ? c.defaultCoords : null;
-            setPickupLoc(cleanCustAddr);
-            setPickupRoom((c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim());
-            setPickupCoords(validCustCoords);
-            
-            setDeliveryLoc(cleanCustAddr);
-            setDeliveryRoom((c.roomNo || (c.secondaryAddress ? c.secondaryAddress.replace(/^Room\s*/i, '') : '') || '').trim());
-            setDeliveryCoords(validCustCoords);
-            
-            setIsDeliveryDirty(false);
-            setIsFreeDelivery(false);
-            updateClosestStoreAsync(c.defaultCoords, c.defaultAddress);
-            setEditingFeeLock(null);
-            
-            if (c.isVIP) {
-              setSelectedVIPLabel("VIP");
-            } else {
-              setSelectedVIPLabel("");
-            }
-            if (c.isMember) {
-              setSelectedMemberLabel("Member");
-              setSelectedMemberId(c.memberId || "");
-              setPaymentChannel("Deduct Member");
-            } else {
-              setSelectedMemberLabel("");
-              setSelectedMemberId(c.memberId || "");
-              setPaymentChannel(prev => prev === "Deduct Member" ? "" : prev);
-            }
-            const resolvedSavedPl = (!c.isMember && !c.isVIP && !c.isCorporate && c.priceListId === "PL-MP56NWKW") ? "regular" : (c.priceListId || null);
-            setCustomerPriceListId(resolvedSavedPl);
-            handleServiceOrSpeedChange(serviceType, serviceSpeed, serviceWeight, resolvedSavedPl);
-            
-            setCustomerSearchQuery("");
-            setShowCustomerDropdown(false);
-            
-            if (c.remark && c.remark.trim() !== "") {
-              handleAddAdminLog(`CRM Remark: ${c.remark}`, true);
-            }
-          }}
-        />
+              if (shouldKeepLockedRoute) {
+                if (!existingDialogAddr && cleanCustAddr) {
+                  setPickupLoc(cleanCustAddr);
+                  setPickupCoords(validCustCoords);
+                  setDeliveryLoc(cleanCustAddr);
+                  setDeliveryCoords(validCustCoords);
+                  updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
+                } else if (!validCustCoords && c.branchId) {
+                  updateClosestStoreAsync(null, undefined, c.branchId);
+                }
+                setPickupRoom(custRoomVal);
+                setDeliveryRoom(custRoomVal);
+                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+              } else {
+                setPickupLoc(cleanCustAddr);
+                setPickupRoom(custRoomVal);
+                setPickupCoords(validCustCoords);
+                
+                setDeliveryLoc(cleanCustAddr);
+                setDeliveryRoom(custRoomVal);
+                setDeliveryCoords(validCustCoords);
+                
+                setIsDeliveryDirty(false);
+                setIsFreeDelivery(Boolean(c.isCorporate && c.isFreeDelivery));
+                updateClosestStoreAsync(c.defaultCoords, c.defaultAddress, c.branchId);
+                setEditingFeeLock(null);
+              }
+              
+              if (c.isVIP) {
+                setSelectedVIPLabel("VIP");
+              } else {
+                setSelectedVIPLabel("");
+              }
+              if (c.isMember) {
+                setSelectedMemberLabel("Member");
+                setSelectedMemberId(c.memberId || "");
+                setPaymentChannel("Deduct Member");
+              } else {
+                setSelectedMemberLabel("");
+                setSelectedMemberId(c.memberId || "");
+                setPaymentChannel(prev => prev === "Deduct Member" ? "" : prev);
+              }
+              const resolvedSavedPl = (!c.isMember && !c.isVIP && !c.isCorporate && c.priceListId === "PL-MP56NWKW") ? "regular" : (c.priceListId || null);
+              setCustomerPriceListId(resolvedSavedPl);
+              handleServiceOrSpeedChange(serviceType, serviceSpeed, serviceWeight, resolvedSavedPl);
+              
+              setCustomerSearchQuery("");
+              setShowCustomerDropdown(false);
+              
+              if (c.remark && c.remark.trim() !== "") {
+                handleAddAdminLog(`CRM Remark: ${c.remark}`, true);
+              }
+            }}
+          />
+        )}
       </motion.div>
     </AnimatePresence>
     
-      <AdminCustomerProfileModal
-        open={profileOpen}
-        onOpenChange={setProfileOpen}
-        customer={selectedProfileCustomer}
-        onEditCustomer={() => {
-          setProfileOpen(false);
-          setCustomerDialogOpen(true);
-        }}
-        onViewJob={stableHandleEditFullJob}
-      />
+      {profileOpen && (
+        <AdminCustomerProfileModal
+          open={profileOpen}
+          onOpenChange={setProfileOpen}
+          customer={selectedProfileCustomer}
+          onEditCustomer={() => {
+            setProfileOpen(false);
+            setCustomerDialogOpen(true);
+          }}
+          onViewJob={stableHandleEditFullJob}
+        />
+      )}
 
-      <AdminCustomerVouchersDialog
-        open={customerVouchersModalOpen}
-        onOpenChange={setCustomerVouchersModalOpen}
-        customer={selectedProfileCustomer}
-        coupons={dialogAvailableCoupons}
-        appliedPromoCode={appliedPromo?.code || null}
-        cartItems={dialogCart}
-        currentLanguage={currentLanguage}
-        onApplyCoupon={(code) => handleApplyPromo(code)}
-        onRemoveCoupon={() => {
-          setAppliedPromo(null);
-          setPromoCodeInput("");
-          setPromoError(null);
-          setUserDismissedPromo(true);
-        }}
-        isLoading={promoLoading}
-      />
+      {customerVouchersModalOpen && (
+        <AdminCustomerVouchersDialog
+          open={customerVouchersModalOpen}
+          onOpenChange={setCustomerVouchersModalOpen}
+          customer={selectedProfileCustomer}
+          coupons={dialogAvailableCoupons}
+          appliedPromoCode={appliedPromo?.code || null}
+          cartItems={dialogCart}
+          currentLanguage={currentLanguage}
+          onApplyCoupon={(code) => handleApplyPromo(code)}
+          onRemoveCoupon={() => {
+            setAppliedPromo(null);
+            setPromoCodeInput("");
+            setPromoError(null);
+            setUserDismissedPromo(true);
+          }}
+          isLoading={promoLoading}
+        />
+      )}
 
-      {receiptPaperSize === "A5" ? (
+      {/* Proforma INV Confirmation & Edit Guard Modal */}
+      <Dialog
+        open={Boolean(proformaConfirmModal?.open)}
+        onOpenChange={(open) => {
+          if (!open) setProformaConfirmModal(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-[440px] bg-white border-slate-200 text-slate-900 rounded-2xl p-6 shadow-2xl">
+          <DialogHeader className="space-y-2">
+            <div className="flex items-center gap-3">
+              <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                proformaConfirmModal?.source === "save_changes"
+                  ? "bg-amber-50 text-amber-600 border border-amber-200"
+                  : "bg-sky-50 text-sky-600 border border-sky-200"
+              }`}>
+                <FileText size={20} />
+              </div>
+              <div>
+                <DialogTitle className="text-base font-bold text-slate-900">
+                  {proformaConfirmModal?.source === "save_changes"
+                    ? (currentLanguage === "en" ? "Items Modified — Issue New Proforma Version?" : "มีการแก้ไขรายการสินค้า — ยืนยันออกใบ Proforma INV เวอร์ชันใหม่?")
+                    : proformaConfirmModal?.isNewRevision
+                      ? (currentLanguage === "en" ? "Confirm New Proforma INV Version?" : "ยืนยันการออกใบ Proforma INV เวอร์ชันใหม่?")
+                      : (currentLanguage === "en" ? "Ready to Issue Proforma INV?" : "พร้อมสำหรับการออกใบ Proforma INV แล้วใช่ไหม?")}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-slate-500 mt-0.5">
+                  {proformaConfirmModal?.source === "save_changes"
+                    ? (currentLanguage === "en"
+                        ? "You modified items or pricing on an order that already has a Proforma INV. Confirming will save changes and generate a new Proforma INV version for review."
+                        : "คุณมีการแก้ไขรายการสินค้าหรือยอดเงินหลังจากที่มีใบ Proforma INV ในระบบแล้ว เมื่อกดยืนยัน ระบบจะบันทึกข้อมูลและสร้างใบ Proforma INV เวอร์ชันใหม่ให้ตรวจสอบทันที")
+                    : proformaConfirmModal?.isNewRevision
+                      ? (currentLanguage === "en"
+                          ? "Items or pricing have changed since the last Proforma INV. This will generate a new revision."
+                          : "มีการเปลี่ยนแปลงรายการสินค้าหรือยอดเงิน ระบบจะออกใบ Proforma INV เวอร์ชันใหม่")
+                      : (currentLanguage === "en"
+                          ? "Please verify all items and amounts before generating the Proforma INV."
+                          : "กรุณาตรวจสอบรายการสินค้าและยอดเงินให้ครบถ้วนก่อนกดยืนยันออกใบรับเงินชั่วคราว (Proforma INV)")}
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {proformaConfirmModal && (
+            <div className="my-3 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">{currentLanguage === "en" ? "Proforma No." : "เลขที่ใบ Proforma INV"}</span>
+                <span className="font-mono font-bold text-sky-600">
+                  {proformaConfirmModal.proformaNumber}
+                  {proformaConfirmModal.targetRevision > 0 ? `-R${proformaConfirmModal.targetRevision}` : ""}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">{currentLanguage === "en" ? "Laundry Items" : "จำนวนรายการสินค้า"}</span>
+                <span className="font-semibold text-slate-800">
+                  {proformaConfirmModal.itemCount} {currentLanguage === "en" ? "items" : "รายการ"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between pt-1.5 border-t border-slate-200">
+                <span className="text-slate-700 font-semibold">{currentLanguage === "en" ? "Total Amount" : "ยอดรวมสุทธิ"}</span>
+                <span className="text-sm font-black text-emerald-600">
+                  ฿{proformaConfirmModal.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="bg-transparent border-t-0 p-0 m-0 flex gap-2 sm:justify-end pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setProformaConfirmModal(null)}
+              className="flex-1 sm:flex-none rounded-xl border-slate-200 bg-white text-slate-700 hover:bg-slate-100 text-xs font-semibold h-9 cursor-pointer"
+            >
+              {currentLanguage === "en" ? "Cancel / Review Again" : "ยกเลิก / กลับไปตรวจสอบ"}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => {
+                const modalState = proformaConfirmModal;
+                setProformaConfirmModal(null);
+                if (!modalState) return;
+
+                if (modalState.source === "save_changes") {
+                  handleCreate(false, { confirmProformaOnSave: true });
+                  return;
+                }
+
+                // Confirmed from Proforma Receipt button:
+                const cartHash = computeCartHash({
+                  items: dialogCart,
+                  serviceSpeed,
+                  fee,
+                  discountPercent: showDialogDiscount ? dialogDiscountPercent : 0,
+                  promoCode: appliedPromo?.code || promoCodeInput.trim() || null,
+                  promoDiscount: appliedPromo ? promoDiscountAmount : 0,
+                  vatType: dialogVatType,
+                  vatRate: dialogVatRate,
+                });
+
+                const cleanOriginalId = editingJobId ? formatJobDisplayId(editingJobId).replace(/^RF-/i, "") : "";
+                let targetProformaNum = proformaReceiptNumber ? cleanProformaNumber(proformaReceiptNumber) : null;
+                if (editingJobId && editingJobId.startsWith("RF-")) {
+                  targetProformaNum = targetProformaNum || (cleanOriginalId ? `PR-${cleanOriginalId}` : generateProformaBaseNumber(editingJobId));
+                }
+                let targetRevision = proformaRevision;
+                const currentEditingJob = editingJobId ? jobs.find(j => j.id === editingJobId) : null;
+                let shouldPersistProformaAndCart = false;
+
+                if (!targetProformaNum || targetProformaNum === "DRAFT" || targetRevision === null) {
+                  if (editingJobId) {
+                    targetProformaNum = generateProformaBaseNumber(editingJobId);
+                    targetRevision = editingJobId.startsWith("RF-") ? 1 : 0;
+                    setProformaReceiptNumber(targetProformaNum);
+                    setProformaRevision(targetRevision);
+                    setLastProformaCartHash(cartHash);
+                    shouldPersistProformaAndCart = true;
+                  } else {
+                    targetProformaNum = "DRAFT";
+                    targetRevision = 0;
+                    setProformaReceiptNumber("DRAFT");
+                    setProformaRevision(0);
+                    setLastProformaCartHash(cartHash);
+                  }
+                } else {
+                  const rawHash = (currentEditingJob as any)?.proformaCartHash;
+                  const validHash = rawHash && rawHash.includes('"speed":') ? rawHash : null;
+                  const baseHash = validHash || lastProformaCartHash;
+                  const isCartChanged = Boolean(baseHash ? (cartHash !== baseHash) : (Math.abs((currentEditingJob?.totalAmount || 0) - dialogTotal) > 0.01));
+                  if (isCartChanged) {
+                    targetRevision = (proformaRevision !== null ? proformaRevision : (editingJobId?.startsWith("RF-") ? 1 : 0)) + 1;
+                    setProformaRevision(targetRevision);
+                    setLastProformaCartHash(cartHash);
+                    shouldPersistProformaAndCart = true;
+                  } else if (editingJobId?.startsWith("RF-") && (targetRevision === null || targetRevision === 0)) {
+                    targetRevision = 1;
+                    setProformaRevision(1);
+                    shouldPersistProformaAndCart = true;
+                  } else if (
+                    editingJobId &&
+                    !isPaidJob &&
+                    !isCancelledJob &&
+                    dialogCart.length > 0 &&
+                    (!currentEditingJob?.items ||
+                      currentEditingJob.items.length === 0 ||
+                      computeCartHash({ items: currentEditingJob.items as any }) !== computeCartHash({ items: dialogCart }))
+                  ) {
+                    shouldPersistProformaAndCart = true;
+                  }
+                }
+
+                if (editingJobId && shouldPersistProformaAndCart) {
+                  const proformaSavePayload: Record<string, any> = {
+                    proformaNumber: targetProformaNum,
+                    proformaRevision: targetRevision ?? 0,
+                    proformaCartHash: cartHash,
+                  };
+                  if (!isPaidJob && !isCancelledJob && dialogCart.length > 0) {
+                    const itemsPayload = dialogCart.map((item) => ({
+                      name: item.name,
+                      nameEn: item.nameEn || item.name,
+                      quantity: item.quantity,
+                      price: item.price,
+                      basePrice: item.basePrice,
+                      serviceId: item.id,
+                      category: item.category,
+                      unit: item.unit || "pcs",
+                    }));
+                    const uniqueCategories = Array.from(
+                      new Set(dialogCart.map((item) => item.category).filter(Boolean))
+                    );
+                    const subtotalVal = dialogCart.reduce(
+                      (sum, item) => sum + safeCeil((item.price || 0) * (item.quantity || 0)),
+                      0
+                    );
+                    const expressRateVal = resolveDialogExpressRate(serviceSpeed, dialogCart, currentEditingJob);
+                    const surchargeVal = expressRateVal > 0 ? safeCeil(subtotalVal * expressRateVal) : 0;
+                    const manualDiscountVal = showDialogDiscount
+                      ? (subtotalVal + surchargeVal) * (dialogDiscountPercent / 100)
+                      : 0;
+                    const totalDiscountVal = manualDiscountVal + (appliedPromo ? promoDiscountAmount : 0);
+
+                    proformaSavePayload.items = itemsPayload;
+                    proformaSavePayload.totalAmount = dialogTotal;
+                    proformaSavePayload.fee = fee;
+                    proformaSavePayload.discount = totalDiscountVal;
+                    proformaSavePayload.discountPercent = showDialogDiscount ? dialogDiscountPercent : 0;
+                    proformaSavePayload.serviceType = dialogCart[0]?.id || currentEditingJob?.serviceType || "wash_fold";
+                    if (uniqueCategories.length > 0) {
+                      proformaSavePayload.laundryTypes = uniqueCategories;
+                    }
+                  }
+
+                  if (originalJobRef.current && originalJobRef.current.id === editingJobId) {
+                    Object.assign(originalJobRef.current, proformaSavePayload);
+                  }
+
+                  jobStore.updateJobDetails(editingJobId, proformaSavePayload as any).then((confirmed) => {
+                    if (confirmed?.updatedAt && originalJobRef.current && originalJobRef.current.id === editingJobId) {
+                      (originalJobRef.current as any).updatedAt = confirmed.updatedAt;
+                    }
+                  });
+                }
+
+                setProformaPressedSinceLastEdit(true);
+                setDraftCreatedAt(new Date());
+                setIsDraftPreview(true);
+                setShowReceipt(true);
+              }}
+              className={`flex-1 sm:flex-none rounded-xl text-xs font-bold h-9 cursor-pointer shadow-sm ${
+                proformaConfirmModal?.source === "save_changes"
+                  ? "bg-amber-500 hover:bg-amber-600 text-white"
+                  : "bg-sky-600 hover:bg-sky-700 text-white"
+              }`}
+            >
+              {proformaConfirmModal?.source === "save_changes"
+                ? (currentLanguage === "en" ? "Confirm & Inspect New INV" : "ยืนยันและออกใบ INV เวอร์ชันใหม่")
+                : (currentLanguage === "en" ? "Confirm Issue Proforma INV" : "ยืนยันออกใบ Proforma INV")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {showReceipt && receiptPaperSize === "A5" ? (
         dialogReceiptData && (
           <A5ReceiptDialog
             open={showReceipt}
@@ -12162,11 +14498,10 @@ function AdminPageContent() {
             activeShop={activeShop}
             currentLanguage={currentLanguage}
             onCloseComplete={() => {
-              const wasDraft = isDraftPreview;
               lastPaidProformaInfoRef.current = null;
               setIsDraftPreview(false);
               setIsPaymentEvent(false);
-              if (!wasDraft && !dialogOpen) {
+              if (!dialogOpen) {
                 resetDialogStates();
               }
             }}
@@ -12178,17 +14513,30 @@ function AdminPageContent() {
               if ((newUrl.includes("proforma-") || newUrl.includes("receipt-")) && !newUrl.includes(currentEditId) && !newUrl.includes(cleanEditId)) {
                 return;
               }
+              const pfMatch = newUrl.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
+              const rcMatch = !pfMatch ? newUrl.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
               setBillImageUrls(prev => {
-                if (!prev.includes(newUrl)) {
-                  return [...prev, newUrl];
+                const filtered = prev.filter(u => {
+                  if (pfMatch && u.includes("proforma-")) {
+                    return false;
+                  } else if (rcMatch) {
+                    const m = u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i);
+                    if (m && m[1].toLowerCase() === rcMatch[1].toLowerCase()) return false;
+                  }
+                  return u !== newUrl;
+                });
+                const next = [newUrl, ...filtered];
+                setOrigBillImageUrls(next);
+                if (originalJobRef.current && editingJobIdRef.current === currentEditId) {
+                  (originalJobRef.current as any).billImageUrl = JSON.stringify(next);
                 }
-                return prev;
+                return next;
               });
             }}
           />
         )
       ) : (
-        dialogReceiptData && (
+        showReceipt && dialogReceiptData && (
           <ThermalReceiptDialog
             open={showReceipt}
             onOpenChange={setShowReceipt}
@@ -12197,11 +14545,10 @@ function AdminPageContent() {
             receiptPaperSize={receiptPaperSize}
             currentLanguage={currentLanguage}
             onCloseComplete={() => {
-              const wasDraft = isDraftPreview;
               lastPaidProformaInfoRef.current = null;
               setIsDraftPreview(false);
               setIsPaymentEvent(false);
-              if (!wasDraft && !dialogOpen) {
+              if (!dialogOpen) {
                 resetDialogStates();
               }
             }}
@@ -12213,141 +14560,399 @@ function AdminPageContent() {
               if ((newUrl.includes("proforma-") || newUrl.includes("receipt-")) && !newUrl.includes(currentEditId) && !newUrl.includes(cleanEditId)) {
                 return;
               }
+              const pfMatch = newUrl.match(/proforma-(?:PR-)?([a-zA-Z0-9_-]+?-rev\d+\.png)/i);
+              const rcMatch = !pfMatch ? newUrl.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i) : null;
               setBillImageUrls(prev => {
-                if (!prev.includes(newUrl)) {
-                  return [...prev, newUrl];
+                const filtered = prev.filter(u => {
+                  if (pfMatch && u.includes("proforma-")) {
+                    return false;
+                  } else if (rcMatch) {
+                    const m = u.match(/(receipt-[a-zA-Z0-9_-]+\.png)/i);
+                    if (m && m[1].toLowerCase() === rcMatch[1].toLowerCase()) return false;
+                  }
+                  return u !== newUrl;
+                });
+                const next = [newUrl, ...filtered];
+                setOrigBillImageUrls(next);
+                if (originalJobRef.current && editingJobIdRef.current === currentEditId) {
+                  (originalJobRef.current as any).billImageUrl = JSON.stringify(next);
                 }
-                return prev;
+                return next;
               });
             }}
           />
         )
       )}
       {/* Top Up Dialog — standalone member wallet top-up */}
-      <TopUpDialog
-        open={showTopUpDialog}
-        preselectedCustomer={topUpCustomer}
-        onClose={() => {
-          setShowTopUpDialog(false);
-          setTopUpCustomer(null);
-        }}
-        onSuccess={(receiptNo) => {
-          console.log("[TopUp] Created receipt:", receiptNo);
-        }}
-      />
+      {showTopUpDialog && (
+        <TopUpDialog
+          open={showTopUpDialog}
+          preselectedCustomer={topUpCustomer}
+          onClose={() => {
+            setShowTopUpDialog(false);
+            setTopUpCustomer(null);
+            window.dispatchEvent(new CustomEvent("tls-topup-updated"));
+          }}
+          onSuccess={(receiptNo) => {
+            console.log("[TopUp] Created receipt:", receiptNo);
+            window.dispatchEvent(new CustomEvent("tls-topup-updated"));
+          }}
+        />
+      )}
 
       {/* Refund & Correct Dialog */}
-      <RefundCorrectDialog
-        open={!!refundJob}
-        job={refundJob}
-        onClose={() => setRefundJob(null)}
-        onSuccess={async (result) => {
-          console.log("[Refund] Processed refund:", result);
-          setRefundJob(null);
-          setDialogOpen(false);
-          resetDialogForm();
-          await refreshDb();
+      {refundJob && (
+        <RefundCorrectDialog
+          open={!!refundJob}
+          job={refundJob}
+          onClose={() => setRefundJob(null)}
+          onSuccess={async (result) => {
+            const origRefundJobId = refundJob.id;
+            setRefundJob(null);
+            setDialogOpen(false);
+            resetDialogForm();
+            api.fetchAndApplyJob(origRefundJobId).catch(() => {});
 
-          if (result?.duplicatedJobId) {
-            setTimeout(async () => {
-              try {
-                const allJobs = [...jobs, ...jobStore.getSnapshot()];
-                let dupJob = allJobs.find(j => j.id === result.duplicatedJobId);
-                if (!dupJob) {
-                  const fetchedJobs = await api.getJobs();
-                  dupJob = fetchedJobs.find((j: Job) => j.id === result.duplicatedJobId);
+            if (result?.duplicatedJobId) {
+              setTimeout(async () => {
+                try {
+                  let dupJob = await api.fetchAndApplyJob(result.duplicatedJobId);
+                  if (!dupJob) {
+                    const allJobs = [...jobs, ...jobStore.getSnapshot()];
+                    dupJob = allJobs.find(j => j.id === result.duplicatedJobId) || null;
+                  }
+                  if (dupJob) {
+                    handleEditFullJob(dupJob);
+                    toast.info(`📝 เปิด Job สำเนา #${dupJob.id} เรียบร้อย — ปลด lock รายการและราคาแล้ว สามารถแก้ไขและชำระเงินใหม่ได้ทันที`);
+                  }
+                } catch (err) {
+                  console.error("Auto-open duplicate job error:", err);
                 }
-                if (dupJob) {
-                  handleEditFullJob(dupJob);
-                  toast.info(`📝 เปิด Job สำเนา #${dupJob.id} เรียบร้อย — ปลด lock รายการและราคาแล้ว สามารถแก้ไขและชำระเงินใหม่ได้ทันที`);
-                }
-              } catch (err) {
-                console.error("Auto-open duplicate job error:", err);
-              }
-            }, 400);
-          }
-        }}
-      />
+              }, 250);
+            }
+          }}
+        />
+      )}
 
       {/* Split Payment Dialog */}
-      <SplitPaymentDialog
-        open={showSplitPaymentDialog}
-        onOpenChange={(isOpen) => {
-          setShowSplitPaymentDialog(isOpen);
-          if (!isOpen && splitPayments.length < 2 && paymentChannel === "Split Payment") {
-            setPaymentChannel("");
-          }
-        }}
-        totalAmount={dialogTotal}
-        customer={selectedProfileCustomer}
-        activePaymentChannels={activePaymentChannels}
-        initialSplits={splitPayments}
-        onConfirm={(splits) => {
-          setSplitPayments(splits);
-          setPaymentChannel("Split Payment");
-        }}
-        currentLanguage={currentLanguage}
-      />
+      {showSplitPaymentDialog && (
+        <SplitPaymentDialog
+          open={showSplitPaymentDialog}
+          onOpenChange={(isOpen) => {
+            setShowSplitPaymentDialog(isOpen);
+            if (!isOpen && splitPayments.length < 2 && paymentChannel === "Split Payment") {
+              setPaymentChannel("");
+            }
+          }}
+          totalAmount={dialogTotal}
+          customer={selectedProfileCustomer}
+          activePaymentChannels={activePaymentChannels}
+          initialSplits={splitPayments}
+          onConfirm={(splits) => {
+            setSplitPayments(splits);
+            setPaymentChannel("Split Payment");
+          }}
+          currentLanguage={currentLanguage}
+        />
+      )}
 
       {/* Wise International Payment Dialog */}
-      <WisePaymentDialog
-        isOpen={!!wisePaymentJob}
-        onClose={() => setWisePaymentJob(null)}
-        job={wisePaymentJob}
-        customAmount={wisePaymentJob?.totalAmount ?? undefined}
-        onPaymentSuccess={async (paidInfo) => {
-          if (wisePaymentJob) {
-            setPaymentMethod("paid");
-            setPaymentChannel("Wise");
-            api.optimisticUpdate(wisePaymentJob.id, {
-              isPaid: true,
-              isShopPaid: true,
-              paymentChannel: paidInfo.channel || "Wise",
-              paymentMethod: "transfer",
-            } as any);
-            jobStore.notify();
-            await refreshDb();
-            const current = jobs.find(j => j.id === wisePaymentJob.id) || activeJob;
-            if (current) {
-              setEditingJobId(current.id);
-              setIsDraftPreview(false);
-              setIsPaymentEvent(true);
-              setShowReceipt(true);
+      {wisePaymentJob && (
+        <WisePaymentDialog
+          isOpen={!!wisePaymentJob}
+          onClose={() => setWisePaymentJob(null)}
+          job={wisePaymentJob}
+          customAmount={wisePaymentJob?.totalAmount ?? undefined}
+          onPaymentSuccess={async (paidInfo) => {
+            if (wisePaymentJob) {
+              setPaymentMethod("paid");
+              setPaymentChannel("Wise");
+              if (paidInfo.job) {
+                const { job: applied } = api.applyServerJob(paidInfo.job);
+                if (originalJobRef.current && originalJobRef.current.id === wisePaymentJob.id) {
+                  originalJobRef.current = JSON.parse(JSON.stringify(applied));
+                }
+              } else {
+                const fetched = await api.fetchAndApplyJob(wisePaymentJob.id);
+                if (fetched && originalJobRef.current && originalJobRef.current.id === wisePaymentJob.id) {
+                  originalJobRef.current = JSON.parse(JSON.stringify(fetched));
+                }
+              }
+              jobStore.notify();
+              const current = jobStore.getSnapshot().find(j => j.id === wisePaymentJob.id) || jobs.find(j => j.id === wisePaymentJob.id) || activeJob;
+              if (current) {
+                setEditingJobId(current.id);
+                setIsDraftPreview(false);
+                setIsPaymentEvent(true);
+                setShowReceipt(true);
+              }
             }
-          }
-          setWisePaymentJob(null);
-        }}
-      />
+            setWisePaymentJob(null);
+          }}
+        />
+      )}
 
       {/* Beam Online Payment Dialog */}
-      <OnlinePaymentDialog
-        isOpen={!!onlinePaymentJob}
-        onClose={() => setOnlinePaymentJob(null)}
-        job={onlinePaymentJob}
-        customAmount={onlinePaymentJob?.totalAmount ?? undefined}
-        onPaymentSuccess={async (paidInfo) => {
-          if (onlinePaymentJob) {
-            api.optimisticUpdate(onlinePaymentJob.id, {
-              isPaid: true,
-              isShopPaid: true,
-              paymentChannel: paidInfo.channel,
-            } as any);
-            jobStore.notify();
-            await refreshDb();
-            const current = jobs.find(j => j.id === onlinePaymentJob.id) || activeJob;
-            if (current) {
-              setEditingJobId(current.id);
-              setIsDraftPreview(false);
-              setIsPaymentEvent(true);
-              setShowReceipt(true);
+      {onlinePaymentJob && (
+        <OnlinePaymentDialog
+          isOpen={!!onlinePaymentJob}
+          onClose={() => setOnlinePaymentJob(null)}
+          job={onlinePaymentJob}
+          customAmount={onlinePaymentJob?.totalAmount ?? undefined}
+          onPaymentSuccess={async (paidInfo) => {
+            if (onlinePaymentJob) {
+              api.optimisticUpdate(onlinePaymentJob.id, {
+                isPaid: true,
+                isShopPaid: true,
+                paymentChannel: paidInfo.channel,
+              } as any);
+              await api.fetchAndApplyJob(onlinePaymentJob.id).catch(() => {});
+              jobStore.notify();
+              const current = jobStore.getSnapshot().find(j => j.id === onlinePaymentJob.id) || jobs.find(j => j.id === onlinePaymentJob.id) || activeJob;
+              if (current) {
+                setEditingJobId(current.id);
+                setIsDraftPreview(false);
+                setIsPaymentEvent(true);
+                setShowReceipt(true);
+              }
             }
-          }
-          setOnlinePaymentJob(null);
-        }}
-      />
+            setOnlinePaymentJob(null);
+          }}
+        />
+      )}
+
+      {/* Fallback Open / Close Cashier Shift Modals when activeTab !== "jobs" (e.g. Kanban / Dashboard) */}
+      <Dialog open={isGlobalOpenShiftOpen} onOpenChange={setIsGlobalOpenShiftOpen}>
+        <DialogContent className="z-[110] max-w-md p-5 bg-white border border-slate-200 shadow-2xl rounded-2xl">
+          <DialogHeader className="mb-2">
+            <DialogTitle className="text-base font-black text-slate-900 flex items-center gap-2">
+              <Banknote className="text-emerald-600" size={18} />
+              <span>เปิดรอบลิ้นชักเงินสด (Open Cashier Shift)</span>
+            </DialogTitle>
+          </DialogHeader>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!user?.id || !globalTargetBranch?.id) return;
+              const cashVal = parseFloat(globalStartingCash === "" ? "0" : globalStartingCash);
+              if (isNaN(cashVal) || cashVal < 0) {
+                toast.error("กรุณาระบุเงินทอนเริ่มต้นให้ถูกต้อง (ต้องไม่น้อยกว่า 0)");
+                return;
+              }
+              setIsGlobalShiftSubmitting(true);
+              try {
+                await shiftStore.openShift(
+                  user.id,
+                  (user as any).name || user.email || "Staff",
+                  globalTargetBranch.id,
+                  cashVal,
+                  globalOpenShiftNotes.trim() || undefined
+                );
+                await shiftStore.getOpenShifts();
+                toast.success(`เปิดรอบลิ้นชักเงินสดสาขา "${globalTargetBranch.name}" สำเร็จแล้ว`);
+                setGlobalStartingCash("");
+                setGlobalOpenShiftNotes("");
+                setIsGlobalOpenShiftOpen(false);
+              } catch (err: any) {
+                toast.error(err?.message || "ไม่สามารถเปิดรอบลิ้นชักเงินสดได้");
+              } finally {
+                setIsGlobalShiftSubmitting(false);
+              }
+            }}
+            className="space-y-4"
+          >
+            {globalTargetBranch && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-50/80 border border-emerald-200/80 text-xs font-bold text-emerald-900 flex items-center justify-between">
+                <span>สาขา: {globalTargetBranch.name}</span>
+                <span>ผู้เปิดกะ: {(user as any)?.name || user?.email}</span>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 block">
+                เงินทอนเริ่มต้นในลิ้นชัก (Starting Float ฿) *
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">฿</span>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  required
+                  placeholder="0.00"
+                  value={globalStartingCash}
+                  onChange={(e) => setGlobalStartingCash(e.target.value)}
+                  className="w-full pl-7 pr-3 h-10 font-black text-base border border-slate-200 rounded-xl outline-none text-slate-900"
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 block">หมายเหตุเปิดกะ (Notes)</label>
+              <input
+                type="text"
+                placeholder="เช่น เงินทอนครบถ้วน..."
+                value={globalOpenShiftNotes}
+                onChange={(e) => setGlobalOpenShiftNotes(e.target.value)}
+                className="w-full px-3 h-9 text-xs border border-slate-200 rounded-xl outline-none text-slate-900"
+              />
+            </div>
+            <DialogFooter className="pt-2 border-t border-slate-100 gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setIsGlobalOpenShiftOpen(false)} className="h-9 rounded-xl text-xs font-bold cursor-pointer">
+                ยกเลิก
+              </Button>
+              <Button type="submit" disabled={isGlobalShiftSubmitting} className="h-9 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl cursor-pointer">
+                ยืนยันเปิดกะลิ้นชัก
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={isGlobalCloseShiftOpen} onOpenChange={setIsGlobalCloseShiftOpen}>
+        <DialogContent className="z-[110] max-w-md p-5 bg-white border border-slate-200 shadow-2xl rounded-2xl">
+          <DialogHeader className="mb-2">
+            <DialogTitle className="text-base font-black text-slate-900 flex items-center gap-2">
+              <Banknote className="text-rose-600" size={18} />
+              <span>สรุปยอดลิ้นชักและปิดกะ (Close Shift Report)</span>
+            </DialogTitle>
+          </DialogHeader>
+          {globalTargetShift ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!globalTargetShift?.id) return;
+                const cashVal = parseFloat(globalActualCash);
+                if (isNaN(cashVal) || cashVal < 0) {
+                  toast.error("กรุณาระบุเงินสดนับจริงในลิ้นชักให้ถูกต้อง (ต้องไม่น้อยกว่า 0)");
+                  return;
+                }
+                setIsGlobalShiftSubmitting(true);
+                try {
+                  await shiftStore.closeShift(globalTargetShift.id, cashVal, globalCloseShiftNotes.trim() || undefined);
+                  await shiftStore.getOpenShifts();
+                  toast.success("ปิดรอบลิ้นชักเงินสดและส่งรายงานกะเรียบร้อยแล้ว");
+                  setGlobalActualCash("");
+                  setGlobalCloseShiftNotes("");
+                  setIsGlobalCloseShiftOpen(false);
+                } catch (err: any) {
+                  toast.error(err?.message || "ไม่สามารถปิดรอบลิ้นชักเงินสดได้");
+                } finally {
+                  setIsGlobalShiftSubmitting(false);
+                }
+              }}
+              className="space-y-4"
+            >
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2 text-xs font-semibold text-slate-700">
+                <div className="flex justify-between items-center text-[10.5px] text-slate-500 font-bold border-b border-slate-200 pb-1.5">
+                  <span>พนักงาน: {globalTargetShift.userName}</span>
+                  <span>เปิดเมื่อ: {format(new Date(globalTargetShift.openedAt), "dd/MM/yyyy HH:mm")}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">1. เงินทอนเริ่มต้น (Starting Float):</span>
+                  <span className="font-bold text-slate-900">฿{globalTargetShift.startingCash.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">2. ยอดรับเงินสดในกะ (Cash Sales):</span>
+                  <span className="font-bold text-emerald-600">+฿{globalShiftStats.cashSales.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between font-black border-t border-dashed border-slate-300 pt-2 text-sm text-slate-900">
+                  <span>เงินสดที่ควรมีในลิ้นชัก (Expected Cash):</span>
+                  <span className="text-emerald-700">฿{globalShiftStats.expectedCash.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-800 block">
+                  เงินสดนับจริงในลิ้นชัก (Actual Cash in Drawer ฿) *
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">฿</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    required
+                    placeholder="0.00"
+                    value={globalActualCash}
+                    onChange={(e) => setGlobalActualCash(e.target.value)}
+                    className="w-full pl-7 pr-3 h-10 font-black text-base border border-slate-200 rounded-xl outline-none text-slate-900"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-800 block">หมายเหตุปิดกะ (Closing Notes)</label>
+                <input
+                  type="text"
+                  placeholder="เช่น ส่งยอดบัญชีเรียบร้อย..."
+                  value={globalCloseShiftNotes}
+                  onChange={(e) => setGlobalCloseShiftNotes(e.target.value)}
+                  className="w-full px-3 h-9 text-xs border border-slate-200 rounded-xl outline-none text-slate-900"
+                />
+              </div>
+              <DialogFooter className="pt-2 border-t border-slate-100 gap-2">
+                <Button type="button" variant="outline" size="sm" onClick={() => setIsGlobalCloseShiftOpen(false)} className="h-9 rounded-xl text-xs font-bold cursor-pointer">
+                  ยกเลิก
+                </Button>
+                <Button type="submit" disabled={isGlobalShiftSubmitting} className="h-9 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl cursor-pointer">
+                  ยืนยันปิดกะลิ้นชัก
+                </Button>
+              </DialogFooter>
+            </form>
+          ) : (
+            <div className="py-6 text-center text-xs text-slate-500">ไม่พบรอบกะที่เปิดอยู่สำหรับสาขานี้</div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Silent Background Auto-Receipt Worker */}
       <AutoReceiptWorker />
+
+      {/* Zoom Preview Modal for Menu Reference Images */}
+      <Dialog open={Boolean(zoomedRefImage)} onOpenChange={(open) => !open && setZoomedRefImage(null)}>
+        <DialogContent className="max-w-2xl p-4 rounded-2xl bg-white">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-bold text-slate-900">
+              {zoomedRefImage?.label || "Reference Image"}
+            </DialogTitle>
+          </DialogHeader>
+          {zoomedRefImage && (
+            <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-50 flex items-center justify-center max-h-[75vh]">
+              <img
+                src={zoomedRefImage.url}
+                alt={zoomedRefImage.label}
+                className="max-w-full max-h-[72vh] object-contain"
+              />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Laundry Item Count & Department Handoff Checklist Modal */}
+      <LaundryChecklistDialog
+        open={showChecklistModal}
+        onOpenChange={setShowChecklistModal}
+        job={editingJobId ? jobs.find((j) => j.id === editingJobId) || null : null}
+        actorName={user?.name || user?.email?.split("@")[0] || "Staff"}
+        onSubStatusChange={(newSubStatus) => setEditingSubStatus(newSubStatus)}
+      />
+
+      {/* Silent Background Auto-Recurring Orders Worker */}
+      <AutoRecurringWorker />
+
+      {/* Always-Available Conversational TLS AI Assistant (All Staff Except Riders) */}
+      <AdminAiCopilot
+        currentUser={user}
+        activeTab={activeTab}
+        onNavigateTab={handleTabChange}
+        onOpenJobById={(jobId) => {
+          const found = jobs.find((j) => j.id === jobId);
+          if (found) {
+            stableHandleEditFullJob(found);
+          } else {
+            handleTabChange("jobs");
+            toast.info(`Switched to All Jobs — search #${jobId} to open.`);
+          }
+        }}
+        onOpenCreateJob={handleCreateNewJob}
+      />
     </>
   );
 }

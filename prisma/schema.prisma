@@ -34,6 +34,7 @@ model Customer {
   taxId            String?
   companyName      String?
   vatType          String?   @default("default")
+  isFreeDelivery   Boolean   @default(false)
   corporateCommissionType      String?   @default("default")
   corporatePickupCommission    Float?    @default(0)
   corporateDeliveryCommission  Float?    @default(0)
@@ -270,6 +271,7 @@ model ShopLocation {
   shifts       CashierShift[]
   jobs         Job[]
   riders       Rider[]
+  hotels       HotelPartner[]
 }
 
 model POI {
@@ -398,6 +400,10 @@ model Task {
   archivedByName  String?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
+
+  @@index([isArchived, updatedAt])
+  @@index([assignedToId, status])
+  @@index([status, dueDate])
 }
 
 model Notification {
@@ -410,6 +416,9 @@ model Notification {
   isRead    Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([userId, isRead, createdAt])
+  @@index([userId, taskId, type])
 }
 
 
@@ -712,4 +721,293 @@ model PettyCashTransaction {
   @@index([category])
   @@index([transactionDate])
 }
+
+model AiBrainMemory {
+  id            String   @id @default(uuid())
+  category      String   // "workflow" | "sop" | "department" | "branch" | "customer_pattern" | "pricing" | "correction"
+  title         String
+  content       String   @db.Text
+  tags          String?  // comma-separated tags
+  source        String   @default("admin_taught") // "admin_taught" | "ai_learned" | "feedback_corrected"
+  confidence    Float    @default(1.0)
+  isActive      Boolean  @default(true)
+  createdById   String?
+  createdByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([category])
+  @@index([isActive])
+  @@index([source])
+}
+
+model AiBrainRun {
+  id               String           @id @default(uuid())
+  windowDays       Int              @default(7)
+  status           String           @default("completed") // "completed" | "failed"
+  modelUsed        String           @default("deterministic-telemetry")
+  executiveSummary String           @db.Text
+  metricsJson      String           @db.Text
+  insightsCount    Int              @default(0)
+  triggeredById    String?
+  triggeredByName  String?
+  createdAt        DateTime         @default(now())
+  insights         AiBrainInsight[]
+
+  @@index([createdAt])
+}
+
+model AiBrainInsight {
+  id             String      @id @default(uuid())
+  runId          String?
+  run            AiBrainRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  category       String      // "bottleneck" | "sla_delay" | "department" | "rider" | "billing" | "complaint_pattern" | "workflow_improvement"
+  severity       String      @default("warning") // "critical" | "warning" | "opportunity" | "info"
+  title          String
+  summary        String      @db.Text
+  rootCause      String?     @db.Text
+  recommendation String      @db.Text
+  impactEstimate String?
+  evidenceJson   String?     @db.Text // JSON: { jobIds?: string[], taskIds?: string[], departments?: string[], metrics?: Record<string, any> }
+  status         String      @default("new") // "new" | "approved" | "implemented" | "dismissed"
+  adminFeedback  String?     @db.Text
+  reviewedById   String?
+  reviewedByName String?
+  reviewedAt     DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  @@index([runId])
+  @@index([status])
+  @@index([severity])
+  @@index([category])
+  @@index([createdAt])
+}
+
+model SocialConversation {
+  id                    String    @id
+  channel               String
+  externalContactId     String
+  contactName           String
+  contactPhone          String?
+  contactAvatar         String?   @db.Text
+  contactHandle         String?
+  customerId            String?
+  customerName          String?
+  customerMemberId      String?
+  customerWalletBalance Float?    @default(0)
+  brand                 String?   @default("that_laundry_shop")
+  branchId              String?
+  branchName            String?
+  status                String    @default("open")
+  unreadCount           Int       @default(0)
+  lastReadAt            DateTime?
+  lastReadById          String?
+  lastReadByName        String?
+  assignedStaffId       String?
+  assignedStaffName     String?
+  tagsJson              String?   @db.Text
+  notes                 String?   @db.Text
+  lastMessageText       String    @default("") @db.Text
+  lastMessageAt         DateTime  @default(now())
+  lastMessageDirection  String    @default("inbound")
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @default(now()) @updatedAt
+
+  @@index([channel, externalContactId])
+  @@index([customerId])
+  @@index([lastMessageAt(sort: Desc)])
+  @@index([updatedAt(sort: Desc)])
+  @@index([channel, unreadCount])
+}
+
+model SocialMessage {
+  id                String   @id
+  conversationId    String
+  channel           String
+  direction         String
+  text              String   @default("") @db.Text
+  attachmentsJson   String?  @db.Text
+  replyToJson       String?  @db.Text
+  senderName        String   @default("")
+  senderId          String?
+  senderRole        String?
+  status            String   @default("delivered")
+  deliveryMethod    String?
+  externalMessageId String?
+  externalError     String?  @db.Text
+  createdAt         DateTime @default(now())
+
+  @@index([conversationId, createdAt(sort: Asc)])
+  @@index([createdAt(sort: Desc)])
+  @@index([externalMessageId])
+}
+
+model SocialMediaJob {
+  id               String   @id
+  messageId        String
+  conversationId   String
+  mediaId          String
+  senderPhone      String?
+  fallbackMimeType String?
+  originalFilename String?
+  attachmentType   String   @default("image")
+  attachmentName   String   @default("WhatsApp Attachment")
+  status           String   @default("pending")
+  attempts         Int      @default(0)
+  nextRetryAt      DateTime @default(now())
+  lastError        String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+
+  @@index([status, nextRetryAt])
+  @@index([messageId])
+}
+
+model StaffTelegramAuth {
+  userId            String   @id
+  telegramChatId    String
+  telegramUsername  String?
+  telegramFirstName String?
+  twoFactorEnabled  Boolean  @default(true)
+  linkedAt          DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+
+  @@index([telegramChatId])
+}
+
+model AuthOtpChallenge {
+  id          String    @id
+  userId      String
+  purpose     String    // "2fa" | "forgot_password" | "link_telegram"
+  codeHash    String
+  linkToken   String?   @unique
+  rememberMe  Boolean   @default(false)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, purpose, createdAt(sort: Desc)])
+  @@index([expiresAt])
+}
+
+model LineContact {
+  userId              String    @id
+  displayName         String    @default("LINE User")
+  pictureUrl          String?
+  statusMessage       String?
+  lastInteractionAt   DateTime  @default(now())
+  followedAt          DateTime?
+  lastMessageText     String?   @db.Text
+  linkedCustomerId    String?
+  linkedCustomerName  String?
+  linkedCustomerPhone String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([lastInteractionAt(sort: Desc)])
+  @@index([linkedCustomerId])
+}
+
+model HotelPartner {
+  id              String         @id @default(uuid())
+  name            String
+  slug            String         @unique
+  code            String?
+  address         String?
+  lat             Float?
+  lng             Float?
+  branchId        String?
+  branch          ShopLocation?  @relation(fields: [branchId], references: [id])
+  contactName     String?
+  contactPhone    String?
+  contactEmail    String?
+  totalRooms      Int?
+  taxId           String?
+  billingCompanyName String?
+  contractStartDate  String?
+  contractEndDate    String?
+  internalNote    String?        @db.Text
+  logoUrl         String?
+  welcomeNote     String?        @db.Text
+  commissionType  String         @default("percentage") // "percentage" | "fixed"
+  commissionValue Float          @default(10)
+  defaultDeliveryFee Float       @default(0)
+  paymentMode     String         @default("both") // "both" | "charge_to_room" | "guest_direct"
+  priceListId     String?
+  memberPriceListId String?
+  isActive        Boolean        @default(true)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @default(now()) @updatedAt
+  accounts        HotelAccount[]
+  orders          HotelOrder[]
+  rooms           HotelRoom[]
+
+  @@index([isActive])
+  @@index([branchId])
+}
+
+model HotelRoom {
+  id             String       @id @default(uuid())
+  hotelId        String
+  hotel          HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomNumber     String
+  floor          String?
+  defaultAddress String
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @default(now()) @updatedAt
+
+  @@unique([hotelId, roomNumber])
+  @@index([hotelId])
+}
+
+model HotelAccount {
+  id           String       @id @default(uuid())
+  hotelId      String
+  hotel        HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  email        String       @unique
+  passwordHash String
+  name         String
+  role         String       @default("front_desk") // "front_desk" | "accounts"
+  isActive     Boolean      @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @default(now()) @updatedAt
+
+  @@index([hotelId])
+  @@index([role])
+}
+
+model HotelOrder {
+  id                      String       @id @default(uuid())
+  orderCode               String       @unique
+  hotelId                 String
+  hotel                   HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  jobId                   String       @unique
+  roomNumber              String
+  guestName               String
+  guestPhone              String?
+  guestNote               String?      @db.Text
+  paymentPreference       String       @default("charge_to_room") // "charge_to_room" | "guest_direct"
+  expressOption           String?
+  serviceSummary          String?      @db.Text
+  estimatedTotal          Float        @default(0)
+  memberTotalSnapshot     Float?
+  commissionTypeSnapshot  String       @default("percentage")
+  commissionValueSnapshot Float        @default(10)
+  commissionStatus        String       @default("PENDING") // "PENDING" | "APPROVED" | "PAID"
+  commissionPaidAt        DateTime?
+  commissionNote          String?      @db.Text
+  createdAt               DateTime     @default(now())
+  updatedAt               DateTime     @default(now()) @updatedAt
+
+  @@index([hotelId, createdAt(sort: Desc)])
+  @@index([hotelId, roomNumber])
+  @@index([commissionStatus])
+}
+
+
 
