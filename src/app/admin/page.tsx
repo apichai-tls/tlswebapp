@@ -96,6 +96,7 @@ const AdminReports = dynamic(() => import("@/components/admin-reports").then((m)
 const AdminPettyCash = dynamic(() => import("@/components/admin-petty-cash").then((m) => m.AdminPettyCash), { ssr: false, loading: TabLoadingFallback });
 const AdminReconciliation = dynamic(() => import("@/components/admin-reconciliation").then((m) => m.AdminReconciliation), { ssr: false, loading: TabLoadingFallback });
 const AdminBuildingReport = dynamic(() => import("@/components/admin-building-report").then((m) => m.AdminBuildingReport), { ssr: false, loading: TabLoadingFallback });
+const AdminHotels = dynamic(() => import("@/components/admin-hotels").then((m) => m.AdminHotels), { ssr: false, loading: TabLoadingFallback });
 const AdminMarketing = dynamic(() => import("@/components/admin-marketing").then((m) => m.AdminMarketing), { ssr: false, loading: TabLoadingFallback });
 const AdminTopSpenders = dynamic(() => import("@/components/admin-top-spenders").then((m) => m.AdminTopSpenders), { ssr: false, loading: TabLoadingFallback });
 const AdminTasks = dynamic(() => import("@/components/admin-tasks").then((m) => m.AdminTasks), { ssr: false, loading: TabLoadingFallback });
@@ -349,7 +350,7 @@ function AdminPageContent() {
     });
   }, [services]);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "hotels" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain">("dashboard");
   const [hasOpenedInbox, setHasOpenedInbox] = useState(false);
   useEffect(() => {
     if (activeTab === "inbox" && !hasOpenedInbox) {
@@ -421,7 +422,7 @@ function AdminPageContent() {
     const searchParams = new URLSearchParams(window.location.search);
     const tabParam = searchParams.get("tab");
     const hash = window.location.hash.replace('#', '').split('?')[0];
-    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "remote-desk", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
+    const validTabs = ["dashboard", "jobs", "dispatch", "riders", "map", "pos", "services", "price-lists", "customers", "settings", "remote-desk", "users", "verify", "calculator", "pois", "activity-logs", "reports", "petty-cash", "reconciliation", "building-report", "hotels", "marketing", "top-spenders", "tasks", "supplies", "inbox", "item-check", "ai-brain"];
     const targetTab = (tabParam && validTabs.includes(tabParam)) ? tabParam : hash;
 
     if (validTabs.includes(targetTab)) {
@@ -477,7 +478,7 @@ function AdminPageContent() {
     return () => clearInterval(interval);
   }, [activeTab]);
 
-  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
+  const handleTabChange = (tab: "dashboard" | "jobs" | "dispatch" | "riders" | "map" | "pos" | "services" | "price-lists" | "customers" | "settings" | "remote-desk" | "users" | "verify" | "calculator" | "pois" | "activity-logs" | "reports" | "petty-cash" | "reconciliation" | "building-report" | "hotels" | "marketing" | "top-spenders" | "tasks" | "supplies" | "inbox" | "item-check" | "ai-brain") => {
     setActiveTab(tab);
     window.history.replaceState(null, '', `#${tab}`);
   };
@@ -7555,6 +7556,26 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
+              {(canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && (
+                <motion.a
+                  href="#hotels"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("hotels"); setIsMobileMenuOpen(false); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "hotels"
+                      ? "bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-500/20 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Hotel Partners & QR Portal"
+                >
+                  {activeTab === "hotels" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-emerald-600 rounded-r-full" />
+                  )}
+                  <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "hotels" ? "text-emerald-700" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Hotel Partners</span>}
+                </motion.a>
+              )}
+
               {hasAccess("activity-logs") && (
                 <motion.a
                   href="#activity-logs"
@@ -8094,6 +8115,26 @@ function AdminPageContent() {
                 </motion.a>
               )}
 
+              {(canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && (
+                <motion.a
+                  href="#hotels"
+                  onClick={(e: React.MouseEvent) => { e.preventDefault(); handleTabChange("hotels"); setIsMobileMenuOpen(false); }}
+                  whileHover={{ x: isSidebarCollapsed ? 0 : 2 }}
+                  className={`group relative flex items-center gap-3 rounded-xl ${isSidebarCollapsed ? 'px-0 justify-center h-10 w-10 mx-auto' : 'px-3 py-2'} text-[13px] font-semibold transition-all cursor-pointer ${
+                    activeTab === "hotels"
+                      ? "bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-500/20 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/70"
+                  }`}
+                  title="Hotel Partners & QR Portal"
+                >
+                  {activeTab === "hotels" && !isSidebarCollapsed && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-emerald-600 rounded-r-full" />
+                  )}
+                  <Building size={isSidebarCollapsed ? 20 : 17} className={`shrink-0 transition-colors ${activeTab === "hotels" ? "text-emerald-700" : "text-slate-400 group-hover:text-slate-700"}`} />
+                  {!isSidebarCollapsed && <span className="truncate">Hotel Partners</span>}
+                </motion.a>
+              )}
+
               {hasAccess("activity-logs") && (
                       <a
                         href="#activity-logs"
@@ -8292,6 +8333,7 @@ function AdminPageContent() {
                 reports: { section: "Management", title: "Reports & Analytics", subtitle: "Revenue, payment splits & historical insights" },
                 "petty-cash": { section: "Management", title: "Petty Cash Management (ระบบบริหารเงินสดย่อย)", subtitle: "Individual custodian wallets, replenishment & expense audit trail (กระเป๋าเงินสดย่อยรายบุคคล เติมเงิน และบันทึกค่าใช้จ่าย)" },
                 "building-report": { section: "Management", title: "Building Sales & BD Report", subtitle: "Top condos, hotels & buildings in Bangkok & Pattaya for B2B outreach" },
+                hotels: { section: "Management", title: "Hotel Partners & QR Portal", subtitle: "Hotel contracts, per-room QR codes, staff portal access & commission reporting" },
                 "activity-logs": { section: "Management", title: "Activity Logs", subtitle: "System audit trail & staff actions" },
                 users: { section: "Management", title: "Manage Users", subtitle: "Staff accounts, roles & branch permissions" },
                 settings: { section: "Management", title: "System Settings", subtitle: "Branches, payment channels & configurations" },
@@ -14529,6 +14571,7 @@ function AdminPageContent() {
             />
           )}
           {activeTab === "building-report" && hasAccess("building-report") && <AdminBuildingReport onViewJob={stableHandleEditFullJob} />}
+          {activeTab === "hotels" && (canAccessAiBrain || user?.department === "accounting_cso" || hasAccess("settings") || hasAccess("customers")) && <AdminHotels />}
           {activeTab === "marketing" && hasAccess("marketing") && <AdminMarketing onViewJob={stableHandleEditFullJob} />}
           {activeTab === "top-spenders" && hasAccess("top-spenders") && <AdminTopSpenders onViewJob={stableHandleEditFullJob} />}
 

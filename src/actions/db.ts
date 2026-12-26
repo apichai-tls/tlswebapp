@@ -2737,6 +2737,11 @@ async function addJobActionInternal(data: any) {
         triggerAutoAssignLiveBackground()
       )
     );
+    schedulePostCommitTask(() =>
+      import("@/lib/hotel-sync").then(({ syncJobToHotelOrder }) =>
+        syncJobToHotelOrder(createdJob.id)
+      )
+    );
     return {
       ...createdJob,
       issuedCoupons,
@@ -4848,6 +4853,22 @@ async function updateJobActionInternal(id: string, updates: any) {
     schedulePostCommitTask(() =>
       import("@/lib/auto-assign-live-runner").then(({ triggerAutoAssignLiveBackground }) =>
         triggerAutoAssignLiveBackground()
+      )
+    );
+  }
+
+  if (
+    effectiveChanges.itemsJson ||
+    effectiveChanges.totalAmount ||
+    effectiveChanges.fee ||
+    effectiveChanges.pickupLocation ||
+    effectiveChanges.dropoffLocation ||
+    effectiveChanges.customerName ||
+    effectiveChanges.status
+  ) {
+    schedulePostCommitTask(() =>
+      import("@/lib/hotel-sync").then(({ syncJobToHotelOrder }) =>
+        syncJobToHotelOrder(updatedJob.id)
       )
     );
   }

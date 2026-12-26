@@ -270,8 +270,9 @@ model ShopLocation {
   taxId        String?
   staff        AdminUser[]
   shifts       CashierShift[]
-  jobs         Job[]
-  riders       Rider[]
+  jobs          Job[]
+  riders        Rider[]
+  hotelPartners HotelPartner[]
 }
 
 model POI {
@@ -909,6 +910,104 @@ model LineContact {
 
   @@index([lastInteractionAt(sort: Desc)])
   @@index([linkedCustomerId])
+}
+
+model HotelPartner {
+  id                 String         @id @default(uuid())
+  name               String
+  slug               String         @unique
+  code               String?
+  address            String?
+  lat                Float?
+  lng                Float?
+  branchId           String?
+  branch             ShopLocation?  @relation(fields: [branchId], references: [id])
+  contactName        String?
+  contactPhone       String?
+  contactEmail       String?
+  totalRooms         Int?
+  taxId              String?
+  billingCompanyName String?
+  contractStartDate  String?
+  contractEndDate    String?
+  internalNote       String?        @db.Text
+  logoUrl            String?
+  welcomeNote        String?        @db.Text
+  commissionType     String         @default("percentage") // "percentage" | "fixed" | "price_diff"
+  commissionValue    Float          @default(10)
+  defaultDeliveryFee Float          @default(0)
+  paymentMode        String         @default("both") // "both" | "charge_to_room" | "guest_direct"
+  priceListId        String?
+  memberPriceListId  String?
+  isActive           Boolean        @default(true)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @default(now()) @updatedAt
+  accounts           HotelAccount[]
+  orders             HotelOrder[]
+  rooms              HotelRoom[]
+
+  @@index([isActive])
+  @@index([branchId])
+}
+
+model HotelRoom {
+  id             String       @id @default(uuid())
+  hotelId        String
+  hotel          HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomNumber     String
+  floor          String?
+  defaultAddress String
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @default(now()) @updatedAt
+
+  @@unique([hotelId, roomNumber])
+  @@index([hotelId])
+}
+
+model HotelAccount {
+  id           String       @id @default(uuid())
+  hotelId      String
+  hotel        HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  email        String       @unique
+  passwordHash String
+  name         String
+  role         String       @default("front_desk") // "front_desk" | "accounts"
+  isActive     Boolean      @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @default(now()) @updatedAt
+
+  @@index([hotelId])
+  @@index([role])
+}
+
+model HotelOrder {
+  id                      String       @id @default(uuid())
+  orderCode               String       @unique
+  hotelId                 String
+  hotel                   HotelPartner @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  jobId                   String       @unique
+  roomNumber              String
+  guestName               String
+  guestPhone              String?
+  guestNote               String?      @db.Text
+  paymentPreference       String       @default("charge_to_room") // "charge_to_room" | "guest_direct"
+  expressOption           String?
+  serviceSummary          String?      @db.Text
+  estimatedTotal          Float        @default(0)
+  memberTotalSnapshot     Float?
+  commissionTypeSnapshot  String       @default("percentage")
+  commissionValueSnapshot Float        @default(10)
+  commissionStatus        String       @default("PENDING") // "PENDING" | "APPROVED" | "PAID"
+  commissionPaidAt        DateTime?
+  commissionNote          String?      @db.Text
+  createdAt               DateTime     @default(now())
+  updatedAt               DateTime     @default(now()) @updatedAt
+
+  @@index([hotelId, createdAt(sort: Desc)])
+  @@index([hotelId, roomNumber])
+  @@index([commissionStatus])
 }
 
 

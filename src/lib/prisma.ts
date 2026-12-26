@@ -5,7 +5,7 @@ const globalForPrisma = globalThis as unknown as {
   prismaSchemaRev?: string;
 };
 
-const CURRENT_SCHEMA_REV = 'whatsappId-v2';
+const CURRENT_SCHEMA_REV = 'hotel-v4';
 
 const getPrismaUrl = () => {
   let url = process.env.DATABASE_URL || '';

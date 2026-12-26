@@ -3681,6 +3681,22 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                 Noname
                               </Badge>
                             )}
+                            {((job.source as string) === "hotel_qr" ||
+                              (job.source as string) === "hotel_reception" ||
+                              Boolean(job.createdBy && String(job.createdBy).startsWith("hotel_")) ||
+                              Boolean(job.remark && /\[HOTEL\s+(QR|RECEPTION)\s+ORDER/i.test(job.remark))) && (() => {
+                              const hotelMatch = job.remark?.match(/Hotel:\s*([^\n(]+)(?:\(([^)]+)\))?/i);
+                              const shortLabel = hotelMatch?.[2]?.trim()
+                                ? `HOTEL • ${hotelMatch[2].trim().toUpperCase()}`
+                                : hotelMatch?.[1]?.trim()
+                                ? `HOTEL • ${hotelMatch[1].trim().slice(0, 18).toUpperCase()}`
+                                : "HOTEL PARTNER";
+                              return (
+                                <Badge className="text-[9px] font-black px-1.5 py-0 h-4 bg-[#1d3c96] text-white border-[#142a6e] shadow-2xs shrink-0">
+                                  🏨 {shortLabel}
+                                </Badge>
+                              );
+                            })()}
                             {job.remark?.includes("Express 50%") && (
                               <Badge className="text-[9px] font-bold px-1.5 py-0 h-4 bg-orange-50 text-orange-600 border-orange-200">
                                 EXP 50%
@@ -4824,6 +4840,22 @@ export const AdminAllJobs = React.memo(function AdminAllJobs({
                                 {job.brand === "noname_laundry" && (
                                   <Badge className="text-[9px] uppercase font-black px-1.5 py-0 h-4 bg-amber-100 text-amber-900 border-amber-300">Noname</Badge>
                                 )}
+                                {((job.source as string) === "hotel_qr" ||
+                                  (job.source as string) === "hotel_reception" ||
+                                  Boolean(job.createdBy && String(job.createdBy).startsWith("hotel_")) ||
+                                  Boolean(job.remark && /\[HOTEL\s+(QR|RECEPTION)\s+ORDER/i.test(job.remark))) && (() => {
+                                  const hotelMatch = job.remark?.match(/Hotel:\s*([^\n(]+)(?:\(([^)]+)\))?/i);
+                                  const shortLabel = hotelMatch?.[2]?.trim()
+                                    ? `HOTEL • ${hotelMatch[2].trim().toUpperCase()}`
+                                    : hotelMatch?.[1]?.trim()
+                                    ? `HOTEL • ${hotelMatch[1].trim().slice(0, 18).toUpperCase()}`
+                                    : "HOTEL PARTNER";
+                                  return (
+                                    <Badge className="text-[9px] uppercase font-black px-1.5 py-0 h-4 bg-[#1d3c96] text-white border-[#142a6e] shadow-2xs shrink-0">
+                                      🏨 {shortLabel}
+                                    </Badge>
+                                  );
+                                })()}
                                 {isSplitDeliveryJob(job) && (
                                   <Badge
                                     className="text-[9px] uppercase font-black px-1.5 py-0 h-4 bg-purple-100 text-purple-800 border-purple-300 inline-flex items-center gap-1 shrink-0"
